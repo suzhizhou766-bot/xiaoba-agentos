@@ -7,7 +7,7 @@ Write boundary contract:
   mutates native Schema 7 tables, approvals, or schema version.
 - ``xiaoba_review.store`` remains as a 100%-compatible re-export alias.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import math
@@ -1242,6 +1242,97 @@ class ReviewStore:
             for packet in packets:
                 packet['data'] = json.loads(packet['data'])
         return {'sources': sources, 'requests': requests, 'decision_packets': packets}
+
+    def decision_materials(self):
+        """Project acknowledged packets and human decisions without running intake or replay."""
+        uri = Path(self.path).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            rows = db.execute('''
+                WITH materials AS (
+                    SELECT i.id, i.request_id, i.data, i.ack_at, i.current,
+                           r.candidate_id, r.state AS request_state,
+                           json_extract(i.data, '$.subject.review_type') AS review_type,
+                           json_extract(i.data, '$.subject.candidate_sha256') AS candidate_sha256
+                    FROM ri_inbox i JOIN ri_requests r ON r.id=i.request_id
+                )
+                SELECT m.*, t.prompt, c.status AS candidate_status, c.evidence_sha256,
+                       initial.id AS initial_id, initial.decision AS initial_decision,
+                       initial.note AS initial_note, initial.created_at AS initial_at,
+                       final.id AS final_id, final.decision AS final_decision,
+                       final.note AS final_note, final.created_at AS final_at
+                FROM materials m LEFT JOIN tasks t ON t.id=m.candidate_id
+                LEFT JOIN memory_candidates c ON c.task_id=m.candidate_id
+                LEFT JOIN memory_reviews initial ON initial.rowid=(
+                    SELECT rowid FROM memory_reviews
+                    WHERE task_id=m.candidate_id AND candidate_sha256=m.candidate_sha256 AND stage='delivery'
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
+                )
+                LEFT JOIN memory_reviews final ON final.rowid=(
+                    SELECT rowid FROM memory_reviews
+                    WHERE task_id=m.candidate_id AND candidate_sha256=m.candidate_sha256 AND stage='final'
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
+                )
+                ORDER BY m.ack_at DESC, m.id DESC
+            ''').fetchall()
+            formal = {}
+            if any(row['review_type'] == 'reuse_change' for row in rows):
+                from xiaoba_agentos.formal_review import projection
+                formal = projection(db)
+        materials = []
+        for row in rows:
+            packet = json.loads(row['data'])
+            decisions = []
+            for stage, prefix in (('delivery', 'initial'), ('final', 'final')):
+                if row[prefix+'_id']:
+                    decisions.append({'stage': stage, 'id': row[prefix+'_id'], 'decision': row[prefix+'_decision'],
+                                      'note': row[prefix+'_note'], 'created_at': row[prefix+'_at']})
+            title = (row['prompt'] or '').strip().split('\n', 1)[0][:84]
+            status = row['candidate_status']
+            evidence_sha = row['evidence_sha256']
+            if row['review_type'] == 'reuse_change':
+                original = formal.get(row['candidate_id'], {})
+                if original.get('entry_type') != 'reuse_change':
+                    original = {}
+                status = original.get('status')
+                evidence_sha = (original.get('draft') or {}).get('sha256')
+                title = '复用改动终审' if original else ''
+                decisions = []
+                decision = original.get('decision') or {}
+                if decision.get('reviewed_sha256') == row['candidate_sha256'] and decision.get('decision'):
+                    decisions.append({'stage': 'final', 'id': row['candidate_id'], 'decision': decision['decision'],
+                                      'note': decision.get('note'), 'created_at': decision.get('decided_at')})
+            same_version = bool(evidence_sha and row['candidate_sha256'] == evidence_sha)
+            if status is None:
+                action, reason = None, '暂无可定位的原卡。可打开审查任务查看该轮回执。'
+            elif not same_version:
+                action, reason = None, '这份材料对应的正文版本与原卡当前版本不同。可打开审查任务查看当时的回执。'
+            elif status == 'pending_delivery_review' or (row['review_type'] == 'reuse_change' and status == 'pending'):
+                action, reason = 'review', '进入原卡可核对正文，并按当前状态作出裁决。'
+            else:
+                action = 'view'
+                reason = {
+                    'delivery_approved': '初审已有结果。请在原卡查看验证进度及当前可执行的操作。',
+                    'revision_requested': '原卡已退回修改。可查看退回意见及修改要求。',
+                    'revalidation_required': '请在原卡查看重新验证的要求。',
+                    'pending_final_review': '终审发布待完成。可在原卡查看记录和当前操作。',
+                    'publication_failed': '发布需要处理。请在原卡查看进度及当前操作。',
+                    'awaiting_review': '可在复用改动原卡查看审查进度及当前操作。',
+                    'stale': '可在复用改动原卡查看版本变化及当前操作。',
+                }.get(status, '可在原卡查看当前状态及已记录的裁决。')
+            verdicts = [{key: review['receipt'].get(key) for key in ('reviewer_id', 'verdict', 'score')}
+                        for review in packet['reviews']]
+            materials.append({
+                'packet_id': row['id'], 'request_id': row['request_id'], 'candidate_id': row['candidate_id'],
+                'candidate_sha256': row['candidate_sha256'], 'title': title,
+                'review_type': packet['subject'].get('review_type'), 'plan_revision': packet['plan_revision'],
+                'ack_at': row['ack_at'], 'current': bool(row['current']), 'request_state': row['request_state'],
+                'candidate_status': status, 'same_version': same_version,
+                'candidate_action': action, 'candidate_action_reason': reason,
+                'verdicts': verdicts, 'decisions': decisions,
+            })
+        return materials
 
     # -- 用户介入通道：桌面 / 网页节点的小八出卡、用户发送、用户贴回、小八校验 --
 

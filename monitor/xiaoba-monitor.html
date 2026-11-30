@@ -1038,15 +1038,25 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
 .tc-title{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
 .tc-title span{font-size:12px;color:var(--muted)}
 .tc-search{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:3px 10px;font-size:12.5px;min-width:0;width:min(220px,100%)}
+.tc-kpi{text-align:left;cursor:pointer}
+.tc-kpi:hover,.tc-kpi[aria-pressed="true"]{border-color:var(--accent);background:var(--accent-soft)}
+.tc-kpi:disabled{cursor:default}
 .tc-warn{margin:0;padding:8px 14px;border-radius:8px;border:1px solid var(--warn);color:var(--warn);font-size:12.5px}
 .tc-table td .t{display:block;font-weight:500}
 .tc-table td .sub{display:block;font-size:12px;color:var(--muted);max-width:52ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tc-table td.num{white-space:nowrap}
 .tc-new{display:inline-block;margin-left:6px;padding:0 6px;border-radius:999px;font-size:11px;background:var(--accent);color:#fff;vertical-align:1px}
-.tc-help code{font-family:var(--font-data);font-size:.92em}
 .tc-help{padding:8px 14px 12px;margin:0}
 .tc-dialog{width:min(920px,calc(100vw - 32px))}
 .tc-detail{overflow:auto;max-height:calc(100vh - 160px);min-width:0}
+.tc-next{display:grid;gap:9px;margin:0 0 14px;padding:10px 14px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)}
+.tc-next p,.tc-editor p{margin:0}
+.tc-actions{display:flex;gap:8px;flex-wrap:wrap}
+.tc-editor{display:grid;gap:8px;padding-top:8px;border-top:1px solid var(--line)}
+.tc-editor :is(input,textarea,select){width:min(100%,560px);font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+.tc-editor textarea{resize:vertical}
+.tc-open{cursor:pointer;border:0;padding:0;color:inherit;background:none;text-align:left;font-weight:500}
+.tc-open:hover{color:var(--accent)}
 .tc-detail h4{margin:14px 0 6px;font-size:12px;color:var(--muted);font-weight:500;letter-spacing:.06em}
 .tc-facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 14px;margin:6px 0 0;font-size:13px}
 .tc-facts dt{color:var(--muted)} .tc-facts dd{margin:0;overflow-wrap:anywhere}
@@ -1388,29 +1398,42 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
 
   <div class="view" id="viewTaskcards" role="tabpanel" aria-labelledby="tabTaskcards" hidden>
     <section class="panel tc-bar">
-      <div class="tc-title"><b>任务卡</b><span>宿主 Agent 发的卡、发给了谁、回执到了没有 · 每 10 秒刷新 · 只读</span></div>
+      <div class="tc-title"><b>任务卡</b><span>查看进度并登记发卡、回执和核对结果</span></div>
       <div class="spacer"></div>
       <span class="chip num" id="tcUpdated">—</span>
     </section>
     <section class="kpis" id="tcKpis" aria-label="任务卡状态统计"></section>
     <p class="tc-warn" id="tcWarn" role="status" hidden></p>
     <section class="panel" aria-label="任务卡列表">
-      <div class="panel-head"><h2>全部任务卡</h2><span class="foot" id="tcSummary"></span><div class="spacer"></div>
+      <div class="panel-head"><h2>任务卡列表</h2><span class="foot" id="tcSummary" role="status" tabindex="-1"></span><div class="spacer"></div>
         <input class="tc-search" id="tcSearch" type="search" placeholder="搜卡号、标题、版本、Agent" aria-label="搜索任务卡">
         <div class="kpn-filter" id="tcFilter" role="group" aria-label="筛选任务卡">
-          <button class="seg" type="button" data-f="open" aria-pressed="true">进行中</button>
-          <button class="seg" type="button" data-f="all" aria-pressed="false">全部</button>
-          <button class="seg" type="button" data-f="closed" aria-pressed="false">已完成</button></div></div>
-      <div class="table-scroll"><table class="tc-table"><thead><tr><th class="num">卡</th><th>标题</th><th>状态</th><th>发给</th><th>发卡时间</th><th>回执</th><th>最近更新</th></tr></thead><tbody id="tcBody"></tbody></table></div>
-      <p class="foot tc-help">登记发卡、回执、核对：宿主 Agent 在监看中心目录用统一解释器运行 <code>tools/taskcard.py issue 43 --to Codex</code>（完整命令和用法见该文件开头）。新卡放进任务卡目录就会出现。</p>
+          <button class="seg" type="button" data-f="open" aria-pressed="true">未结束</button>
+          <button class="seg" type="button" data-f="all" aria-pressed="false">全部</button></div></div>
+      <div class="table-scroll"><table class="tc-table"><thead><tr><th class="num">卡</th><th>标题</th><th>状态与下一步</th><th>发给</th><th>发卡时间</th><th>回执</th><th>最近更新</th></tr></thead><tbody id="tcBody"><tr><td colspan="7" class="foot">正在读取任务卡…</td></tr></tbody></table></div>
+      <p class="foot tc-help">“历史”由卡片原文识别，“已完成”由台账确认。点击上方状态数字查看对应任务卡。</p>
     </section>
     <dialog class="rc-dialog tc-dialog" id="tcDialog" aria-labelledby="tcDialogTitle">
-      <form method="dialog" onsubmit="return false">
       <div class="rc-dialog-head">
         <h3 id="tcDialogTitle">任务卡</h3>
         <button class="rc-close" type="button" id="tcClose" aria-label="关闭" title="关闭（Esc）">×</button>
       </div>
       <div class="tc-detail">
+        <section class="tc-next" aria-label="下一步">
+          <p id="tcNext"></p>
+          <div class="tc-actions" id="tcActions"></div>
+          <form class="tc-editor" id="tcActionForm" hidden>
+            <p class="foot" id="tcActionHelp"></p>
+            <label class="field" id="tcToField" hidden>接卡人<input name="to" maxlength="2000" autocomplete="off"></label>
+            <label class="field" id="tcPathField" hidden>已发现的回执<select name="path"></select></label>
+            <label class="field"><span id="tcNoteLabel">备注（可选）</span><textarea name="note" rows="3" maxlength="2000"></textarea></label>
+            <div class="tc-actions">
+              <button class="btn primary" type="submit" id="tcSave">保存</button>
+              <button class="btn" type="button" id="tcCancelAction">取消</button>
+            </div>
+          </form>
+          <p class="foot" id="tcActionMessage" role="status" hidden></p>
+        </section>
         <dl class="tc-facts" id="tcFacts"></dl>
         <h4>经过</h4><ol class="tc-events" id="tcEvents"></ol>
         <h4>回执</h4><ul class="tc-receipts" id="tcReceipts"></ul>
@@ -1418,7 +1441,6 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
           <button class="btn" type="button" id="tcShowCard">看卡片原文</button></div>
         <div class="rc-body tc-doc" id="tcDoc"></div>
       </div>
-      </form>
     </dialog>
   </div>
   <div class="view" id="viewKeypool" role="tabpanel" aria-labelledby="tabKeypool" hidden>

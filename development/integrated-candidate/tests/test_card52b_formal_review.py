@@ -68,14 +68,20 @@ class FormalReviewTests(unittest.TestCase):
 
     def test_review_approve_new_version_keeps_old_without_trials(self):
         from xiaoba_agentos.memory import MemoryBridge
-        c,rid=self.request();cat=self.vault(c);old=Path(c['published_path']).read_bytes();self.reviews(rid)
+        c,rid=self.request();cat=self.vault(c);old=Path(c['published_path']).read_bytes();rs,_=self.reviews(rid)
         self.assertEqual('待终审',self.items()[rid]['status_label'])
         self.assertEqual('published',self.store.get_memory_candidate(c['task_id'])['status'])
+        [pending]=rs.decision_materials()
+        self.assertEqual((rid, 'pending', 'review', True),
+                         (pending['candidate_id'], pending['candidate_status'], pending['candidate_action'], pending['same_version']))
         with patch.object(MemoryBridge,'_rebuild_and_verify_index',return_value={'ok':True}):r=self.decide(rid,'approve')
         current=self.store.get_memory_candidate(c['task_id'])
         self.assertNotEqual(c['published_path'],current['published_path']);self.assertEqual(old,Path(r['archive_path']).read_bytes())
         self.assertIn('TEST complete new steps',Path(current['published_path']).read_text());self.assertNotIn(Path(c['published_path']).stem+']]',cat.read_text())
         self.assertTrue(self.store.verify_event_chain()['ok'])
+        [approved]=rs.decision_materials()
+        self.assertEqual(('approved', 'view', 'approve'),
+                         (approved['candidate_status'], approved['candidate_action'], approved['decisions'][0]['decision']))
 
     def test_reject_keeps_source_bytes_and_path(self):
         c,rid=self.request();old=Path(c['published_path']).read_bytes();self.decide(rid,'reject')
@@ -85,6 +91,16 @@ class FormalReviewTests(unittest.TestCase):
         _,rid=self.request();rs,req=self.reviews(rid);Path(self.items()[rid]['draft']['path']).write_text('TEST drift')
         with self.assertRaises(ValueError):self.decide(rid,'approve')
         with rs.transaction() as db:self.assertFalse(rs.fresh(db,db.execute('SELECT * FROM ri_requests WHERE id=?',(req['id'],)).fetchone()))
+
+    def test_materials_fresh_draft_does_not_link_old_packet_to_new_body(self):
+        from xiaoba_agentos.formal_review import submit_draft
+        _,rid=self.request()
+        rs,_=self.reviews(rid)
+        submit_draft(self.store,rid,self.file(rid+'-revised.md','# TEST second version\n\nTEST revised complete steps'))
+        [material]=rs.decision_materials()
+        self.assertEqual(rid,material['candidate_id'])
+        self.assertFalse(material['same_version'])
+        self.assertIsNone(material['candidate_action'])
 
     def test_agent_cannot_decide_and_unreviewed_cannot_publish(self):
         _,rid=self.request()

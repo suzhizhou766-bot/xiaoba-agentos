@@ -34,6 +34,11 @@ const ReviewCenter = (() => {
 
   let state=null, selected=null, detail=null, ticket=0, saved={}, drafts={}, packet=null, submitting=false, wanted=null, returnedExpanded=false;
   let refreshSeq=0;   // 卡07 C07-03：轮询请求序号，迟到响应不得覆盖新依据/新详情
+  let lastLinkId=null, missingSelection=false;
+  const entryLink=new URLSearchParams(location.search);
+  const entryCandidate=entryLink.get("candidate"), entryFocus=entryLink.get("focus");
+  const entryEvidence=entryLink.get("sha");
+  let focusPending=Boolean(entryCandidate && ["decisions","candidate"].includes(entryFocus));
   let packetReviewBaseline=new Set(), packetDetails={}, progressAttempt=0;
   try{ drafts = JSON.parse(localStorage.getItem(DRAFT_KEY)||"{}") || {}; }catch(e){ drafts={}; }
   const stash = ()=>{ try{ localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts)); }catch(e){} };
@@ -535,6 +540,7 @@ const ReviewCenter = (() => {
   function blank(title, body){
     detail=null;
     $("rcTrialPanel").hidden=true; $("rcTrialEvidence").textContent="";
+    $("rcAsk").textContent="你希望如何处理？";
     $("rcTitle").textContent=title; $("rcBody").textContent=body; $("rcStage").textContent="—"; $("rcCategory").textContent=""; $("rcSubtitle").textContent="";
     $("rcPrompt").textContent=""; $("rcIdentity").textContent=""; $("rcRaw").textContent=""; $("rcHistory").textContent="";
     $("rcEvidence").className="pill idle"; $("rcEvidence").textContent="尚未读取证据"; $("rcBrain").hidden=true;
@@ -559,12 +565,29 @@ const ReviewCenter = (() => {
       : d.decision && !complete? "请先填写意见" : "尚未提交";
   }
 
+  function focusEntryCandidate(id, actionable){
+    if(!focusPending || id!==entryCandidate || Tabs.current!=="review") return;
+    focusPending=false;
+    const heading=$(actionable && entryFocus==="decisions" ? "rcAsk" : "rcTitle");
+    heading.setAttribute("tabindex","-1");
+    heading.scrollIntoView({block:"center"});
+    heading.focus({preventScroll:true});
+  }
+
   async function select(id){
-    selected=id; const mine=++ticket; renderList();
+    missingSelection=false; selected=id; const mine=++ticket; renderList();
     blank("正在读取…","正在读取完整候选…");
     try{
       const x = await api("candidate?id="+encodeURIComponent(id));
       if(mine!==ticket) return;
+      if(x.task_id!==id) throw new Error("返回的候选编号与请求不一致");
+      if(id===entryCandidate && entryEvidence!==null && (!/^[0-9a-f]{64}$/.test(entryEvidence) || x.evidence_sha256!==entryEvidence)){
+        blank("候选正文已变更或链接版本无效","请回到「独立审查材料」核对该正文的新材料，再从对应入口打开候选。");
+        $("rcEvidence").className="pill down";
+        $("rcEvidence").textContent="链接无法绑定当前正文，已暂停此卡裁决";
+        focusEntryCandidate(id,false);
+        return;
+      }
       detail=x;
       if(drafts[id] && !same(drafts[id].expected, x.expected)) forget(id);   // 候选已变化，旧草稿作废
       const d = drafts[id] || (drafts[id]={decision:null, note:"", expected:x.expected});
@@ -622,11 +645,17 @@ const ReviewCenter = (() => {
       document.querySelector('.choice[data-decision="revise"] small').textContent = returned
         ? "已退回，等作者修改：正文未改动，不能重复退回" : "提出具体意见，修改后重新审核";
       $("rcNote").disabled = !open; $("rcNote").value = d.note;
+      const actionable=Array.from(document.querySelectorAll(".choice")).some(button=>!button.hidden&&!button.disabled);
+      if(entryFocus==="decisions" && id===entryCandidate && actionable){
+        $("rcAsk").textContent="裁决「"+x.title+"」";
+      }
       draftUI(); counts(); renderList();
+      focusEntryCandidate(id,actionable);
     }catch(e){
       if(mine!==ticket) return;
-      blank("读取失败", "读取失败："+e.message);
+      blank("读取失败", "候选 "+id+"："+e.message);
       $("rcEvidence").className="pill down"; $("rcEvidence").textContent="未取得完整证据，不能提交";
+      focusEntryCandidate(id,false);
     }
   }
 
@@ -1006,15 +1035,32 @@ const ReviewCenter = (() => {
       Object.keys(saved).forEach(id=>{ const cur=state.items.find(x=>x.task_id===id); if(!cur || !same(cur.expected, saved[id].expected)) forget(id); });
       if(changed) refreshOpenSummary(previous);
       counts();
-      if(!state.items.length && !selected){ blank("所有待审已处理","新候选产生后会自动出现在这里。"); return; }
-      if(!selected || wanted){
-        // 可用 #review=候选编号 或总览里的行直接定位到某条候选
-        const want = wanted || location.hash.split("=")[1] || new URLSearchParams(location.search).get("candidate") || ""; wanted=null;
-        const hit = want && state.items.find(x=>x.task_id.startsWith(want));
-        const target = hit? hit.task_id : (selected || state.items[0].task_id);
-        if(target!==selected || force || changed) await select(target);
+      const hashId=location.hash.startsWith("#review=")?location.hash.slice(8):null;
+      const linkId=new URLSearchParams(location.search).get("candidate")??hashId;
+      const linkChanged=linkId!==lastLinkId;
+      if(linkChanged) missingSelection=false;
+      const requested=wanted??(linkChanged || (missingSelection && (force||changed)) ? linkId : null);
+      wanted=null;
+      lastLinkId=linkId;
+      if(requested!==null){
+        // 完整编号可直接读详情，包括已离开待审队列的候选。
+        const fullId=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requested);
+        const matches=requested?state.items.filter(x=>x.task_id.startsWith(requested)):[];
+        if(fullId || matches.length===1){
+          await select(fullId?requested:matches[0].task_id);
+        }else{
+          ++ticket;
+          selected=null;
+          missingSelection=true;
+          renderList();
+          blank("无法定位候选", matches.length>1?"有多条候选匹配，请使用完整候选编号。":"找不到匹配的候选，请核对完整候选编号。");
+          focusEntryCandidate(requested,false);
+        }
+      }else if(!selected && !missingSelection){
+        if(state.items.length) await select(state.items[0].task_id);
+        else blank("所有待审已处理","新候选产生后会自动出现在这里。");
       }
-      else if((force||changed) && !submitting && !$("rcDialog").open) await select(selected);
+      else if(selected && (force||changed) && !submitting && !$("rcDialog").open) await select(selected);
     }catch(e){
       if(mine!==refreshSeq) return;   // 迟到的失败响应也不改写连接状态
       setConn("down","连接中断："+e.message+"。当前内容可能已过期，恢复后请刷新核对。");
@@ -1049,7 +1095,7 @@ const ReviewCenter = (() => {
   $("rcDialog").addEventListener("cancel",e=>{ if(submitting) e.preventDefault(); });
   $("rcDialog").addEventListener("close",()=>{ steps(1); stopTimers();
     // 关闭结果后，把视线带回队列：还有待审就停在它上面，否则提示已处理完
-    if($("rcDialog").dataset.phase==="done"){ phase("review"); if(state && !state.items.some(x=>x.task_id===selected)){ selected=null; refresh(true); } else if(selected) select(selected); } });
+    if($("rcDialog").dataset.phase==="done"){ phase("review"); if(state && !state.items.some(x=>x.task_id===selected) && lastLinkId!==selected){ selected=null; refresh(true); } else if(selected) select(selected); } });
   $("rcCopy").addEventListener("click",async()=>{ const done=$("rcDialog").dataset.phase==="done", text=done&&lastResult? lastResult : $("rcOutput").value;
     try{ await navigator.clipboard.writeText(text); $("rcFeedback").textContent = done? "回执已复制。" : "交接文本已复制。审批状态以提交回执为准。"; }
     catch(e){ if(!done) $("rcOutput").select(); $("rcFeedback").textContent="复制没有成功，请手动选择文本后按 ⌘C。"; } });
@@ -1077,30 +1123,79 @@ const ReviewCenter = (() => {
   setInterval(refreshBadge, 15000);
   document.addEventListener("visibilitychange",refreshBadge);
   blank("请选择一条待审内容","—");
-  return {open, refresh, badge, markdown};
+  function taskcardEvent(body) {
+    return fetch("/api/taskcards/events", {
+      method:"POST", cache:"no-store",
+      headers:{"Content-Type":"application/json","X-Xiaoba-Token":TOKEN},
+      body:JSON.stringify(body),
+    });
+  }
+
+  return {open, refresh, badge, markdown, taskcardEvent};
 })();
 
 /* =========================================================
-   8b. 任务卡页：只读。数据来自 /api/taskcards（任务卡目录＋发卡台账＋自动发现的回执）
+   8b. 任务卡页：任务卡目录、发卡台账和文件回执
    ========================================================= */
 const TaskCards = (() => {
   const SEEN_KEY = "xiaoba-monitor-taskcards-seen-v1";
   const OPEN = new Set(["ready","waiting","issued","receipt","returned","verified"]);
   const TONE = {ready:"busy", waiting:"idle", issued:"busy", receipt:"warn", returned:"down", verified:"ok", done:"ok", history:"idle"};
   const EV = {issue:"发卡", receipt:"回执", returned:"退回返工", verified:"核对通过", done:"完成", note:"备注"};
+  const STATUS = {ready:"待发", waiting:"等待条件", issued:"已发卡", receipt:"回执待核对", returned:"退回返工", verified:"已核对", done:"已完成", history:"历史"};
+  const ACTION = {issue:"登记发卡", receipt:"登记回执", verified:"核对通过", returned:"退回返工", done:"登记完成"};
+  const NEXT = {
+    ready:"发送卡片后，登记接卡人", waiting:"满足开始条件后再发卡", issued:"收到回执后登记",
+    receipt:"核对回执，确认通过或退回返工", returned:"重新发卡后登记，或登记新回执", verified:"确认工作结束后登记完成",
+    done:"可查看经过和回执", history:"可查看卡片原文和已有回执",
+  };
   const esc = s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const when = sec=>{ if(!sec) return "—"; const d=new Date(sec*1000); return isNaN(d)? "—" : d.toLocaleString("zh-CN",{hour12:false,month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}); };
   const base = p=>String(p||"").split("/").pop();
   let data=null, filter="open", query="", seen={}, current=null, timer=null, error="";
+  let loadSequence=0, documentSequence=0, draft=null, submitting=false;
   try{ seen = JSON.parse(localStorage.getItem(SEEN_KEY)||"{}") || {}; }catch(e){ seen={}; }
   const stash = ()=>{ try{ localStorage.setItem(SEEN_KEY, JSON.stringify(seen)); }catch(e){} };
   const isNew = row=>seen[row.id]!==undefined ? row.updated>seen[row.id]+0.5 : false;
 
-  async function get(path){
-    const res = await fetch(path, {cache:"no-store"});
+  async function readResponse(res){
     let body; try{ body = await res.json(); }catch(e){ throw new Error("返回内容无法解析（HTTP "+res.status+"）"); }
-    if(!res.ok) throw new Error(body && body.error || "连接失败（HTTP "+res.status+"）");
+    if(!res.ok || body?.ok===false){
+      const problem = new Error(body?.error || "连接失败（HTTP "+res.status+"）");
+      problem.status = res.status;
+      throw problem;
+    }
     return body;
+  }
+
+  async function get(path){
+    return readResponse(await fetch(path, {cache:"no-store"}));
+  }
+
+  const matchesFilter = row=>filter==="all" || (filter==="open" ? OPEN.has(row.state) : row.state===filter);
+  const nextStep = row=>row.state==="receipt" && row.state_source==="found" ? "先登记自动发现的回执，再核对" : NEXT[row.state] || "";
+  const actionLabel = (row,event)=>event==="issue" && row.state!=="ready" ? "登记重发" : ACTION[event];
+
+  function renderFilters(){
+    const kpis=$("tcKpis");
+    if(!kpis.children.length){
+      for(const [state,label] of Object.entries(STATUS)){
+        const button=document.createElement("button");
+        button.type="button";
+        button.className="kpi tc-kpi";
+        button.dataset.f=state;
+        button.innerHTML=`<span class="label">${label}</span><span class="val num">0</span>`;
+        kpis.append(button);
+      }
+    }
+    for(const button of kpis.children){
+      const state=button.dataset.f, count=data.counts[state] || 0;
+      button.querySelector(".val").textContent=count;
+      button.classList.toggle("warn",state==="receipt" && count>0);
+      button.classList.toggle("crit",state==="returned" && count>0);
+      button.setAttribute("aria-pressed",String(filter===state));
+    }
+    $("tcFilter").querySelectorAll("button").forEach(button=>button.setAttribute("aria-pressed",String(filter===button.dataset.f)));
   }
 
   function badge(){
@@ -1112,37 +1207,58 @@ const TaskCards = (() => {
     const body=$("tcBody");
     if(error && !data){ body.innerHTML = `<tr><td colspan="7" class="foot">读不到任务卡：${esc(error)}</td></tr>`; return; }
     if(!data) return;
-    const c=data.counts;
-    const kpis=[["待发",c.ready,""],["已发卡",c.issued,""],["回执待核对",c.receipt,c.receipt?"warn":""],["退回返工",c.returned,c.returned?"crit":""],["已核对",c.verified,""],["已完成",(c.done||0)+(c.history||0),""]];
-    $("tcKpis").innerHTML = kpis.map(([l,v,t])=>`<div class="kpi ${t}"><span class="label">${l}</span><span class="val num">${v||0}</span></div>`).join("");
+    renderFilters();
     const warn=$("tcWarn"), warnings=(data.warnings||[]).concat(error? ["刷新失败："+error] : []);
     warn.hidden=!warnings.length; warn.textContent=warnings.join("；");
     $("tcUpdated").textContent = "更新于 "+new Date(data.generated_at*1000).toLocaleTimeString("zh-CN",{hour12:false});
-    const q=query.trim().toLowerCase();
-    const rows=data.cards.filter(r=>filter==="all" || (filter==="open")===OPEN.has(r.state))
-      .filter(r=>!q || [r.id, r.title, r.version, r.to, r.who, r.state_text].join(" ").toLowerCase().includes(q));
-    $("tcSummary").textContent = `显示 ${rows.length} 张 · 共 ${data.cards.length} 张`;
+    const terms=query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const selectedRows=data.cards.filter(matchesFilter);
+    const rows=selectedRows.filter(r=>{
+      const haystack=[r.id, "卡"+r.id, r.title, r.version, r.to, r.who, r.state_text].join(" ").toLowerCase();
+      return terms.every(term=>haystack.includes(term));
+    });
+    const label=STATUS[filter] || (filter==="open" ? "未结束" : "全部");
+    const summary=terms.length ? `${label} · 搜到 ${rows.length} / ${selectedRows.length} 张 · 全部 ${data.cards.length} 张` :
+      `${label} · ${selectedRows.length} 张 · 全部 ${data.cards.length} 张`;
+    if($("tcSummary").textContent!==summary) $("tcSummary").textContent=summary;
+    const focusedCard=body.contains(document.activeElement) ? document.activeElement.closest("tr[data-id]")?.dataset.id : null;
     body.innerHTML = rows.length ? rows.map(r=>{
       const rec = r.receipt_count ? `${r.receipt_count} 份<span class="sub">最新 ${esc(when(r.latest_receipt))}</span>` : "—";
-      return `<tr class="click" data-id="${r.id}" tabindex="0"><td class="num">${r.id}</td>
-        <td><span class="t">${esc(r.title)}${isNew(r)?'<span class="tc-new">新</span>':""}</span><span class="sub" title="${esc(r.who||"")}">${esc(r.version||"")}${r.who? " · "+esc(r.who.replace(/（具体谁接[^）]*）$/,"")):""}</span></td>
-        <td><span class="pill ${TONE[r.state]||"idle"}" title="${r.state_source==="inferred"?"没登记过，按卡里的开始条件推断":r.state_source==="found"?"自动发现了新的回执文件":"来自发卡台账"}">${esc(r.state_text)}</span></td>
+      return `<tr class="click" data-id="${esc(r.id)}"><td class="num">${esc(r.id)}</td>
+        <td><button class="tc-open" type="button" aria-label="查看卡 ${esc(r.id)} ${esc(r.title)}">${esc(r.title)}</button>${isNew(r)?'<span class="tc-new">新</span>':""}<span class="sub" title="${esc(r.who||"")}">${esc(r.version||"")}${r.who? " · "+esc(r.who.replace(/（具体谁接[^）]*）$/,"")):""}</span></td>
+        <td><span class="pill ${TONE[r.state]||"idle"}" title="${r.state_source==="inferred"?"按卡片原文推断":r.state_source==="found"?"发现了新的回执文件":"来自发卡台账"}">${esc(STATUS[r.state]||r.state_text)}</span><span class="sub">${esc(nextStep(r))}</span></td>
         <td>${esc(r.to||"—")}</td><td class="num">${esc(when(r.issued_at))}</td><td class="num">${rec}</td><td class="num">${esc(when(r.updated))}</td></tr>`;
-    }).join("") : `<tr><td colspan="7" class="foot">没有符合条件的任务卡</td></tr>`;
+    }).join("") : `<tr><td colspan="7" class="foot">${terms.length?"没有符合搜索条件的任务卡":"这个状态暂无任务卡"}</td></tr>`;
+    if(focusedCard) body.querySelector(`tr[data-id="${CSS.escape(focusedCard)}"] button`)?.focus({preventScroll:true});
     badge();
-    if(current && $("tcDialog").open){ const row=data.cards.find(r=>r.id===current.id); if(row){ current=row; facts(row); } }
+    if(current && $("tcDialog").open){
+      const row=data.cards.find(r=>r.id===current.id);
+      if(row && (row.revision!==current.revision || row.updated!==current.updated)){
+        current=row;
+        facts(row);
+        actionOptions(row);
+      }
+    }
   }
 
   async function load(){
-    try{ data = await get("api/taskcards"); error=""; }
-    catch(e){ error = e.message; }
+    const sequence=++loadSequence;
+    try{
+      const fresh = await get("/api/taskcards");
+      if(sequence!==loadSequence) return;
+      data=fresh;
+      error="";
+    }catch(e){
+      if(sequence!==loadSequence) return;
+      error=e.message;
+    }
     // 第一次打开时把现有的卡都记为看过，之后有变化的才标“新”
     if(data && !Object.keys(seen).length){ data.cards.forEach(r=>seen[r.id]=r.updated); stash(); }
     render();
   }
 
   function facts(row){
-    const dl=[["状态", row.state_text+(row.state_source==="inferred"?"（未登记，按开始条件推断）":"")],["发给",row.to||"—"],["发卡时间",when(row.issued_at)],
+    const dl=[["状态",(STATUS[row.state]||row.state_text)+(row.state_source==="inferred"?"（按卡片原文推断）":"")],["发给",row.to||"—"],["发卡时间",when(row.issued_at)],
       ["开始条件",row.start||"—"],["适合谁接",row.who||"—"],["卡文件",row.path]];
     $("tcFacts").innerHTML = dl.map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
     $("tcEvents").innerHTML = row.events.length ? row.events.slice().reverse().map(e=>
@@ -1156,31 +1272,185 @@ const TaskCards = (() => {
       : `<li class="foot">还没有回执</li>`;
   }
 
+  function actionMessage(text){
+    const message=$("tcActionMessage");
+    message.textContent=text;
+    message.hidden=!text;
+  }
+
+  function closeAction(){
+    draft=null;
+    const form=$("tcActionForm");
+    form.hidden=true;
+    form.reset();
+  }
+
+  function actionOptions(row){
+    $("tcNext").textContent=nextStep(row);
+    const actions=$("tcActions");
+    actions.replaceChildren();
+    for(const event of row.allowed_events || []){
+      if(!ACTION[event]) continue;
+      const button=document.createElement("button");
+      button.type="button";
+      button.className="btn";
+      button.dataset.event=event;
+      button.disabled=submitting;
+      button.textContent=actionLabel(row,event);
+      actions.append(button);
+    }
+    if(draft && draft.revision!==row.revision){
+      $("tcSave").disabled=true;
+      actionMessage("卡片已更新。请按最新状态重新选择操作。");
+    }
+  }
+
+  function editAction(event){
+    if(submitting || !current?.allowed_events?.includes(event)) return;
+    const form=$("tcActionForm");
+    const inputs=form.elements;
+    const kind=event==="issue" ? "to" : "note";
+    const options=current.receipt_options || [];
+    form.reset();
+    draft={event,revision:current.revision};
+    $("tcToField").hidden=event!=="issue";
+    inputs.to.required=event==="issue";
+    if(event==="issue") inputs.to.value=current.to || "";
+    $("tcPathField").hidden=event!=="receipt" || !options.length;
+    inputs.path.replaceChildren(new Option("使用文字摘要", ""));
+    if(event==="receipt"){
+      for(const receipt of options) inputs.path.add(new Option(receipt.name,receipt.path));
+      if(options.length) inputs.path.selectedIndex=1;
+    }
+    $("tcNoteLabel").textContent=event==="returned" ? "退回原因" : event==="receipt" && !options.length ? "回执摘要" : "备注（可选）";
+    inputs.note.required=event==="returned" || (event==="receipt" && !inputs.path.value);
+    $("tcActionHelp").textContent={
+      issue:"卡片发给接卡人后，在这里登记。",
+      receipt:"选择已发现的回执，或者填写收到的文字回执摘要。",
+      verified:"确认你已查看回执并核对通过。",
+      returned:"写明接卡人需要修改或补交的内容。",
+      done:"确认任务工作已经结束。",
+    }[event];
+    $("tcSave").textContent=actionLabel(current,event);
+    $("tcSave").disabled=false;
+    form.hidden=false;
+    actionMessage("");
+    (event==="receipt" && options.length ? inputs.path : inputs[kind]).focus();
+  }
+
+  async function saveAction(event){
+    event.preventDefault();
+    if(!draft || !current || submitting || draft.revision!==current.revision) return;
+    const inputs=$("tcActionForm").elements;
+    const payload={card:current.id,event:draft.event,expected_revision:draft.revision};
+    const note=inputs.note.value.trim();
+    if(note) payload.note=note;
+    if(payload.event==="issue") payload.to=inputs.to.value.trim();
+    if(payload.event==="receipt" && inputs.path.value) payload.path=inputs.path.value;
+    if((payload.event==="issue" && !payload.to) || (payload.event==="returned" && !note) ||
+       (payload.event==="receipt" && !payload.path && !note)){
+      actionMessage("请填写必需的信息后再保存。");
+      return;
+    }
+    submitting=true;
+    $("tcSave").disabled=true;
+    $("tcCancelAction").disabled=true;
+    for(const button of $("tcActions").children) button.disabled=true;
+    actionMessage("正在保存…");
+    try{
+      const result=await readResponse(await ReviewCenter.taskcardEvent(payload));
+      ++loadSequence;
+      const row=result.card;
+      if(!row){
+        closeAction();
+        actionMessage("登记已保存。任务卡现已移出列表。");
+        await load();
+        return;
+      }
+      const old=data.cards.find(card=>card.id===row.id);
+      if(old && old.state!==row.state){
+        data.counts[old.state]--;
+        data.counts[row.state]=(data.counts[row.state] || 0)+1;
+      }
+      data.cards=data.cards.map(card=>card.id===row.id ? row : card);
+      current=row;
+      closeAction();
+      facts(row);
+      actionMessage("已保存到发卡台账。");
+      render();
+      $("tcActionMessage").tabIndex=-1;
+      $("tcActionMessage").focus({preventScroll:true});
+      load();
+    }catch(problem){
+      actionMessage(problem.message);
+      if(problem.status===409) await load();
+    }finally{
+      submitting=false;
+      $("tcCancelAction").disabled=false;
+      $("tcSave").disabled=!!draft && draft.revision!==current?.revision;
+      for(const button of $("tcActions").children) button.disabled=false;
+      if(current && !draft) actionOptions(current);
+    }
+  }
+
   async function showDoc(path, title){
+    const sequence=++documentSequence;
     $("tcDocTitle").textContent = title; $("tcDocMeta").textContent = "读取中…"; $("tcDoc").innerHTML = "";
     try{
       const f = await get("api/taskcards/file?path="+encodeURIComponent(path));
+      if(sequence!==documentSequence) return;
       $("tcDocMeta").textContent = base(f.path)+" · sha256 "+f.sha256.slice(0,12)+(f.truncated?" · 太长，只显示前 256 KB":"");
       $("tcDoc").innerHTML = ReviewCenter.markdown(f.text);
-    }catch(e){ $("tcDocMeta").textContent = ""; $("tcDoc").innerHTML = `<p class="foot">${esc(e.message)}</p>`; }
+    }catch(e){ if(sequence===documentSequence){ $("tcDocMeta").textContent = ""; $("tcDoc").innerHTML = `<p class="foot">${esc(e.message)}</p>`; } }
   }
 
   function open(id){
     const row = data && data.cards.find(r=>r.id===id); if(!row) return;
     current=row; seen[row.id]=row.updated; stash();
     $("tcDialogTitle").textContent = `卡 ${row.id}：${row.title}`;
-    facts(row); showDoc(row.path, "卡片原文");
+    closeAction();
+    actionMessage("");
+    facts(row);
+    actionOptions(row);
+    showDoc(row.path, "卡片原文");
     if(!$("tcDialog").open) $("tcDialog").showModal();
     render();
   }
 
   $("tcBody").addEventListener("click", e=>{ const tr=e.target.closest("tr[data-id]"); if(tr) open(Number(tr.dataset.id)); });
-  $("tcBody").addEventListener("keydown", e=>{ if(e.key!=="Enter") return; const tr=e.target.closest("tr[data-id]"); if(tr) open(Number(tr.dataset.id)); });
+  $("tcActions").addEventListener("click", e=>{ const button=e.target.closest("button[data-event]"); if(button) editAction(button.dataset.event); });
+  $("tcActionForm").addEventListener("submit", saveAction);
+  $("tcActionForm").elements.path.addEventListener("change", e=>{
+    const hasFile=!!e.target.value;
+    $("tcActionForm").elements.note.required=!hasFile;
+    $("tcNoteLabel").textContent=hasFile ? "备注（可选）" : "回执摘要";
+  });
+  $("tcCancelAction").addEventListener("click", ()=>{
+    const event=draft?.event;
+    closeAction();
+    actionMessage("");
+    Array.from($("tcActions").children).find(button=>button.dataset.event===event)?.focus();
+  });
   $("tcReceipts").addEventListener("click", e=>{ const b=e.target.closest("button[data-path]"); if(b) showDoc(b.dataset.path, "回执原文"); });
   $("tcShowCard").addEventListener("click", ()=>{ if(current) showDoc(current.path, "卡片原文"); });
-  $("tcClose").addEventListener("click", ()=>$("tcDialog").close());
-  $("tcFilter").addEventListener("click", e=>{ const b=e.target.closest("button[data-f]"); if(!b) return; filter=b.dataset.f;
-    $("tcFilter").querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed", String(x===b))); render(); });
+  $("tcClose").addEventListener("click", ()=>{ if(!submitting) $("tcDialog").close(); });
+  $("tcDialog").addEventListener("cancel", event=>{ if(submitting) event.preventDefault(); });
+  $("tcDialog").addEventListener("close", ()=>{
+    if(current){
+      const opener=$("tcBody").querySelector(`tr[data-id="${CSS.escape(String(current.id))}"] button`);
+      (opener || $("tcSummary")).focus({preventScroll:true});
+    }
+    current=null;
+    ++documentSequence;
+  });
+  function selectFilter(event){
+    const button=event.target.closest("button[data-f]");
+    if(!button) return;
+    filter=button.dataset.f;
+    render();
+  }
+  $("tcFilter").addEventListener("click",selectFilter);
+  $("tcKpis").addEventListener("click",selectFilter);
   $("tcSearch").addEventListener("input", e=>{ query=e.target.value; render(); });
   // 不在这一页时也低频刷新，让标签上的“回执待核对”数字跟上
   const tick = ()=>{ if(!document.hidden) load(); };

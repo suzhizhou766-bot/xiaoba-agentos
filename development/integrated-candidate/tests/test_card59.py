@@ -260,14 +260,15 @@ class Card59PolicyTests(unittest.TestCase):
         self.assertEqual('cc41e0e5749d06be7c7020b5733e7fd04103ee38398288b245b8ec0eef76a00b',hashlib.sha256(PREVIOUS.read_bytes()).hexdigest())
         previous=json.loads(PREVIOUS.read_text())
         previous_v1618=json.loads((Path(__file__).with_name('fixtures')/'review-ui-v1.6.18.json').read_text())
+        previous_v1622=json.loads((Path(__file__).with_name('fixtures')/'review-ui-v1.6.22.json').read_text())
         current=json.loads((REPO/'development/integrated-candidate/src/xiaoba_agentos/review_ui_assets/manifest.json').read_text())
         prev_after={(v['base'],v['relative']):v['after_sha256'] for v in previous['files']}
         v1618_after={(v['base'],v['relative']):v['after_sha256'] for v in previous_v1618['files']}
-        current_before={(v['base'],v['relative']):v['before_sha256'] for v in current['files']}
+        v1622_before={(v['base'],v['relative']):v['before_sha256'] for v in previous_v1622['files']}
         # Unchanged assets keep their v1.6.10 -> current chain; xiaoba-monitor.html chains from v1.6.18 after_sha256.
         expected_before=dict(prev_after)
         expected_before[('assistant', '工具/小八监看/xiaoba-monitor.html')]=v1618_after[('assistant', '工具/小八监看/xiaoba-monitor.html')]
-        self.assertEqual(expected_before,{key:current_before[key] for key in expected_before})
+        self.assertEqual(expected_before,{key:v1622_before[key] for key in expected_before})
         self.assertEqual({
             ('assistant', '工具/小八监看/monitor_core/agentos_config.py'): None,
             ('assistant', '工具/小八监看/monitor_core/config.py'): '543d1d0210acf2bf151cfa693b04436cee19afb5c30c78293adef34be2a86bad',
@@ -277,7 +278,20 @@ class Card59PolicyTests(unittest.TestCase):
             ('assistant', '工具/小八监看/monitor_core/web.py'): '18476caeeef51f384a730fca91c8ddf43500571f0bec90fb8f906a495d884555',
             ('assistant', '工具/小八监看/monitor-keypool.js'): None,
             ('assistant', '工具/小八监看/monitor-review-center.js'): '94ab2cab27e5cf499d4587ad21dfd70b815dbded52d96757013c75dc4ec25844',
-        }, {key: value for key, value in current_before.items() if key not in expected_before})
+        }, {key: value for key, value in v1622_before.items() if key not in expected_before})
+        previous_entries={v['asset']:v for v in previous_v1622['files']}
+        current_entries={v['asset']:v for v in current['files']}
+        for asset, old in previous_entries.items():
+            new=current_entries[asset]
+            if asset in {'xiaoba-monitor.html', 'monitor-review-center.js'}:
+                self.assertEqual((old['base'], old['relative'], old['after_sha256']),
+                                 (new['base'], new['relative'], new['before_sha256']))
+            else:
+                self.assertEqual(old, new)
+        self.assertEqual({
+            'monitor_taskcards.py': '9d980e2605b5758176faf17a01d4e2307d72eb3deb37c11f0d0b95f4d4a8b265',
+            'monitor_taskcards_routes.py': '500a286b9a3cb0d913116692804009a8b93c7e2143f118d5d223a35915cc003e',
+        }, {asset:entry['before_sha256'] for asset,entry in current_entries.items() if asset not in previous_entries})
 
     def test_B3_release_tool_declares_marker(self):
         import importlib.util

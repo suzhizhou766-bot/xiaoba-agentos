@@ -9,6 +9,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const PAGE = path.join(__dirname, '..', 'xiaoba-monitor.html');
+const REVIEW_SCRIPT = path.join(__dirname, '..', 'monitor-review-center.js');
 const NOW = 2_000_000_000_000;
 const STEP_TEXT = {
   record: '写入正式审核记录',
@@ -65,6 +66,11 @@ class Element {
   querySelector(name) {
     if (!this.children.has(name)) this.children.set(name, new Element());
     return this.children.get(name);
+  }
+  querySelectorAll(name) {
+    // Progress fixtures carry no validation-basis confirmations.
+    assert.equal(name, '.rc-basis-confirm');
+    return [];
   }
   showModal() { this.open = true; }
   close() {
@@ -161,15 +167,17 @@ function harness(initial) {
     },
   });
   const page = fs.readFileSync(PAGE, 'utf8');
-  const begin = page.indexOf('const ReviewCenter = (() => {');
-  const end = page.indexOf('\nTabs.show(', begin);
+  assert.match(page, /<script\s+src="\/monitor-review-center\.js"><\/script>/);
+  const script = fs.readFileSync(REVIEW_SCRIPT, 'utf8');
+  const begin = script.indexOf('const ReviewCenter = (() => {');
+  const end = script.indexOf('\n})();', begin);
   assert.ok(begin >= 0 && end > begin, 'the actual ReviewCenter closure must be found');
-  let source = page.slice(begin, end);
-  assert.match(source, /return \{open, refresh, badge\};/, 'production exports are unchanged');
+  let source = script.slice(begin, end + '\n})();'.length);
+  assert.match(source, /return \{open, refresh, badge, markdown, taskcardEvent\};/, 'production exports are unchanged');
   // Test-only access to existing functions; production source/export stays untouched.
-  source = source.replace('return {open, refresh, badge};',
-    'return {open, refresh, badge, __test: {submit, openSummary, select, closeDialog}};');
-  vm.runInContext(source + '\nglobalThis.review = ReviewCenter;', context, { filename: PAGE });
+  source = source.replace('return {open, refresh, badge, markdown, taskcardEvent};',
+    'return {open, refresh, badge, markdown, taskcardEvent, __test: {submit, openSummary, select, closeDialog}};');
+  vm.runInContext(source + '\nglobalThis.review = ReviewCenter;', context, { filename: REVIEW_SCRIPT });
   h.rc = context.review;
   h.fn = h.rc.__test;
   h.poll = () => {

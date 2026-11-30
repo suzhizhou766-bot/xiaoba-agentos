@@ -71,6 +71,8 @@ _MONITOR_UI_PROJECTIONS: tuple[tuple[str, str], ...] = (
     ("monitor_core/modules/overview.py", "src/xiaoba_agentos/review_ui_assets/monitor_overview.py"),
     ("monitor_core/modules/review.py", "src/xiaoba_agentos/review_ui_assets/monitor_review.py"),
     ("monitor_core/modules/system.py", "src/xiaoba_agentos/review_ui_assets/monitor_system.py"),
+    ("monitor_core/taskcards.py", "src/xiaoba_agentos/review_ui_assets/monitor_taskcards.py"),
+    ("monitor_core/modules/taskcards.py", "src/xiaoba_agentos/review_ui_assets/monitor_taskcards_routes.py"),
     ("monitor_core/web.py", "src/xiaoba_agentos/review_ui_assets/monitor_web.py"),
     ("xiaoba-monitor.html", "src/xiaoba_agentos/review_ui_assets/xiaoba-monitor.html"),
     ("monitor-keypool.js", "src/xiaoba_agentos/review_ui_assets/monitor-keypool.js"),

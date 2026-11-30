@@ -47,6 +47,7 @@ class OpenReviewModule(Module):
                 Route('GET', '/open-review', self.page, 'page'),
                 Route('GET', '/open-review.js', self.script, 'page'),
                 Route('GET', '/open-review-native.js', self.native_script, 'page'),
+                Route('GET', '/api/open-review/materials', self.materials, 'read'),
                 Route('GET', '/api/open-review/state', self.state, 'read'),
                 Route('POST', '/api/open-review/revision-host-plan', self.revision_host_plan, 'write'),
                 Route('POST', '/api/open-review/revision-host-receipt', self.revision_host_receipt, 'write'),
@@ -100,6 +101,9 @@ class OpenReviewModule(Module):
 
     def native_script(self, req):
         return Response(200, Path(__file__).with_name('native-center.js').read_bytes(), 'text/javascript; charset=utf-8')
+
+    def materials(self, req):
+        return 200, {'ok': True, 'materials': self.store.decision_materials()}
 
     def state(self, req):
         # 监看页面刷新时自动收取桌面节点已写完的文件回执（小八自动收）。

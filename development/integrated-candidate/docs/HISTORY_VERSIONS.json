@@ -467,6 +467,18 @@
       "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
       "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
       "file_disposition": "基于已上线v1.6.21；不创建备份，切换与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.23",
+      "release_date": "2026-11-30",
+      "status": "candidate",
+      "summary": "监看中心两项操作修复（基于 v1.6.22 基线单提补丁，仅含本两项及发版元数据）：① 裁决中心「Agent 池独立审查材料」支持从同版本审查材料直接打开原卡可用操作区（待初审进入裁决区、已初审待验证进入原卡可用操作区）或已办结原卡结果页，按完整候选编号与正文 SHA-256 绑定，旧版材料或正文已变更时阻断误裁决并提示核对新版；② 监看中心「任务卡」页支持顶部八项状态精确点击筛选，历史卡单列不混入台账完成统计，详情页按当前状态提供发卡、回执核对、退回、重发和完成登记并带乐观版本并发保护。包外 UI 清单由 12 项扩充至 14 项（新增 monitor_taskcards.py 与 monitor_taskcards_routes.py），共 4 项监看资产变更随 review-ui-install 同步。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.22。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.22；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
     }
   ]
 }

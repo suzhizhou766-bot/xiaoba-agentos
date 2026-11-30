@@ -52,7 +52,7 @@ class FixtureMixin:
             self.store.register_source({'reviewer_id': reviewer, 'kind': kind,
                 'source_ref': ref, 'provenance': '隔离测试夹具，未调用真实后台'})
 
-    def make_method_candidate(self):
+    def make_method_candidate(self, *, approve=True):
         """Create a method candidate through the J11b two-review value gate."""
         import hashlib
         from xiaoba_agentos.value_queue import defer_tx
@@ -108,7 +108,8 @@ class FixtureMixin:
         self.store.deliver(self.inbox)
         candidate = self.native.get_memory_candidate(task_id)
         self.assertEqual('pending_delivery_review', candidate['status'])
-        self.native.review_memory(task_id, 'delivery', 'approve', 'TEST initial review', candidate_hash)
+        if approve:
+            self.native.review_memory(task_id, 'delivery', 'approve', 'TEST initial review', candidate_hash)
         return {'task_id': task_id, 'staged_path': str(path), 'evidence_sha256': candidate_hash}
 
     def request(self, **kwargs):
@@ -433,6 +434,42 @@ class HttpTest(FixtureMixin, unittest.TestCase):
         self.assertEqual(state['requests'][0]['state'],'submitted')
         self.assertEqual(len(state['decision_packets']),1)
         self.assertEqual(self.count('memory_reviews'),1)
+
+    def test_materials_link_same_version_to_initial_feedback_without_writes(self):
+        candidate = self.make_method_candidate(approve=False)
+        code, result = self.fetch('/api/open-review/materials')
+        self.assertEqual(200, code)
+        [pending] = result['materials']
+        self.assertEqual('pending_delivery_review', pending['candidate_status'])
+        self.assertEqual('review', pending['candidate_action'])
+        self.assertEqual([], pending['decisions'])
+        self.native.review_memory(candidate['task_id'], 'delivery', 'approve', 'TEST initial review',
+                                  candidate['evidence_sha256'])
+        before = self.native.path.read_bytes()
+        code, result = self.fetch('/api/open-review/materials')
+        self.assertEqual(200, code)
+        [material] = result['materials']
+        self.assertEqual(candidate['task_id'], material['candidate_id'])
+        self.assertEqual(candidate['evidence_sha256'], material['candidate_sha256'])
+        self.assertEqual('delivery_approved', material['candidate_status'])
+        self.assertEqual('view', material['candidate_action'])
+        self.assertTrue(material['same_version'])
+        self.assertEqual(['FAIL', 'FAIL'], [vote['verdict'] for vote in material['verdicts']])
+        [decision] = material['decisions']
+        self.assertEqual(('delivery', 'approve', 'TEST initial review'),
+                         (decision['stage'], decision['decision'], decision['note']))
+        self.assertNotIn('subject', material)
+        self.assertEqual(before, self.native.path.read_bytes())
+
+        # Make the intake projection mark the old request stale through its own workflow.
+        self.assertEqual('stale', self.store.get(material['request_id'])['state'])
+        code, result = self.fetch('/api/open-review/materials')
+        self.assertEqual(200, code)
+        [historical] = result['materials']
+        self.assertFalse(historical['current'])
+        self.assertTrue(historical['same_version'])
+        self.assertEqual([decision], historical['decisions'])
+        self.assertEqual('view', historical['candidate_action'])
 
     def test_http_resume_and_diff_require_csrf(self):
         for endpoint in ('resume','diff'):

@@ -1,9 +1,4 @@
-"""任务卡模块：给“任务卡”页提供发卡台账的只读视图。
-
-页面只读：列出任务卡目录里的卡、每张卡的状态（发了没有、发给谁、回执到了没有、核对了没有），
-以及卡和回执的原文。登记发卡、回执、核对由宿主 Agent 用 tools/taskcard.py 写进台账，
-页面每 10 秒刷新一次就能看到。这里不改任何文件、不调用小八入口、不碰数据库。
-"""
+"""任务卡列表、回执查看与发卡台账登记。"""
 import threading
 import time
 
@@ -35,6 +30,7 @@ class TaskCardsModule(Module):
         return [
             Route("GET", "/api/taskcards", self.listing, "read"),
             Route("GET", "/api/taskcards/file", self.file, "read"),
+            Route("POST", "/api/taskcards/events", self.record_event, "write", max_body=32 * 1024),
         ]
 
     def _snapshot(self):
@@ -63,10 +59,31 @@ class TaskCardsModule(Module):
         except OSError as exc:
             return error(404, "读不到这个文件：%s" % str(exc)[:200])
 
+    def record_event(self, req):
+        try:
+            data = req.json()
+            required = {"card", "event", "expected_revision"}
+            if not required <= data.keys() or data.keys() - (required | {"to", "note", "path"}):
+                return error(400, "需要卡号、操作和任务卡版本")
+            with self._lock:
+                record, row = self.board.record_event(**data)
+                self._cached = (0.0, None)
+            return json_response(200, {"ok": True, "event": record, "card": row})
+        except taskcards.Conflict as exc:
+            return error(409, str(exc))
+        except PermissionError as exc:
+            return error(403, str(exc))
+        except ValueError as exc:
+            return error(400, str(exc))
+        except OSError as exc:
+            self.ctx.log(self.id, "任务卡登记失败", "warn", error=str(exc)[:200])
+            return error(503, "发卡台账或回执文件暂时无法访问")
+
     def health(self):
         missing = [str(item) for item in self.board.card_dirs if not item.is_dir()]
         if not self.board.card_dirs:
             return {"status": "warn", "detail": "没有配置任务卡目录"}
         if missing:
             return {"status": "warn", "detail": "任务卡目录不存在：%s" % "、".join(missing)}
-        return {"status": "ok"}
+        warning = self.board.ledger_warning()
+        return {"status": "warn", "detail": warning} if warning else {"status": "ok"}

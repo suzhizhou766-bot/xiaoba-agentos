@@ -8,11 +8,14 @@
 - 没登记过的卡按卡里的“开始条件”推断：写着“现在可发”的算待发，写着“已完成”的算历史卡，其它算等待条件。
 - 工作区里文件名带“回执”和“卡N”的 .md/.txt 文件当作自动发现的回执，比最近一次发卡更新就提示待核对。
 """
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -30,6 +33,17 @@ STATE_TEXT = {
     "returned": "退回返工", "verified": "已核对", "done": "已完成", "history": "已完成（历史）",
 }
 EVENT_STATE = {"issue": "issued", "receipt": "receipt", "returned": "returned", "verified": "verified", "done": "done"}
+ACTIONS = {
+    "ready": ("issue",),
+    "issued": ("receipt",),
+    "receipt": ("verified", "returned"),
+    "returned": ("issue",),
+    "verified": ("done",),
+}
+
+
+class Conflict(ValueError):
+    """The card or its evidence changed, or the requested transition is unavailable."""
 
 CARD_FILE_RE = re.compile(r"^卡(\d+)-.+\.md$")
 TITLE_RE = re.compile(r"^#\s*(.*?任务卡\s*(\d+)\s*[：:]\s*(.+?))\s*$")
@@ -50,12 +64,36 @@ def _field(lines, name):
     return ""
 
 
-def _sha(path):
+def _hash_file(handle):
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(65536), b""):
-            digest.update(block)
+    for block in iter(lambda: handle.read(65536), b""):
+        digest.update(block)
     return digest.hexdigest()
+
+
+def _sha(path):
+    with open(path, "rb") as handle:
+        return _hash_file(handle)
+
+
+def _file_revision(info):
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size]
+
+
+def _known_receipt_sha(path, revision):
+    """Read the exact regular file observed in the receipt list."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or _file_revision(before) != revision:
+                raise Conflict("回执文件已变化，请刷新后核对")
+            sha256 = _hash_file(handle)
+            if _file_revision(os.fstat(fd)) != revision or _file_revision(path.lstat()) != revision:
+                raise Conflict("回执文件已变化，请刷新后核对")
+            return sha256
+    except FileNotFoundError:
+        raise Conflict("回执文件已变化，请刷新后核对") from None
 
 
 def read_card(path):
@@ -64,9 +102,14 @@ def read_card(path):
     if not match:
         return None
     try:
-        stat = path.stat()
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            head = [handle.readline().rstrip("\n") for _ in range(12)]
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            head = [handle.readline(MAX_TEXT).rstrip("\n") for _ in range(12)]
+            if _file_revision(before) != _file_revision(path.lstat()):
+                return None
     except OSError:
         return None
     title_match = TITLE_RE.match(head[0] if head else "")
@@ -82,8 +125,9 @@ def read_card(path):
         "start": _field(head, "开始条件"),
         "who": _field(head, "适合谁接"),
         "path": str(path),
-        "mtime": stat.st_mtime,
-        "size": stat.st_size,
+        "mtime": before.st_mtime,
+        "size": before.st_size,
+        "file_revision": _file_revision(before),
     }
 
 
@@ -100,34 +144,67 @@ class Ledger:
     """发卡台账（JSONL，只追加）。"""
 
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = Path(path) if path else None
 
-    def events(self):
-        if not self.path.is_file():
-            return []
-        if self.path.stat().st_size > MAX_LEDGER:
+    def events(self, handle=None):
+        if handle is None:
+            if self.path is None:
+                return []
+            try:
+                with self.locked(write=False) as reader:
+                    return self.events(reader)
+            except FileNotFoundError:
+                return []
+        if os.fstat(handle.fileno()).st_size > MAX_LEDGER:
             raise ValueError("发卡台账超过 8 MB，请先归档旧记录")
+        handle.seek(0)
         out = []
-        with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
-            for number, line in enumerate(handle, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    out.append({"bad_line": number})
-                    continue
-                if isinstance(item, dict) and item.get("event") in EVENTS and isinstance(item.get("card"), int):
-                    out.append(item)
-                else:
-                    out.append({"bad_line": number})
+        for number, line in enumerate(handle, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line.decode("utf-8"))
+            except (ValueError, UnicodeError):
+                item = None
+            timestamp = item.get("at") if isinstance(item, dict) else None
+            if (isinstance(item, dict) and isinstance(item.get("event"), str)
+                    and item["event"] in EVENTS and type(item.get("card")) is int
+                    and item["card"] > 0 and type(timestamp) in (int, float)
+                    and abs(timestamp) <= 253402300799 and math.isfinite(timestamp)):
+                out.append(item)
+            else:
+                out.append({"bad_line": number})
         return out
 
+    @contextmanager
+    def locked(self, *, write):
+        if self.path is None:
+            raise ValueError("没有配置发卡台账")
+        mode = (os.O_RDWR | os.O_APPEND | os.O_CREAT) if write else os.O_RDONLY
+        if write:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, mode | os.O_NONBLOCK | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "r+b" if write else "rb", buffering=0) as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("发卡台账不是普通文件")
+            fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+            yield handle
+
     def append(self, card, event, *, by="", to="", note="", path="", now=None):
+        # The CLI uses this entry for trusted manual corrections and legacy events.
+        record = self.record(card, event, by=by, to=to, note=note, path=path, now=now)
+        with self.locked(write=True) as handle:
+            if now is None:
+                record["at"] = round(time.time(), 3)
+            self.write(handle, record)
+        return record
+
+    @staticmethod
+    def record(card, event, *, by="", to="", note="", path="", sha256=None, now=None):
         if event not in EVENTS:
             raise ValueError("未知事件：%s（可用：%s）" % (event, "、".join(EVENTS)))
-        if not isinstance(card, int) or card <= 0:
+        if type(card) is not int or card <= 0:
             raise ValueError("卡号必须是正整数")
         note = str(note or "").strip()
         if len(note) > MAX_NOTE:
@@ -137,24 +214,35 @@ class Ledger:
             value = str(value or "").strip()
             if value:
                 record[key] = value[:MAX_NOTE]
-        if path:
+        if sha256 is not None:
+            record.update(path=path, sha256=sha256)
+        elif path:
             target = Path(path).expanduser().resolve()
             if not target.is_file():
                 raise ValueError("回执文件不存在：%s" % target)
-            record["path"] = str(target)
-            record["sha256"] = _sha(target)
+            record.update(path=str(target), sha256=_sha(target))
         if event == "receipt" and not path and not note:
-            raise ValueError("登记回执要给 --path（回执文件）或 --note（回执贴在对话里时写摘要）")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            os.write(fd, line.encode("utf-8"))
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            raise ValueError("登记回执需要回执文件或摘要")
         return record
+
+    @staticmethod
+    def write(handle, record):
+        size = handle.seek(0, os.SEEK_END)
+        prefix = b""
+        if size:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                prefix = b"\n"
+        payload = prefix + (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        if size + len(payload) > MAX_LEDGER:
+            raise ValueError("发卡台账超过 8 MB，请先归档旧记录")
+        try:
+            if handle.write(payload) != len(payload):
+                raise OSError("未能完整写入发卡台账")
+            os.fsync(handle.fileno())
+        except OSError:
+            handle.truncate(size)
+            raise
 
 
 def scan_receipts(root, depth=3):
@@ -186,14 +274,17 @@ def scan_receipts(root, depth=3):
                 continue
             for number in {int(m.group(1)) for m in RECEIPT_CARD_RE.finditer(name)}:
                 try:
-                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                    info = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                found.setdefault(number, []).append({"path": entry.path, "mtime": mtime, "name": name})
+                found.setdefault(number, []).append({
+                    "path": entry.path, "mtime": info.st_mtime, "name": name,
+                    "file_revision": _file_revision(info),
+                })
 
-    walk(str(root), 1)
+    walk(str(root.resolve()), 1)
     for items in found.values():
-        items.sort(key=lambda item: item["mtime"])
+        items.sort(key=lambda item: (item["mtime"], item["path"]))
     return found
 
 
@@ -223,60 +314,162 @@ class Board:
     def find_card(self, number):
         return self.cards().get(number)
 
+    def ledger_warning(self):
+        if self.ledger.path is None:
+            return "没有配置发卡台账，任务卡仅供查看"
+        if self.ledger.path.is_symlink() or (self.ledger.path.exists() and not self.ledger.path.is_file()):
+            return "发卡台账路径需要指向普通文件"
+        if not self.ledger.path.exists():
+            return "尚无发卡台账。历史状态来自卡片文字，首次登记待发卡片时会创建台账。"
+        return ""
+
     def snapshot(self):
-        cards = self.cards()
-        warnings = []
+        warning = self.ledger_warning()
+        warnings = [warning] if warning else []
+        writable = self.ledger.path is not None
         try:
             events = self.ledger.events()
         except (OSError, ValueError) as exc:
-            events, warnings = [], ["发卡台账读不了：%s" % exc]
+            events, writable = [], False
+            warnings.append("发卡台账读不了：%s" % exc)
+        return self._snapshot(events, warnings, writable=writable)
+
+    def _snapshot(self, events, warnings, *, writable=True, card_number=None):
+        cards = self.cards()
         bad = [item["bad_line"] for item in events if "bad_line" in item]
         if bad:
-            warnings.append("发卡台账有 %d 行格式不对（第 %s 行），已跳过" % (len(bad), "、".join(map(str, bad[:5]))))
-        events = [item for item in events if "bad_line" not in item]
-        receipts = scan_receipts(self.receipt_root, self.receipt_depth) if self.receipt_root else {}
-
+            writable = False
+            warnings.append("发卡台账有 %d 行格式不对（第 %s 行），已跳过。网页暂不能登记。" %
+                            (len(bad), "、".join(map(str, bad[:5]))))
         by_card = {}
         for item in events:
-            by_card.setdefault(item["card"], []).append(item)
+            if "card" in item:
+                by_card.setdefault(item["card"], []).append(item)
         unknown = sorted(set(by_card) - set(cards))
         if unknown:
             warnings.append("台账里登记了找不到卡文件的卡：%s" % "、".join("卡 %d" % n for n in unknown))
+        receipts = scan_receipts(self.receipt_root, self.receipt_depth) if self.receipt_root else {}
+        if card_number is not None:
+            cards = {card_number: cards[card_number]} if card_number in cards else {}
 
-        rows = []
-        for number, card in cards.items():
-            history = sorted(by_card.get(number, []), key=lambda item: item["at"])
-            state = inferred_state(card["start"])
-            source = "inferred"
-            issued_at = to = None
-            last_check = 0.0
-            for item in history:
-                if item["event"] in EVENT_STATE:
-                    state, source = EVENT_STATE[item["event"]], "ledger"
-                if item["event"] == "issue":
-                    issued_at, to = item["at"], item.get("to") or to
-                if item["event"] in ("verified", "returned", "done", "receipt"):
-                    last_check = max(last_check, item["at"])
-            registered = {item.get("path") for item in history if item.get("path")}
-            found = [dict(item, registered=item["path"] in registered) for item in receipts.get(number, [])]
-            # 自动发现的回执比最近一次发卡、核对都新：提示待核对
-            fresh = [item for item in found if not item["registered"] and issued_at and item["mtime"] > max(issued_at, last_check)]
-            if fresh and state in ("issued", "returned"):
-                state, source = "receipt", "found"
-            receipt_events = [item for item in history if item["event"] == "receipt"]
-            latest_receipt = max([item["at"] for item in receipt_events] + [item["mtime"] for item in found] or [0]) or None
-            rows.append(dict(card, state=state, state_text=STATE_TEXT[state], state_source=source,
-                             issued_at=issued_at, to=to, events=history, receipts_found=found,
-                             receipt_count=len(receipt_events) + sum(1 for item in found if not item["registered"]),
-                             latest_receipt=latest_receipt,
-                             updated=max([card["mtime"]] + [item["at"] for item in history] + [item["mtime"] for item in found])))
+        rows = [self._row(card, by_card.get(number, []), receipts.get(number, []), writable)
+                for number, card in cards.items()]
         rows.sort(key=lambda row: -row["id"])
         counts = {state: 0 for state in STATES}
         for row in rows:
             counts[row["state"]] += 1
         return {"ok": True, "cards": rows, "counts": counts, "warnings": warnings,
-                "card_dirs": [str(item) for item in self.card_dirs], "ledger": str(self.ledger.path),
-                "generated_at": time.time()}
+                "card_dirs": [str(item) for item in self.card_dirs],
+                "ledger": str(self.ledger.path) if self.ledger.path else "", "generated_at": time.time()}
+
+    @staticmethod
+    def _row(card, history, receipts, writable):
+        history = sorted(history, key=lambda item: item["at"])
+        state, source = inferred_state(card["start"]), "inferred"
+        issued_at = to = None
+        last_check = 0.0
+        for item in history:
+            if item["event"] in EVENT_STATE:
+                state, source = EVENT_STATE[item["event"]], "ledger"
+            if item["event"] == "issue":
+                issued_at, to = item["at"], item.get("to") or to
+            if item["event"] in ("verified", "returned", "done", "receipt"):
+                last_check = max(last_check, item["at"])
+        registered = {item["path"]: item for item in history if isinstance(item.get("path"), str) and item["path"]}
+        found = [dict(item, registered=item["path"] in registered) for item in receipts]
+        fresh = [item for item in found
+                 if issued_at and item["mtime"] > max(issued_at, last_check)
+                 and item["file_revision"] != registered.get(item["path"], {}).get("file_revision")]
+        allowed = ACTIONS.get(state, ())
+        if fresh and state in ("issued", "returned"):
+            allowed = ("receipt", "issue") if state == "returned" else ("receipt",)
+            state, source = "receipt", "found"
+        revision = hashlib.sha256(json.dumps(
+            [card["path"], card["file_revision"], history, found],
+            ensure_ascii=False, sort_keys=True,
+        ).encode("utf-8")).hexdigest()
+        receipt_events = [item for item in history if item["event"] == "receipt"]
+        latest_receipt = max([item["at"] for item in receipt_events] + [item["mtime"] for item in found] or [0]) or None
+        return dict(card, state=state, state_text=STATE_TEXT[state], state_source=source,
+                    issued_at=issued_at, to=to, events=history, receipts_found=found,
+                    receipt_options=fresh if writable and "receipt" in allowed else [], revision=revision,
+                    allowed_events=list(allowed) if writable else [],
+                    receipt_count=len(receipt_events) + sum(1 for item in found if not item["registered"]),
+                    latest_receipt=latest_receipt,
+                    updated=max([card["mtime"]] + [item["at"] for item in history] + [item["mtime"] for item in found]))
+
+    def record_event(self, card, event, expected_revision, *, to="", note="", path=""):
+        if type(card) is not int or card <= 0:
+            raise ValueError("卡号必须是正整数")
+        if not isinstance(event, str) or event not in EVENT_STATE:
+            raise ValueError("未知任务卡操作")
+        if not isinstance(expected_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_revision):
+            raise ValueError("需要当前任务卡版本")
+        if any(not isinstance(value, str) or len(value) > limit
+               for value, limit in ((to, MAX_NOTE), (note, MAX_NOTE), (path, 4096))):
+            raise ValueError("接收人、说明或回执路径格式无效")
+        if (to and event != "issue") or (path and event != "receipt"):
+            raise ValueError("本操作不接受这些字段")
+        if event == "issue" and not to.strip():
+            raise ValueError("请填写任务卡接收人")
+        if event == "returned" and not note.strip():
+            raise ValueError("请填写退回原因")
+        if event == "receipt" and not (path or note.strip()):
+            raise ValueError("登记回执需要回执文件或摘要")
+        if self.ledger.path is None:
+            raise Conflict("没有配置发卡台账")
+        if not self.ledger.path.exists():
+            self._check_event(self.snapshot(), card, event, expected_revision, path)
+        with self.ledger.locked(write=True) as handle:
+            events = self.ledger.events(handle)
+            snapshot = self._snapshot(events, [], card_number=card)
+            row, receipt = self._check_event(snapshot, card, event, expected_revision, path)
+            if event == "verified":
+                self._check_registered_receipt(row)
+            last_at = max((item["at"] for item in row["events"]), default=0)
+            sha256 = _known_receipt_sha(Path(receipt["path"]), receipt["file_revision"]) if receipt else None
+            record = self.ledger.record(card, event, by="监看中心", to=to, note=note, path=path,
+                                        sha256=sha256, now=max(time.time(), last_at))
+            if receipt:
+                record["file_revision"] = receipt["file_revision"]
+            self.ledger.write(handle, record)
+            row = self._row(row, row["events"] + [record], row["receipts_found"], writable=True)
+        return record, row
+
+    def _check_event(self, snapshot, card, event, expected_revision, path):
+        row = next((row for row in snapshot["cards"] if row["id"] == card), None)
+        if row is None or row["revision"] != expected_revision:
+            raise Conflict("任务卡、台账或回执已变化，请刷新后核对")
+        if event not in row["allowed_events"]:
+            raise Conflict("任务卡当前无法执行此操作，请刷新后核对")
+        if not path:
+            return row, None
+        selected = next((item for item in row["receipt_options"] if item["path"] == path), None)
+        if selected is None or self.receipt_root is None:
+            raise PermissionError("只能登记本卡刚发现的回执文件")
+        source = Path(path)
+        try:
+            root = self.receipt_root.resolve(strict=True)
+            target = source.resolve(strict=True)
+            if not source.is_relative_to(root) or target != source:
+                raise PermissionError("回执路径已变化")
+        except (FileNotFoundError, RuntimeError):
+            raise Conflict("回执文件已变化，请刷新后核对") from None
+        return row, selected
+
+    @staticmethod
+    def _check_registered_receipt(row):
+        latest = next(item for item in reversed(row["events"]) if item["event"] == "receipt")
+        path, expected = latest.get("path"), latest.get("sha256")
+        if not isinstance(path, str) or not path or not isinstance(expected, str) or not expected:
+            return
+        try:
+            target = Path(path)
+            actual = _known_receipt_sha(target, _file_revision(target.lstat()))
+        except OSError:
+            raise Conflict("登记的回执文件已变化，可退回并登记新版回执") from None
+        if actual != expected:
+            raise Conflict("登记的回执文件已变化，可退回并登记新版回执")
 
     def readable(self, path):
         """页面只能读任务卡目录里的卡、台账里登记的回执和自动发现的回执。"""

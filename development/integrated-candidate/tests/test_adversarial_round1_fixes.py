@@ -133,7 +133,8 @@ class Finding1ManifestProjectionTests(unittest.TestCase):
         self.assertEqual(
             {
                 "agentos_config.py", "monitor_config.py", "monitor_overview.py", "monitor_review.py",
-                "monitor_system.py", "monitor_web.py", "workflow_query.py", "review_action.py",
+                "monitor_system.py", "monitor_taskcards.py", "monitor_taskcards_routes.py",
+                "monitor_web.py", "workflow_query.py", "review_action.py",
                 "server.py", "xiaoba-monitor.html", "monitor-keypool.js", "monitor-review-center.js",
             },
             set(TARGETS),

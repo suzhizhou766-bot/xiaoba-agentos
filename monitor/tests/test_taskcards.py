@@ -2,6 +2,7 @@
 
 全部在临时目录里造卡、台账和回执，不读真实工作区。
 """
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -169,6 +170,88 @@ class BoardTests(unittest.TestCase):
         self.board.ledger.append(43, "receipt", path=str(receipt))
         self.assertEqual(self.board.read_text(str(receipt))["text"], "回执正文")
 
+    def test_browser_revision_detects_card_and_outside_cli_updates(self):
+        first = self.rows()[43]
+        self.assertEqual(first["allowed_events"], ["issue"])
+        self.assertEqual(self.rows()[42]["allowed_events"], [])
+        self.assertEqual(self.rows()[49]["allowed_events"], [])
+        updated = self.fx.cards / "卡43-v1.6.8节点测试期限.md"
+        with updated.open("a", encoding="utf-8") as handle:
+            handle.write("补充材料。")
+        with self.assertRaises(taskcards.Conflict):
+            self.board.record_event(43, "issue", first["revision"], to="Codex")
+        self.assertFalse(self.fx.ledger.exists())
+        first = self.rows()[43]
+        self.board.ledger.append(43, "issue", to="CLI")
+        with self.assertRaises(taskcards.Conflict):
+            self.board.record_event(43, "issue", first["revision"], to="Codex")
+        self.assertEqual(self.rows()[43]["to"], "CLI")
+
+    def test_concurrent_writes_with_one_revision_commit_once(self):
+        row = self.rows()[43]
+
+        def issue(name):
+            try:
+                return self.fx.board().record_event(43, "issue", row["revision"], to=name)[0]["to"]
+            except taskcards.Conflict:
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(issue, ("A", "B")))
+        [winner] = [value for value in outcomes if value]
+        self.assertEqual(self.rows()[43]["to"], winner)
+        self.assertEqual(len(self.board.ledger.events()), 1)
+
+    def test_register_receipt_checks_version_and_hash_after_path_replacement(self):
+        ledger = self.board.ledger
+        ledger.append(43, "issue", to="Codex", now=time.time() - 60)
+        path = self.fx.root / "工作区" / "回执-卡43.md"
+        path.write_text("旧", encoding="utf-8")
+        row = self.rows()[43]
+        self.assertEqual(row["allowed_events"], ["receipt"])
+        self.assertEqual(row["receipt_options"][0]["path"], str(path.resolve()))
+        with self.assertRaises(taskcards.Conflict):
+            self.board.record_event(43, "verified", row["revision"])
+        with self.assertRaises(PermissionError):
+            self.board.record_event(43, "receipt", row["revision"], path=str(self.fx.root / "其他文件.md"))
+
+        original = path.stat()
+        replacement = path.with_name("replacement")
+        replacement.write_text("新", encoding="utf-8")
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(path)
+        with self.assertRaises(taskcards.Conflict):
+            self.board.record_event(43, "receipt", row["revision"], path=str(path.resolve()))
+
+        row = self.rows()[43]
+        record, registered = self.board.record_event(43, "receipt", row["revision"], path=str(path.resolve()))
+        self.assertEqual(record["sha256"], taskcards._sha(path))
+        self.assertEqual(registered["allowed_events"], ["verified", "returned"])
+        path.write_text("更改", encoding="utf-8")
+        changed = self.rows()[43]
+        with self.assertRaises(taskcards.Conflict):
+            self.board.record_event(43, "verified", changed["revision"])
+        self.assertEqual(len(ledger.events()), 2)
+
+    def test_returned_card_can_receive_revised_file_at_same_path(self):
+        self.board.ledger.append(43, "issue", to="Codex", now=time.time() - 60)
+        path = self.fx.root / "工作区" / "回执-卡43.md"
+        path.write_text("旧", encoding="utf-8")
+        row = self.rows()[43]
+        _, receipt = self.board.record_event(43, "receipt", row["revision"], path=str(path.resolve()))
+        _, returned = self.board.record_event(43, "returned", receipt["revision"], note="补核对证据")
+        self.assertEqual(returned["allowed_events"], ["issue"])
+        path.write_text("补充说明", encoding="utf-8")
+        now = time.time() + 1
+        os.utime(path, (now, now))
+        row = self.rows()[43]
+        self.assertEqual(row["allowed_events"], ["receipt", "issue"])
+        _, corrected = self.board.record_event(43, "receipt", row["revision"], path=str(path.resolve()))
+        _, verified = self.board.record_event(43, "verified", corrected["revision"])
+        _, closed = self.board.record_event(43, "done", verified["revision"])
+        self.assertEqual(closed["state"], "done")
+        self.assertEqual(closed["allowed_events"], [])
+
 
 class CommandTests(unittest.TestCase):
     def setUp(self):
@@ -213,38 +296,70 @@ def free_port():
 
 
 class RouteTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.fx = Fixture()
-        root = cls.fx.root
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.close)
+        root = self.fx.root
         (root / "page.html").write_text("<p>页面</p>", encoding="utf-8")
-        cls.port = free_port()
+        self.port = free_port()
         config = cfg.load(root / "none.json", {
-            "port": cls.port, "page_file": str(root / "page.html"), "agentos_project": str(root),
-            "taskcards": {"dirs": [str(cls.fx.cards)], "ledger": str(cls.fx.ledger),
+            "port": self.port, "page_file": str(root / "page.html"), "agentos_project": str(root),
+            "taskcards": {"dirs": [str(self.fx.cards)], "ledger": str(self.fx.ledger),
                           "receipt_root": str(root / "工作区")}})
-        cls.ctx = Context(config, logs.setup(None), cls.port)
-        cls.app = App(cls.ctx)
-        cls.module = TaskCardsModule(cls.ctx)
-        for module in (SystemModule(cls.ctx), cls.module):
-            cls.app.register(module)
-        cls.httpd = cls.app.server()
-        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
-        cls.base = "http://127.0.0.1:%d" % cls.port
+        self.ctx = Context(config, logs.setup(None), self.port)
+        self.module = TaskCardsModule(self.ctx)
+        app = App(self.ctx)
+        for module in (SystemModule(self.ctx), self.module):
+            app.register(module)
+        self.httpd = app.server()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.base = "http://127.0.0.1:%d" % self.port
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.httpd.shutdown()
-        cls.httpd.server_close()
-        cls.fx.close()
-
-    def get(self, path, headers=None):
-        request = urllib.request.Request(self.base + path, headers=headers or {})
+    def get(self, path, headers=None, data=None):
+        body = json.dumps(data).encode("utf-8") if data is not None else None
+        request = urllib.request.Request(self.base + path, data=body, headers=headers or {})
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read() or b"{}")
+            with exc:
+                return exc.code, json.loads(exc.read() or b"{}")
+
+    def post(self, data, **headers):
+        allowed = {"Content-Type": "application/json", "Origin": self.base, "X-Xiaoba-Token": self.ctx.page_token}
+        return self.get("/api/taskcards/events", {**allowed, **headers}, data)
+
+    def test_guard_transitions_and_immediate_projection_on_http(self):
+        code, data = self.get("/api/taskcards")
+        self.assertEqual(code, 200)
+        row = next(row for row in data["cards"] if row["id"] == 43)
+        revision = row["revision"]
+        fields = {"card": 43, "event": "issue", "expected_revision": revision, "to": "Codex"}
+        self.assertEqual(403, self.post(fields, **{"Origin": "http://elsewhere.example"})[0])
+        self.assertEqual(403, self.post(fields, **{"X-Xiaoba-Token": "old"})[0])
+        self.assertEqual(400, self.post({**fields, "by": "other"})[0])
+        self.assertEqual(400, self.post({**fields, "to": " "})[0])
+        self.assertFalse(self.fx.ledger.exists())
+        code, response = self.post(fields)
+        self.assertEqual(code, 200)
+        self.assertEqual(response["card"]["state"], "issued")
+        self.assertEqual("监看中心", response["event"]["by"])
+        self.assertEqual(409, self.post(fields)[0])
+        self.assertEqual(response["card"], next(row for row in self.get("/api/taskcards")[1]["cards"] if row["id"] == 43))
+
+        revision = response["card"]["revision"]
+        code, response = self.post({"card": 43, "event": "receipt", "expected_revision": revision, "note": "收到了对话回执"})
+        self.assertEqual(code, 200)
+        revision = response["card"]["revision"]
+        self.assertEqual(409, self.post({"card": 43, "event": "done", "expected_revision": revision})[0])
+        code, response = self.post({"card": 43, "event": "returned", "expected_revision": revision, "note": "需继续补证"})
+        self.assertEqual(code, 200)
+        self.assertEqual(response["card"]["state"], "returned")
+        code, response = self.post({**fields, "expected_revision": response["card"]["revision"], "to": "下一位"})
+        self.assertEqual(code, 200)
+        self.assertEqual(response["card"]["to"], "下一位")
 
     def test_listing_and_file(self):
         code, data = self.get("/api/taskcards")
@@ -268,9 +383,14 @@ class RouteTests(unittest.TestCase):
                                          headers={"Content-Type": "application/json"})
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request, timeout=5)
+        self.addCleanup(caught.exception.close)
         self.assertIn(caught.exception.code, (404, 405))
 
     def test_health(self):
+        health = self.module.health()
+        self.assertEqual(health["status"], "warn")
+        self.assertIn("尚无发卡台账", health["detail"])
+        self.module.board.ledger.append(43, "issue", to="Codex")
         self.assertEqual(self.module.health()["status"], "ok")
 
 
