@@ -54,7 +54,7 @@ const ReviewCenter = (() => {
   }
 
   let valueQueueBusy=false;
-  const VALUE_DISPATCH_LABEL={not_started:"尚未派工",blocked:"等待审查节点",started:"评分进行中或待续",failed:"评分失败",waiting_receipts:"等待双审回执"};
+  const VALUE_DISPATCH_LABEL={needs_info:"待补材料",not_started:"尚未派工",blocked:"等待审查节点",started:"评分进行中或待续",failed:"评分失败",waiting_receipts:"等待双审回执"};
   async function refreshValueQueue(preserveMessage=false){
     if(valueQueueBusy) return;
     valueQueueBusy=true;
@@ -77,6 +77,18 @@ const ReviewCenter = (() => {
         const dispatch=item.dispatch||{status:"not_started",reason:""};
         dispatchCell.textContent=VALUE_DISPATCH_LABEL[dispatch.status]||dispatch.status||"状态未知";
         if(dispatch.reason){ const reason=document.createElement("div"); reason.className="foot"; reason.textContent=dispatch.reason; dispatchCell.append(reason); }
+        if(dispatch.status==="needs_info"){
+          statusCell.textContent="待补材料";
+          if(dispatch.request_id){
+            const link=document.createElement("a");
+            link.href="/open-review?request="+encodeURIComponent(dispatch.request_id);
+            link.textContent="查看审查意见"; actionCell.append(link);
+          }else{
+            actionCell.textContent="缺少审查请求编号";
+          }
+          row.append(idCell,hashCell,statusCell,dispatchCell,actionCell); rows.append(row);
+          continue;
+        }
         const button=document.createElement("button"); button.type="button"; button.className="btn primary";
         button.textContent=dispatch.status==="not_started"?"开始评分":dispatch.status==="waiting_receipts"||dispatch.status==="started"?"继续评分":"重试评分";
         button.addEventListener("click",()=>dispatchValueReview(item,button)); actionCell.append(button);

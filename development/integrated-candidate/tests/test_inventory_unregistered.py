@@ -761,6 +761,86 @@ class InventoryUnregisteredTest(unittest.TestCase):
                 idx_paths, _ = inventory_module._collect_skill_index_contracts(index, root)
                 self.assertNotIn(target_file.resolve(), idx_paths, f"Index adopted outside for {label}")
 
+    def test_published_skills_without_entity_source_path_and_updated_exclusions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, codex, index, registry = self._setup_base_environment(base)
+
+            for sid in ("minimax-h3-video-director", "sound", "davinci-resolve"):
+                sdir = root / "skills" / sid
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text(f"# {sid}\n", encoding="utf-8")
+                (root / "第二大脑" / "20_能力与技能" / f"{sid}.md").write_text(
+                    f'source_path: "{sdir / "SKILL.md"}"\n', encoding="utf-8",
+                )
+
+            for tname in ("大羽复刻", "每日台账索引总目录", "dsh-purge", "dsh启动清理"):
+                tdir = root / "工具" / tname
+                tdir.mkdir(parents=True)
+                (tdir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+            trash_dir = root / "_待删" / "20261130-盘点清理" / "retired-tool"
+            trash_dir.mkdir(parents=True)
+            (trash_dir / "legacy.py").write_text("print('retired')\n", encoding="utf-8")
+
+            # Standard published skills in skills/index.json lack entity_source_path (only directory/entrypoint).
+            index.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "entries": [
+                        {
+                            "id": "minimax-h3-video-director",
+                            "directory": "minimax-h3-video-director",
+                            "entrypoint": "minimax-h3-video-director/SKILL.md",
+                            "status": "active",
+                            "callable": True,
+                        },
+                        {
+                            "id": "sound",
+                            "directory": "sound",
+                            "entrypoint": "sound/SKILL.md",
+                            "status": "active",
+                            "callable": True,
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            repo_excl = Path(__file__).resolve().parents[1] / "config" / "inventory_exclusions.json"
+            excl_data = json.loads(repo_excl.read_text(encoding="utf-8"))
+            excl_ids = {item["id"] for item in excl_data["exclusions"]}
+            self.assertNotIn("minimax-h3-video-director", excl_ids)
+            self.assertEqual({"大羽复刻", "每日台账索引总目录", "dsh-purge", "dsh启动清理"}, excl_ids)
+            for pending_skill in (
+                "davinci-resolve", "xiaoba-monitor", "xiaoba-governance",
+                "media-services", "motion-explainer", "origincut",
+            ):
+                self.assertNotIn(pending_skill, excl_ids)
+
+            report = inventory_module.inventory(root, codex, [], index, repo_excl)
+            by_name = {Path(item["path"]).name: item for item in report["all_records"]}
+
+            self.assertTrue(by_name["minimax-h3-video-director"]["evidence"]["skill_index"])
+            self.assertNotIn("skill_index", by_name["minimax-h3-video-director"]["missing"])
+            self.assertTrue(by_name["sound"]["evidence"]["skill_index"])
+            self.assertNotIn("skill_index", by_name["sound"]["missing"])
+
+            self.assertFalse(by_name["davinci-resolve"]["evidence"]["skill_index"])
+            self.assertIn("skill_index", by_name["davinci-resolve"]["missing"])
+
+            for tname in ("大羽复刻", "每日台账索引总目录", "dsh-purge", "dsh启动清理"):
+                self.assertEqual("decided_excluded", by_name[tname]["category"])
+            self.assertNotIn("_待删", by_name)
+
+            bad_dir_index = base / "bad_dir_index.json"
+            bad_dir_index.write_text(
+                json.dumps({"entries": [{"id": "bad", "directory": "../escape"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "unsafe path traversal in skill index"):
+                inventory_module.inventory(root, codex, [], bad_dir_index)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,11 @@
 ---
 name: xiaoba-agentos
-description: 小八 AgentOS v1.6.23 的工作入口。审查和协作只由用户在 Agent 池里设定，没有默认审查节点。用于小八上下班、任务状态与恢复、记忆审核、索引和发布检查；普通问答不强制调用后台。
+description: 小八 AgentOS v1.6.24 的工作入口。审查和协作只由用户在 Agent 池里设定，没有默认审查节点。用于小八上下班、任务状态与恢复、记忆审核、索引和发布检查；普通问答不强制调用后台。
 ---
 
-# 小八 AgentOS v1.6.23
+# 小八 AgentOS v1.6.24
+
+防复发：第二大脑 `40_工作流/AgentOS发版流程.md` 的「唯一十条」（2026-11-22）＋「九项复盘补遗」第 11–13 条（2026-11-29）。唯一可编辑权威树是本仓 `development/` 与顶层 `monitor/`，勿改外层投影 `Documents/小八AgentOS/src`。
 
 审查和协作只来自 Agent 池里用户打开的节点。要审查的任务需要至少两份彼此独立的合格结论才进入本地确定性裁判。独立性看入口程序和模型。宿主可以补一票，条件写在 `docs/STANDBY_POLICY.md`。发布验收也收“1 个池节点＋1 个宿主”，宿主票只认 `task-host-complete` 的结算记录，两票不能都是宿主，见 `docs/OPERATIONS.md`“发布验收的宿主补票”。配置模板不带默认节点。模型由用户写在节点上；小八不替用户改模型，也不读取各家桌面。
 
@@ -21,20 +23,20 @@ VERIFY_RELEASE="$HOME/.agents/skills/xiaoba-agentos/scripts/verify-release"
 
 入口先验证活动配置、不可变发布及源码哈希，再调用同一发布的 CLI；失败停止，不用旧入口绕过。发布索引是 `/Users/suzhizhou/Documents/小八AgentOS/.runtime/releases/index.json`。当前 Vault 物理目录是 `/Users/suzhizhou/Documents/私人助理/第二大脑`，目录名不含版本号，不随版本变化，其笔记属于 v1.4 树格式族，正文声明的当前软件版本随每次发布更新，以 `60_当前上下文/系统当前态.md` 为准。
 
-从 Vault 的 `00_小八AgentOS.md` 当前根进入。KnowLP 只定位，命中后回读原文；归档不参与活动规则检索。具体工作流程读取活动发布 `agentos/skills/collaboration-core/SKILL.md`（路径由 `verify-release` 返回的 release_dir 解析），不要猜旧版本目录。软件版本、知识协议版本、索引格式版本与历史版本的分层及不可改名的兼容标识见活动发布 `agentos/docs/VERSIONING.md`。
+从 Vault 的 `00_小八AgentOS.md` 当前根进入。KnowLP 只定位，命中后回读原文；归档不参与活动规则检索。具体工作流程读取共享技能真实入口 `/Users/suzhizhou/Documents/私人助理/skills/collaboration-core/SKILL.md` 及活动发布 `agentos/docs/COLLABORATION.md`（路径由 `verify-release` 返回的 release_dir 解析），不要猜旧版本目录。软件版本、知识协议版本、索引格式版本与历史版本的分层及不可改名的兼容标识见活动发布 `agentos/docs/VERSIONING.md`。
 
 ## 三条执行底线
 
 - B09 配置一致：会话、已安装入口、后台进程和裁决中心必须使用内容一致的配置；发现分歧就拒绝执行。配置结构与读取它的代码同批修改。
 - B19 非答案不算成功：空输出、只有工具调用标记或泄露思考过程的输出不得交付、复用或进入记忆；检测不能误伤正常正文。
-- B20 恰好结算一次：任务完成与经验候选登记必须原子成功或一起失败，重复调用不能重复结算；状态变化进入可校验事件链，链坏则停派任务，异常须释放租约。重试只补失败侧且不超预算。
+- B20 恰好结算一次：任务完成与经验候选登记必须原子成功或一起失败，重复调用不能重复结算；状态变化进入可校验事件链，链坏停派仅针对双 Agent 任务，不阻断日常直办，异常须释放租约。重试只补失败侧且不超预算。
 
 ## 上下班和消息路由
 
 - “上班了小八助理”：`session-start`。只查本地 doctor、节点是否开启、测试是否通过、入口是否还在，不发真实探针。审查节点不足单独报告，不把 doctor 的 ok 打成假。要审查的任务在池里凑不够两份独立结论之前不入队。本地检查不等于实时模型可用。
 - 工作会话的新消息：调用 `intake "消息" --message-id 唯一消息ID`；有动作需求加 `--requires-action`，用户明确要求小八加 `--explicit-agentos`；需要任务时同一次调用加 `--submit`，不重复提交。返回 `blocked_local_health` 表示后台当前无法执行、任务未入队：按 `blockers` 向用户说明原因并先恢复（通常是在 Agent 池建好或重新测试节点，或者在对应 CLI 里登录、选好模型），不要自行加 `--queue-when-blocked`，除非用户明确要求先排队。
 - `direct`：会话模型直接回答；`agentos_multi`：跟踪同一个任务等待两个后台合格结果；`review`：进入用户审核；`ask_user`：只问必要边界。不能把后台文字当已执行补丁。
-- 可拆分实现走 `collaborate`，为 AGY/DSH 分别分工；宿主集成后，冻结新证据走 `collaborate-review`。两阶段都必须两者成功，审核不得复用工作阶段输出。参数见当前 `docs/COLLABORATION.md`。
+- 可拆分实现走 `collaborate`，按 Agent 池开启并就绪的协作节点分别分工；宿主集成后，冻结新证据走 `collaborate-review`（由与协作节点不重叠的独立审查节点验收）。两阶段都必须各自全部成功，审核不得复用工作阶段输出。参数见当前 `docs/COLLABORATION.md`。
 - “下班”：`session-close`，展示待终审清单；下班不代表批量批准。
 
 ## 审核、恢复与边界

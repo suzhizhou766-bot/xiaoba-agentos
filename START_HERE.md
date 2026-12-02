@@ -5,7 +5,7 @@
 ## 1. 线上运行链路（只读区，禁止热改）
 - 稳定命令入口：`~/.agents/skills/xiaoba-agentos/scripts/xiaoba` 与 `verify-release`
 - 当前线上版本指针：`~/Documents/小八AgentOS/.runtime/releases/index.json`（只通过 `switch_release.py` 原子切换，严禁手改 `.runtime/releases/`）
-- 线上监看部署副本：`~/Documents/私人助理/工具/小八监看/`（通过 `xiaoba review-ui-install --apply` 从已发版包同步）
+- 线上监看部署副本位于 `~/Documents/私人助理/工具/小八监看/`。包外部署与恢复见[发版工具说明](scripts/release_pipeline/README.md)；下方的 UI 安装指令只同步清单所列的裁决资源。
 
 ## 2. 本仓库权威目录（单源真相）
 | 目录 | 职责 | 说明 |
@@ -19,11 +19,13 @@
 ## 3. 八条常用命令
 1. **查线上健康**：`"$HOME/.agents/skills/xiaoba-agentos/scripts/xiaoba" doctor --json`
 2. **验线上版本**：`"$HOME/.agents/skills/xiaoba-agentos/scripts/verify-release"`
-3. **查待审队列**：`"$HOME/.agents/skills/xiaoba-agentos/scripts/xiaoba" memory-pending-index`
+3. **查用户待审清单**　`"$HOME/.agents/skills/xiaoba-agentos/scripts/xiaoba" review-list --stage all --json`。查询独立待验证经验索引使用 `memory-pending-index`。
 4. **重建源码清单**：`<pinned-python3.14> -B development/integrated-candidate/scripts/create_manifest.py`
 5. **发版静态预检**：`<pinned-python3.14> -B development/integrated-candidate/scripts/release_preflight.py --agentos-root development/integrated-candidate --expected-version <X.Y.Z> --predecessor-sha256 <SHA>`
 6. **四套测试并行回归**：`<pinned-python3.14> -B development/integrated-candidate/scripts/run_parallel_suites.py .`
 7. **监看前端冒烟**：`<pinned-python3.14> -B development/integrated-candidate/scripts/browser_smoke_v1618.py`
 8. **同步监看 UI（仅用户终端）**：`"$HOME/.agents/skills/xiaoba-agentos/scripts/xiaoba" review-ui-install --apply`
 
-> 术语消歧：经验初审推荐 `review --stage initial`（兼容旧名 `delivery`），与用户成品交付 `task-delivery` 无关；正式经验复用总分为 `formal_reuse_score`（事件账本投影），区别于历史列 `legacy_reuse_count`。详细发版SOP与安全红线见：`~/Documents/私人助理/Playbook/AgentOS发版流程.md` 与本仓 `AGENTS.md`。
+> 经验初审使用 `review --stage initial`（兼容旧名 `delivery`）。成品交付使用 `task-delivery`。正式经验复用总分对应事件账本投影 `formal_reuse_score`，历史检索计数对应旧列 `legacy_reuse_count`。
+>
+> 本机发版流程见 `~/Documents/私人助理/第二大脑/40_工作流/AgentOS发版流程.md`，公共权限约定见 `~/Documents/私人助理/AGENTS.md`。

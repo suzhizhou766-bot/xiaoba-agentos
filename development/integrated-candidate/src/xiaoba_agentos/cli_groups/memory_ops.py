@@ -392,12 +392,30 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 and (item.get("dispatch") or {}).get("status") == "not_started"
             ]
             targets = queue if args.dispatch_all else queue[:1]
-            results = [
-                dispatch_value_review_item(config, store, item["task_id"], item["candidate_sha256"])
-                for item in targets
-            ]
-            _print({"status": "ok", "count": len(results), "results": results}, True)
-            return 0
+            results = []
+            for item in targets:
+                try:
+                    result = dispatch_value_review_item(config, store, item["task_id"], item["candidate_sha256"])
+                except ValueError as exc:
+                    # Keep earlier receipts and stop on an unhandled precondition error.
+                    results.append({"ok": False, "status": "blocked", "reason": str(exc),
+                                    "task_id": item["task_id"], "candidate_sha256": item["candidate_sha256"]})
+                    break
+                results.append(result)
+            incomplete = [row["status"] for row in results if not row["ok"]]
+            status = "ok"
+            if incomplete:
+                if len(incomplete) < len(results):
+                    status = "partial"
+                elif len(set(incomplete)) == 1:
+                    status = incomplete[0]
+                else:
+                    status = "incomplete"
+            payload = {"status": status, "count": len(results), "results": results}
+            if len(results) < len(targets):
+                payload["unattempted_count"] = len(targets) - len(results)
+            _print(payload, True)
+            return 1 if incomplete else 0
         except ValueError as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 2

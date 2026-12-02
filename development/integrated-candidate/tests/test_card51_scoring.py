@@ -169,13 +169,13 @@ class Card51ScoringTests(unittest.TestCase):
     def test_worker_scores_model_from_dispatched_roster_not_concurrent_pool_edit(self):
         task=self.store.submit('TEST frozen dispatch model',2,snapshot={'needs_review':True})
         start=self.store.start_agent_run
-        def edit_then_start(task_id,node,metadata=None):
+        def edit_then_start(task_id,node,metadata=None,*,expected_attempt=None):
             if node=='A':
                 with self.store.connect() as db:
                     source=json.loads(db.execute("SELECT data FROM ri_sources WHERE id='A'").fetchone()[0])
                     source['node']['model']='TEST edited after roster was frozen'
                     db.execute("UPDATE ri_sources SET data=? WHERE id='A'",(json.dumps(source),))
-            return start(task_id,node,metadata)
+            return start(task_id,node,metadata,expected_attempt=expected_attempt)
         with patch.object(self.store,'start_agent_run',side_effect=edit_then_start), \
              patch('xiaoba_agentos.orchestrator.release_binding_status',return_value={'ok':True}),_patch_pool_cli():
             self.assertEqual('completed',Orchestrator(self.config,self.store).run_once()['status'])

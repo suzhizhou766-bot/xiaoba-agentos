@@ -90,6 +90,31 @@ class ExperienceWorkflowTest(unittest.TestCase):
         self.assertEqual(_event_count(self.store, t, "audit.settled"), 1)
         self.assertEqual(_event_count(self.store, t, "task.completed"), 1)
 
+    def test_expired_worker_cannot_touch_audit_task_after_reclaim(self):
+        t = self.store.submit("技术审计", 2, snapshot={"experience_policy": {"version": 1, "kind": "audit"}})
+        first = self.store.lease_next(60, task_id=t)
+        old_run = self.store.start_agent_run(t, "test-node", expected_attempt=first["attempts"])
+        with patch("time.time", return_value=first["lease_until"] + 1):
+            self.assertEqual(self.store.recover_expired(), 1)
+            second = self.store.lease_next(60, task_id=t)
+            with self.assertRaisesRegex(ValueError, "lease lost"):
+                self.store.start_agent_run(t, "test-node", expected_attempt=first["attempts"])
+            with self.assertRaisesRegex(ValueError, "lease lost"):
+                self.store.finish_agent_run(old_run, "completed", "旧结果", None, 1,
+                                            expected_attempt=first["attempts"])
+            with self.assertRaisesRegex(ValueError, "lease lost"):
+                complete_audit(self.store, t, "旧审计结论", expected_attempt=first["attempts"])
+            self.assertEqual(self.store.task_runs(t)[0]["status"], "interrupted")
+            self.assertEqual(self.store.get_task(t)["status"], "running")
+            self.assertEqual(_event_count(self.store, t, "audit.settled"), 0)
+            current = self.store.start_agent_run(t, "test-node", expected_attempt=second["attempts"])
+            self.store.finish_agent_run(current, "completed", "新结果", None, 1,
+                                        expected_attempt=second["attempts"])
+            self.assertTrue(complete_audit(self.store, t, "新审计结论", expected_attempt=second["attempts"]))
+        self.assertEqual(self.store.get_task(t)["result"], "新审计结论")
+        self.assertEqual(_event_count(self.store, t, "audit.settled"), 1)
+        self.assertTrue(self.store.verify_event_chain()["ok"])
+
     def test_audit_post_commit_error_does_not_requeue_or_stage_candidate(self):
         from xiaoba_agentos.orchestrator import Orchestrator
         t = self.store.submit("独立审计", 1, snapshot={"experience_policy": {"version": 1, "kind": "audit"}})
@@ -102,6 +127,26 @@ class ExperienceWorkflowTest(unittest.TestCase):
         self.assertEqual(result["delivery_review"]["status"], "audit_only")
         self.assertIsNone(self.store.get_memory_candidate(t))
         self.assertEqual(_event_count(self.store, t, "task.completed"), 1)
+
+    def test_worker_reports_lost_lease_when_reclaimed_before_audit_commit(self):
+        from xiaoba_agentos.orchestrator import Orchestrator
+
+        t = self.store.submit("独立审计", 2, snapshot={"experience_policy": {"version": 1, "kind": "audit"}})
+
+        def reclaim_then_settle(*args, **kwargs):
+            current = self.store.get_task(t)
+            with patch("time.time", return_value=current["lease_until"] + 1):
+                self.assertEqual(self.store.recover_expired(), 1)
+                self.assertEqual(self.store.lease_next(60, task_id=t)["attempts"], 2)
+                return complete_audit(*args, **kwargs)
+
+        with patch("xiaoba_agentos.experience_workflow.complete_audit", reclaim_then_settle):
+            result = Orchestrator(self.cfg, self.store).run_once()
+
+        self.assertEqual(result["status"], "lease_lost", result)
+        self.assertEqual(self.store.get_task(t)["status"], "running")
+        self.assertEqual(_event_count(self.store, t, "audit.settled"), 0)
+        self.assertTrue(self.store.verify_event_chain()["ok"])
 
     def test_official_skill_review_defaults_to_audit_without_normal_retrieval(self):
         from xiaoba_agentos.cli import _submit_task

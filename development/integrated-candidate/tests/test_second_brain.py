@@ -233,6 +233,34 @@ class SecondBrainIndexTest(unittest.TestCase):
         self.assertIn("默认折叠", body)
         self.assertIn("不抵御同权限本机进程伪装", body)
 
+    def test_generated_rules_drop_standby_qodercli_auto_retirement_and_static_counts(self):
+        rendered = BRAIN_MODULE.build(BRAIN_SCRIPT.parents[1])
+        recovery = rendered["10_治理与裁决/故障自愈与任务恢复.md"]
+        memory_policy = rendered["10_治理与裁决/记忆与发布边界.md"]
+        reuse_gate = rendered["70_复利规则/长期复用门禁.md"]
+        review_entry = rendered["70_复利规则/审核入口.md"]
+
+        self.assertIn("Agent 池", recovery)
+        self.assertIn("没有固定备用补位", recovery)
+        self.assertIn("向用户报告", recovery)
+        for stale in ("qodercli", "备用qoder", "AGY+DSH", "两侧合格才接单", "DSH跟随桌面"):
+            self.assertNotIn(stale, recovery)
+            for static_node in BRAIN_MODULE.STATIC_NODES:
+                self.assertNotIn(stale, static_node.get("body", ""))
+
+        for note in (memory_policy, reuse_gate):
+            self.assertIn("不因失败次数自动淘汰", note)
+            self.assertIn("用户人工终审", note)
+            for stale_retire in ("连续失败复用 2 次", "连续失败达到配置阈值", "失败达到规则阈值"):
+                self.assertNotIn(stale_retire, note)
+        for static_node in BRAIN_MODULE.STATIC_NODES:
+            for stale_retire in ("连续失败复用 2 次", "连续失败达到配置阈值", "失败达到规则阈值"):
+                self.assertNotIn(stale_retire, static_node.get("body", ""))
+
+        self.assertIn("xiaoba review-list --stage all", review_entry)
+        self.assertIn("http://127.0.0.1:8799/#review", review_entry)
+        self.assertNotIn("17条待初审", review_entry)
+
     def test_generated_constitution_uses_the_same_public_user_rule_as_backends(self):
         write_extra_nodes_template(self.vault)
         rendered = BRAIN_MODULE.build(self.vault)

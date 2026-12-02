@@ -53,6 +53,22 @@ class ReleaseDocsContractTest(unittest.TestCase):
         self.assertIn("基线为已上线 v1.6.6（2026-11-02）", text)
         self.assertIn("只修 v1.6.6 发现的问题，并补上冻结任务放弃和排队取消的收口操作", text)
 
+    def test_entry_skill_links_shared_collaboration_skill_and_pool_b20_scope(self):
+        candidates = [PROJECT / ".agents/skills/xiaoba-agentos/SKILL.md"]
+        interface_copy = PROJECT.parent / "interface/SKILL.md"
+        if interface_copy.is_file():
+            candidates.append(interface_copy)
+        for path in candidates:
+            with self.subTest(path=str(path)):
+                skill = path.read_text(encoding="utf-8")
+                self.assertNotIn("agentos/skills/collaboration-core/SKILL.md", skill)
+                self.assertIn("/Users/suzhizhou/Documents/私人助理/skills/collaboration-core/SKILL.md", skill)
+                self.assertIn("链坏停派仅针对双 Agent 任务，不阻断日常直办", skill)
+                self.assertNotIn("为 AGY/DSH 分别分工", skill)
+                self.assertIn("按 Agent 池开启并就绪的协作节点分别分工", skill)
+                self.assertIn("唯一十条", skill)
+                self.assertIn("九项复盘补遗", skill)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -584,6 +584,17 @@ def pending_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
         )
     }
 
+    # Only acknowledged, current packets from this exact scoring request can
+    # override the historical dispatch label. Older databases may lack ri_inbox.
+    needs_info = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ri_inbox'").fetchone():
+        needs_info.update(tuple(row) for row in conn.execute("""
+            SELECT request_id, json_extract(data,'$.subject.candidate_id'),
+                   json_extract(data,'$.subject.candidate_sha256')
+            FROM ri_inbox WHERE current=1 AND json_extract(data,'$.needs_info')=1
+            AND json_extract(data,'$.review_request_id')=request_id
+            AND json_extract(data,'$.subject.value_review.version')=1
+        """).fetchall())
     pending = []
     dispatches: Dict[tuple[str, str], Dict[str, Any]] = {}
     dispatch_errors = {}
@@ -661,6 +672,9 @@ def pending_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
             elif key in assessment_errors:
                 item["queue_status"] = "blocked_event"
                 item["queue_error"] = assessment_errors[key]["queue_error"]
+            elif (value_dispatch_request_id(task_id, candidate_sha256), task_id, candidate_sha256) in needs_info:
+                item["dispatch"] = dict(item["dispatch"], status="needs_info",
+                                        reason="两份评分回执已齐，有审查员要求补充材料。")
             pending.append(item)
     return sorted(pending + blocked, key=lambda item: item["sequence"])
 
@@ -692,23 +706,36 @@ def record_value_dispatch_event(
         "status": status,
         "reason": str(reason or "")[:512],
     })
-    with store.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        event_id = store._append_event_tx(conn, candidate_id, "memory.value_review_dispatch", payload)
+    event_id = store.record_value_review_dispatch(
+        candidate_id, candidate_sha256, request_id, status, payload["reason"],
+    )
     return {"event_id": event_id, **payload}
 
 
 def _default_value_review_runner(config, store, item: Dict[str, Any], request_id: str) -> Dict[str, Any]:
     """Invoke live xiaoba_review pool backend for a single pending value review item."""
     from xiaoba_review.agent_pool import AgentPool
-    from xiaoba_review.backends import BackendRunner
-    from xiaoba_review.store import ReviewStore
+    from xiaoba_review.backends import BackendRegistry
+    from xiaoba_review.resource_stdio import json_stdio_factory
+    from xiaoba_review.store import DecisionInbox, ReviewStore
 
+    review_store = ReviewStore(store, config.runtime_dir / "memory-outbox")
+    backends = BackendRegistry(
+        review_store,
+        resource_factory=lambda source: json_stdio_factory(source, review_store.workspace_root),
+    )
+    try:
+        pool = AgentPool(review_store, backends)
+        return _run_value_review_request(
+            store, review_store, backends, pool, item, request_id, inbox=DecisionInbox(),
+        )
+    finally:
+        backends.close()
+
+
+def _run_value_review_request(store, review_store, backends, pool, item, request_id, *, inbox=None):
     candidate_id = item["task_id"]
     candidate_sha256 = item["candidate_sha256"]
-    review_store = ReviewStore(config.runtime_dir / "agentos.sqlite3")
-    pool = AgentPool(review_store)
-    backends = BackendRunner(review_store, pool=pool)
 
     with store.read_only() as conn:
         existing = conn.execute("SELECT 1 FROM ri_requests WHERE id=?", (request_id,)).fetchone()
@@ -743,11 +770,20 @@ def _default_value_review_runner(config, store, item: Dict[str, Any], request_id
         if latest and latest["status"] == "valid":
             continue
         backends.execute(assignment["id"], require_test=True)
-    still_pending = any(
-        row["task_id"] == candidate_id and row["candidate_sha256"] == candidate_sha256
-        for row in store.value_review_queue()
+    review_store.get(request_id)
+    if inbox is not None:
+        review_store.deliver(inbox)
+        review_store.recover_pending_references()
+    pending = next(
+        (
+            row for row in store.value_review_queue()
+            if row["task_id"] == candidate_id and row["candidate_sha256"] == candidate_sha256
+        ),
+        None,
     )
-    if still_pending:
+    if pending and pending["dispatch"]["status"] == "needs_info":
+        return pending["dispatch"]
+    if pending:
         return {
             "status": "waiting_receipts",
             "reason": "两份有效价值评分回执尚未齐备；候选仍留在待价值评分队列。",
@@ -778,6 +814,9 @@ def dispatch_value_review_item(
         raise ValueError("候选已变化或不在待价值评分队列")
     sha = item["candidate_sha256"]
     request_id = value_dispatch_request_id(candidate_id, sha)
+    if item["dispatch"]["status"] == "needs_info":
+        return {"ok": False, "task_id": candidate_id, "candidate_sha256": sha, "request_id": request_id,
+                "status": "needs_info", "reason": item["dispatch"]["reason"]}
     record_value_dispatch_event(store, candidate_id, sha, request_id, "started", "")
     try:
         outcome = (
@@ -787,6 +826,9 @@ def dispatch_value_review_item(
         )
         status = str((outcome or {}).get("status") or "failed")
         reason = str((outcome or {}).get("reason") or "")[:512]
+        if status == "needs_info":
+            return {"ok": False, "task_id": candidate_id, "candidate_sha256": sha,
+                    "request_id": request_id, "status": status, "reason": reason}
         if status == "completed":
             return {"ok": True, "task_id": candidate_id, "candidate_sha256": sha,
                     "request_id": request_id, "status": "completed", "reason": reason}

@@ -479,6 +479,18 @@
       "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
       "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
       "file_disposition": "基于已上线v1.6.22；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.24",
+      "release_date": "2026-11-30",
+      "status": "candidate",
+      "summary": "稳健收敛第一批修复（基于已上线 v1.6.23 基线 d7b2da15，融合 14 文件隔离验证补丁、开发工作树有效改动、O1/O2/O7 及 skill-publish 跨周池席位修复）：① 价值评分默认运行器与批量状态机修复（R2）：实装 ReviewStore -> BackendRegistry -> AgentPool 及 finally: backends.close()，派工事件统一走 store.record_value_review_dispatch，CLI 批量支持混合非成功态 incomplete 与中断 unattempted_count 并返回非零退出码；② 价值评分 NEEDS_INFO 跨入口首次返回与防重派收口（O1）：CLI/Worker 与 HTTP 在读取队列前先完成收件箱投递 deliver()，首次返回即准确给出 needs_info，裁决中心显示「待补材料」与「查看审查意见」链接并阻止重复派工；③ Worker 审计与运行记录租约核验加固（R1 部分）：start_agent_run、finish_agent_run、complete_audit 与结算前异常恢复核验运行态及有效租期；④ 监看总览计数与历史拓扑标题修正（O5/O8/O9）：首页 KPI 改为池节点测试通过/启用（5/5）与权威裁决队列（25），断连或不可读统一置 —，拓扑标题改为「历史双后台拓扑 · AGY + DSH」，UI 清单将 xiaoba-monitor.html 与 monitor-review-center.js 的 before_sha256 精确绑定线上 v1.6.23；⑤ 技能发布审查席位与独立性门禁修复：skill-publish 改为核验当前全部就绪审查池节点中至少两份彼此独立来源的 PASS 回执并绑定冻结审查名单与作者/协作排除集，消除跨周换榜误拒合法双审任务的问题；⑥ 发版生成区规则文案与盘点脚本对齐（O2/O7）：移除第二大脑生成模板中固定 qodercli 补位、连续失败 2 次自动退役及早期静态计数快照，双端同步更新接口 SKILL.md，inventory_unregistered 识别 skills/index.json 的 directory/entrypoint，inventory_exclusions 移除已发布技能并登记原位保留工具。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.23。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.23；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
     }
   ]
 }

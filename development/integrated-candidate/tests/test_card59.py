@@ -261,7 +261,7 @@ class Card59PolicyTests(unittest.TestCase):
         previous=json.loads(PREVIOUS.read_text())
         previous_v1618=json.loads((Path(__file__).with_name('fixtures')/'review-ui-v1.6.18.json').read_text())
         previous_v1622=json.loads((Path(__file__).with_name('fixtures')/'review-ui-v1.6.22.json').read_text())
-        current=json.loads((REPO/'development/integrated-candidate/src/xiaoba_agentos/review_ui_assets/manifest.json').read_text())
+        current=json.loads((Path(__file__).with_name('fixtures')/'review-ui-v1.6.23.json').read_text())
         prev_after={(v['base'],v['relative']):v['after_sha256'] for v in previous['files']}
         v1618_after={(v['base'],v['relative']):v['after_sha256'] for v in previous_v1618['files']}
         v1622_before={(v['base'],v['relative']):v['before_sha256'] for v in previous_v1622['files']}
@@ -292,6 +292,27 @@ class Card59PolicyTests(unittest.TestCase):
             'monitor_taskcards.py': '9d980e2605b5758176faf17a01d4e2307d72eb3deb37c11f0d0b95f4d4a8b265',
             'monitor_taskcards_routes.py': '500a286b9a3cb0d913116692804009a8b93c7e2143f118d5d223a35915cc003e',
         }, {asset:entry['before_sha256'] for asset,entry in current_entries.items() if asset not in previous_entries})
+
+    def test_overview_asset_upgrade_starts_from_published_v1623(self):
+        previous = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.23.json').read_text())
+        current_path = REPO / 'development/integrated-candidate/src/xiaoba_agentos/review_ui_assets/manifest.json'
+        current = json.loads(current_path.read_text())
+        old_entries = {entry['asset']: entry for entry in previous['files']}
+        new_entries = {entry['asset']: entry for entry in current['files']}
+        self.assertEqual(old_entries.keys(), new_entries.keys())
+        upgraded_sources = {
+            'xiaoba-monitor.html': REPO / 'monitor/xiaoba-monitor.html',
+            'monitor-review-center.js': REPO / 'monitor/monitor-review-center.js',
+        }
+        for asset, old in old_entries.items():
+            if asset in upgraded_sources:
+                self.assertEqual({
+                    **old,
+                    'before_sha256': old['after_sha256'],
+                    'after_sha256': hashlib.sha256(upgraded_sources[asset].read_bytes()).hexdigest(),
+                }, new_entries[asset])
+            else:
+                self.assertEqual(old, new_entries[asset])
 
     def test_B3_release_tool_declares_marker(self):
         import importlib.util

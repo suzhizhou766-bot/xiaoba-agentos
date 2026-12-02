@@ -1130,7 +1130,7 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
   <section class="main">
     <div class="panel">
       <div class="panel-head">
-        <h2>实时架构拓扑 · AGY + DSH 双后台</h2>
+        <h2>历史双后台拓扑 · AGY + DSH</h2>
         <div class="spacer"></div>
         <div class="legend">
           <span><span class="dot ok"></span>正常</span>
@@ -1143,7 +1143,7 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
       <div class="topo-scroll">
         <svg id="topo" viewBox="0 0 940 500" role="img" aria-label="小八AgentOS 架构拓扑与实时流量"></svg>
       </div>
-      <p class="flow">请求流转：<b>宿主</b> → 受发布校验保护的 <b>CLI</b> → <b>规则路由</b> → 冻结任务入 <b>队列</b> → <b>Worker</b> 每 10 秒轮询过门禁 → <b>AGY</b> 与 <b>DSH</b> 并发独立作答 → <b>确定性裁判</b> → 经验候选 → 用户 <b>交付初审 / 终审</b> → 写入 <b>第二大脑</b>。</p>
+      <p class="flow">此图使用旧版固定双后台布局。当前由宿主直办日常任务，后台工作由 <b>Agent 池</b> 按任务分配。</p>
     </div>
     <aside class="panel detail" id="detail" aria-live="polite"></aside>
   </section>
@@ -1701,6 +1701,7 @@ const Mock = (() => {
       ts:new Date().toISOString(), source:"demo",
       system:{status:st.frozen||st.gate==="degraded_health"?"warn":"ok",version:"1.5.0",uptimeSec:Math.floor((Date.now()-T0)/1000)},
       metrics:{todayTasks:st.today,successRate:succ,queueDepth:q,pendingReview:st.pending,healthyAgents:2,eventsTotal:st.events},
+      nodeHealth:{source:"agent_pool",available:true,ready:2,enabled:2},
       nodes, links,
       agents:[
         {id:"agy",name:"AGY 审查",key:"agy_review",status:R&&!R.agy.ok?"busy":"ok",model:"Antigravity · Gemini 3.8 Flash (High)",task:R&&!R.agy.ok?R.id+" "+R.title:"—",runs:st.runs.agy,probeAt:st.probeAt.agy},
@@ -1716,7 +1717,7 @@ const Mock = (() => {
    5. 状态合并与历史
    ========================================================= */
 const HIST = 90;
-const KPI_KEYS = ["todayTasks","successRate","queueDepth","pendingReview","healthyAgents","eventsTotal"];
+const KPI_KEYS = ["todayTasks","successRate","queueDepth","reviewQueueSize","poolReady","eventsTotal"];
 const State = { system:{}, metrics:{}, nodes:{}, links:[], agents:[], events:[], source:null, hist:Object.fromEntries(KPI_KEYS.map(k=>[k,[]])), nodeHist:{}, ts:null };
 function ingest(s){
   if(!s || typeof s!=="object" || !s.nodes && !s.metrics) return;
@@ -1730,6 +1731,14 @@ function ingest(s){
   // 卡07 C07-03：ops 投影整体替换（与 events 无关），读不到时明确置 unavailable，不缓存成假健康。
   State.ops = (s.ops && typeof s.ops==="object") ? s.ops : null;
   State.nodeHealth = (s.nodeHealth && typeof s.nodeHealth==="object") ? s.nodeHealth : null;
+  const pool = State.nodeHealth;
+  const poolReadable = pool?.source === "agent_pool" && pool.available === true
+    && Number.isInteger(pool.ready) && Number.isInteger(pool.enabled)
+    && pool.ready >= 0 && pool.ready <= pool.enabled;
+  State.metrics.poolReady = poolReadable ? pool.ready : null;
+  const queueSize = State.review?.pending;
+  State.metrics.reviewQueueSize = State.review?.online === true && Number.isInteger(queueSize) && queueSize >= 0
+    ? queueSize : null;
   if(Array.isArray(s.events)){ if(s.eventsMode==="replace") State.events = s.events.slice(); else State.events.unshift(...s.events); }
   State.events.length = Math.min(State.events.length, 300);
   KPI_KEYS.forEach(k=>{ const v=State.metrics[k]; if(typeof v==="number"){ State.hist[k].push(v); if(State.hist[k].length>HIST) State.hist[k].shift(); } });
@@ -1755,8 +1764,8 @@ const KPI_DEF = [
   {k:"todayTasks", label:"今日任务", unit:"个", f:v=>String(v)},
   {k:"successRate", label:"近 20 个任务成功率", unit:"", f:v=>(v*100).toFixed(0)+"%", warn:v=>v<.85, crit:v=>v<.6, max:1},
   {k:"queueDepth", label:"待处理任务", unit:"个", f:v=>String(v), warn:v=>v>3, crit:v=>v>8},
-  {k:"pendingReview", label:"待你审核的经验", unit:"条", f:v=>String(v), warn:v=>v>5},
-  {k:"healthyAgents", label:"后台在线", unit:"/ 2", f:v=>String(v), warn:v=>v<2, crit:v=>v<1, max:2},
+  {k:"reviewQueueSize", label:"裁决队列", unit:"条", f:v=>String(v)},
+  {k:"poolReady", label:"池节点测试通过 / 启用", unit:"", f:v=>`${v} / ${State.nodeHealth.enabled}`},
   {k:"eventsTotal", label:"审计事件累计", unit:"条", f:v=>fmt.int(v)},
 ];
 $("kpis").innerHTML = KPI_DEF.map(d=>`<div class="kpi" id="kpi-${d.k}"><span class="label">${d.label}</span><span class="val num"><span>—</span><small>${d.unit}</small></span><canvas aria-hidden="true"></canvas></div>`).join("");
@@ -1782,7 +1791,12 @@ function spark(cv, data, color, opts={}){
 function renderKpis(){
   KPI_DEF.forEach(d=>{
     const el=$("kpi-"+d.k), v=State.metrics[d.k];
-    if(typeof v!=="number"){ el.querySelector(".val span").textContent="—"; return; }
+    if(typeof v!=="number"){
+      el.querySelector(".val span").textContent="—";
+      el.className="kpi";
+      spark(el.querySelector("canvas"), [], css("--accent"));
+      return;
+    }
     el.querySelector(".val span").textContent = d.f(v);
     const lvl = d.crit&&d.crit(v)?"crit": d.warn&&d.warn(v)?"warn":"";
     el.className = "kpi "+lvl;
@@ -1970,7 +1984,17 @@ function renderAll(){ renderTop(); renderKpis(); renderTopo(); renderDetail(); r
 /* =========================================================
    7. 启动：由 xiaoba_monitor.py 托管时自动切到实时数据
    ========================================================= */
-function setConn(level,text){ $("connDot").className = "dot "+(level==="live"?"ok live":level); $("connText").textContent=text; }
+function setConn(level,text){
+  $("connDot").className = "dot "+(level==="live"?"ok live":level);
+  $("connText").textContent=text;
+  if(level==="down"){
+    State.nodeHealth=null;
+    State.metrics.poolReady=null;
+    State.metrics.reviewQueueSize=null;
+    renderKpis();
+    renderOps();
+  }
+}
 function onData(s){ if(paused) return; ingest(s); renderAll(); }
 function connect(){
   const cfg={mode:$("srcMode").value, url:$("srcUrl").value.trim(), interval:+$("srcInterval").value||3000};

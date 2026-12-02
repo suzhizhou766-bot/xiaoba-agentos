@@ -523,5 +523,214 @@ class AbsentContentDirectoriesTest(unittest.TestCase):
         self.assertIn("source manifest mismatch", switch.readback(self.layout, self.fx.system).get("error", ""))
 
 
+class SkillPublishPoolRosterCliTest(ContentIndexCase):
+    """公开 CLI `xiaoba skill-publish` 在多节点动态池与跨周轮换下的席位、独立性及冻结名单门禁。"""
+
+    def _make_pool_env(self):
+        from xiaoba_agentos.store import EventStore
+
+        runtime = self.root / "pool-runtime"
+        runtime.mkdir(parents=True, exist_ok=True)
+        db_path = runtime / "agentos.sqlite3"
+        store = EventStore(db_path)
+        store.initialize()
+        vault = self.root / "vault"
+        for sub in ("20_能力与技能", "50_资产与索引"):
+            (vault / sub).mkdir(parents=True, exist_ok=True)
+        cfg_data = json.loads((Path(__file__).resolve().parents[1] / "config/agentos.json").read_text(encoding="utf-8"))
+        cfg_data.update({
+            "runtime_dir": str(runtime),
+            "project_dir": str(self.project),
+            "database_path": str(db_path),
+            "release": {
+                "index_path": str(runtime / "releases/index.json"),
+                "expected_version": "v1.6.24",
+                "final_publish_requires_human": True,
+            },
+            "skills": {
+                **cfg_data.get("skills", {}),
+                "root_dir": str(self.skills),
+                "index_path": str(self.skills / "index.json"),
+            },
+            "knowledge": {
+                **cfg_data.get("knowledge", {}),
+                "index_path": str(self.knowledge / "index.json"),
+            },
+            "memory": {
+                **cfg_data.get("memory", {}),
+                "obsidian_vault": str(vault),
+                "knowlp_vault": str(vault),
+                "knowlp_graph_dir": str(runtime / "knowlp"),
+            },
+            "paths": {
+                **cfg_data.get("paths", {}),
+                "obsidian_vault": str(vault),
+                "knowlp_vault": str(vault),
+                "knowlp_graph_dir": str(runtime / "knowlp"),
+            },
+            "agents": [],
+        })
+        cfg_path = self.root / "pool-agentos.json"
+        cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        content_index.write_index(self.knowledge / "index.json", content_index.build_knowledge_index(self.knowledge))
+        return cfg_path, store
+
+    @staticmethod
+    def _insert_pool_node(store, node_id, agent_type, model, *, enabled=True, tested=True):
+        source = {
+            "reviewer_id": node_id,
+            "kind": "review",
+            "source_ref": f"agent-entry:{node_id}",
+            "node": {
+                "name": node_id,
+                "agent": node_id,
+                "kind": "review",
+                "interface": "cli",
+                "entry": f"cli:{agent_type}",
+                "model": model,
+                "agent_type": agent_type,
+                "enabled": enabled,
+                "removed": False,
+                "test": {"status": "passed" if tested else "failed", "finished_at": 100.0},
+            },
+        }
+        with store.connect() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS ri_sources (id TEXT PRIMARY KEY, data TEXT NOT NULL)"
+            )
+            db.execute("INSERT OR REPLACE INTO ri_sources VALUES (?,?)", (node_id, json.dumps(source)))
+
+    def _run_public_cli(self, argv):
+        out = io.StringIO()
+        with patch.object(cli, "_content_notes_sync", return_value=0), redirect_stdout(out):
+            rc = cli.main(argv)
+        return rc, json.loads(out.getvalue())
+
+    def test_cli_skill_publish_accepts_any_two_independent_ready_pool_nodes_across_weekly_rotation(self):
+        from xiaoba_agentos.pool_dispatch import active_names
+        from xiaoba_agentos.config import AppConfig
+
+        cfg_path, store = self._make_pool_env()
+        # 5 ready review nodes: sorted order makes choose_pair pick node-1-agy & node-2-dsh on a fresh week,
+        # while the review task was completed by node-4-codex & node-5-codebuddy (with an earlier permanent_error).
+        self._insert_pool_node(store, "node-1-agy", "agy", "Gemini-4-Flash")
+        self._insert_pool_node(store, "node-2-dsh", "dsh", "DeepSeek-4.1")
+        self._insert_pool_node(store, "node-3-qoder", "qoder", "Qwen4-Max")
+        self._insert_pool_node(store, "node-4-codex", "codex", "")
+        self._insert_pool_node(store, "node-5-codebuddy", "codebuddy", "deepseek-v4.1-flash")
+
+        loaded_cfg = AppConfig.load(cfg_path)
+        # Prove active_names(purpose='review') only returns 2 seats that exclude node-4-codex:
+        next_pair = active_names(loaded_cfg, store, purpose="review")
+        self.assertEqual(len(next_pair), 2)
+        self.assertNotIn("node-4-codex", next_pair)
+
+        draft = self.make_draft("new-motion-skill", source=None, files={"SKILL.md": "# new-motion-skill\n正文\n"})
+        entry_file = self.root / "new-entry.json"
+        entry_file.write_text(
+            json.dumps(self.entry("new-motion-skill", triggers=("透明素材",)), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        wanted = content_index.draft_entry(
+            self.skills, "new-motion-skill", draft, json.loads(entry_file.read_text(encoding="utf-8")),
+        )
+        prompt = content_index.review_prompt(wanted, draft)
+
+        tid = store.submit(prompt.strip(), 3, snapshot={"experience_policy": {"version": 1, "kind": "audit"}})
+        with store.connect() as db:
+            db.execute("UPDATE tasks SET status='completed', result='PASS' WHERE id=?", (tid,))
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,error,created_at) VALUES (?,?,?,?,?,?,?)",
+                ("r1", tid, "node-5-codebuddy", "permanent_error", None, "300s timeout", 1.0),
+            )
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,error,created_at) VALUES (?,?,?,?,?,?,?)",
+                ("r2", tid, "node-4-codex", "completed", PASS, None, 2.0),
+            )
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,error,created_at) VALUES (?,?,?,?,?,?,?)",
+                ("r3", tid, "node-5-codebuddy", "completed", PASS, None, 3.0),
+            )
+
+        rc, payload = self._run_public_cli([
+            "--config", str(cfg_path),
+            "skill-publish", "new-motion-skill",
+            "--draft", str(draft),
+            "--entry", str(entry_file),
+            "--review-task", tid,
+        ])
+        self.assertEqual(rc, 0, payload)
+        self.assertTrue(payload["ok"], payload)
+        self.assertTrue((self.skills / "new-motion-skill/SKILL.md").is_file())
+        self.assertTrue(SkillRegistry(loaded_cfg).verify()["ok"])
+
+    def test_cli_skill_publish_rejects_duplicate_source_disabled_node_and_frozen_roster_mismatch(self):
+        cfg_path, store = self._make_pool_env()
+        draft = self.make_draft(files={"SKILL.md": "# demo\n池门禁校验\n"})
+        wanted = content_index.draft_entry(self.skills, "demo", draft)
+        prompt = content_index.review_prompt(wanted, draft)
+
+        # 1) Two ready nodes sharing the exact same CLI entry + model are NOT independent.
+        self._insert_pool_node(store, "dup-1", "qoder", "same-model")
+        self._insert_pool_node(store, "dup-2", "qoder", "same-model")
+        tid_dup = store.submit(prompt.strip(), 2)
+        with store.connect() as db:
+            db.execute("UPDATE tasks SET status='completed' WHERE id=?", (tid_dup,))
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,created_at) VALUES (?,?,?,?,?,?)",
+                ("d1", tid_dup, "dup-1", "completed", PASS, 1.0),
+            )
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,created_at) VALUES (?,?,?,?,?,?)",
+                ("d2", tid_dup, "dup-2", "completed", PASS, 2.0),
+            )
+        rc_dup, res_dup = self._run_public_cli([
+            "--config", str(cfg_path), "skill-publish", "demo", "--draft", str(draft), "--review-task", tid_dup,
+        ])
+        self.assertEqual(rc_dup, 1, res_dup)
+        self.assertTrue(any("独立来源" in p for p in res_dup["problems"]), res_dup)
+
+        # 2) Add an independent third node, but disable one of the two reviewers -> must reject.
+        self._insert_pool_node(store, "indep-codex", "codex", "")
+        self._insert_pool_node(store, "disabled-qoder", "qoder", "other-model", enabled=False)
+        tid_dis = store.submit(prompt.strip(), 2)
+        with store.connect() as db:
+            db.execute("UPDATE tasks SET status='completed' WHERE id=?", (tid_dis,))
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,created_at) VALUES (?,?,?,?,?,?)",
+                ("x1", tid_dis, "indep-codex", "completed", PASS, 1.0),
+            )
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,created_at) VALUES (?,?,?,?,?,?)",
+                ("x2", tid_dis, "disabled-qoder", "completed", PASS, 2.0),
+            )
+        rc_dis, res_dis = self._run_public_cli([
+            "--config", str(cfg_path), "skill-publish", "demo", "--draft", str(draft), "--review-task", tid_dis,
+        ])
+        self.assertEqual(rc_dis, 1, res_dis)
+        self.assertIn("通过审查的后台不足两个", res_dis["problems"])
+
+        # 3) Frozen workflow review roster ['dup-1', 'indep-codex'] rejects an unscheduled third ready node.
+        self._insert_pool_node(store, "extra-dsh", "dsh", "DeepSeek-4.1")
+        tid_frozen = store.submit(
+            prompt.strip(), 2, snapshot={"workflow": {"version": 1, "phase": "review", "agents": ["dup-1", "indep-codex"]}},
+        )
+        with store.connect() as db:
+            db.execute("UPDATE tasks SET status='completed' WHERE id=?", (tid_frozen,))
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,created_at) VALUES (?,?,?,?,?,?)",
+                ("f1", tid_frozen, "dup-1", "completed", PASS, 1.0),
+            )
+            db.execute(
+                "INSERT INTO agent_runs(id,task_id,agent_name,status,output,created_at) VALUES (?,?,?,?,?,?)",
+                ("f2", tid_frozen, "extra-dsh", "completed", PASS, 2.0),
+            )
+        rc_frz, res_frz = self._run_public_cli([
+            "--config", str(cfg_path), "skill-publish", "demo", "--draft", str(draft), "--review-task", tid_frozen,
+        ])
+        self.assertEqual(rc_frz, 1, res_frz)
+        self.assertIn("通过审查的后台不足两个", res_frz["problems"])
+
+
 if __name__ == "__main__":
     unittest.main()

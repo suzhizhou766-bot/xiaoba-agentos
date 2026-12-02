@@ -494,8 +494,9 @@ review.attest(sys.argv[5],sys.argv[6],'TEST second source checked')
                                      self.store, self.inbox, backends)
         return module
 
-    def dispatch_prepared_value(self, module, candidate, scores, fail_once=None, calls=None):
+    def dispatch_prepared_value(self, module, candidate, scores, fail_once=None, calls=None, verdicts=None):
         scores = list(scores)
+        verdicts = list(verdicts) if verdicts is not None else ['FAIL'] * len(scores)
         calls = calls if calls is not None else {}
 
         def execute(assignment_id, require_test=False):
@@ -515,7 +516,7 @@ review.attest(sys.argv[5],sys.argv[6],'TEST second source checked')
                         'assignment_id': assignment_id, 'attempt': attempt, 'error_type': 'RuntimeError',
                     })
                 raise RuntimeError('TEST backend unavailable')
-            payload = self.receipt(assignment, verdict='FAIL', score=scores[len(calls) - 1])
+            payload = self.receipt(assignment, verdict=verdicts[len(calls) - 1], score=scores[len(calls) - 1])
             payload['receipt_id'] = attempt
             receipt = self.store.receive(payload)
             return self.store.attest(
@@ -665,6 +666,36 @@ review.attest(sys.argv[5],sys.argv[6],'TEST second source checked')
                     ).fetchone()[0])
                 self.assertEqual(expected_reason, payload['reason'])
                 self.assertEqual(expected_decision, payload['decision'])
+
+    def test_http_first_value_dispatch_returns_needs_info_and_blocks_redispatch(self):
+        self.add_value_review_nodes('-needs-info')
+        candidate = self.prepared_candidate()
+        module = self.value_dispatch_module()
+        counts = {}
+        first, counts = self.dispatch_prepared_value(
+            module, candidate, [8, 6], calls=counts, verdicts=['PASS', 'NEEDS_INFO'],
+        )
+        self.assertEqual(200, first[0])
+        self.assertEqual('needs_info', first[1]['result']['route'])
+        self.assertEqual(2, len(counts))
+        queue_resp = module.value_review_queue(None)
+        self.assertEqual(200, queue_resp[0])
+        item = next(row for row in queue_resp[1]['items'] if row['task_id'] == candidate['task_id'])
+        self.assertEqual('needs_info', item['dispatch']['status'])
+        with self.native.read_only() as db:
+            wait_events = db.execute(
+                "SELECT count(*) FROM events WHERE task_id=? AND event_type='memory.value_review_dispatch' "
+                "AND json_extract(payload_json,'$.status')='waiting_receipts'",
+                (candidate['task_id'],),
+            ).fetchone()[0]
+        self.assertEqual(0, wait_events)
+        module.backends.execute = lambda *args, **kwargs: self.fail('NEEDS_INFO 候选不得重复派工')
+        second = module.value_review_dispatch(types.SimpleNamespace(json=lambda: {
+            'candidate_id': candidate['task_id'],
+            'candidate_sha256': candidate['evidence_sha256'],
+        }))
+        self.assertEqual(200, second[0])
+        self.assertEqual('needs_info', second[1]['result']['route'])
 
 
 if __name__=='__main__':unittest.main()

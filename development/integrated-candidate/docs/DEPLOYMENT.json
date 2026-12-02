@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "from_source_manifest_sha256": "f13d28755cab75d617d53d7c02e61dea006c4b98aadf15d1643ef0a320b4088a",
+  "from_source_manifest_sha256": "c0d52da90db763affdf3ec95c6d333b589f1875b61ada307383fdb33821ee1c2",
   "steps": [
     {
       "id": "0002-skills-root",

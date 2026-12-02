@@ -414,6 +414,7 @@ class Orchestrator:
                     'pool_source_ref':agent_config.raw['pool_source']['source_ref']}
                    if agent_config.raw.get('pool_source') else {}),
             },
+            expected_attempt=lease_attempt,
         )
         receipt = ExecutionReceiptStore(self.config.runtime_dir / "receipts" / task_id / (str(run_id) + ".json"))
         agent_model = str(agent_config.raw.get("model") or "")
@@ -473,6 +474,8 @@ class Orchestrator:
                 adapter.progress_interval = min(5.0, max(0.01, float(self.config.worker["lease_seconds"]) / 3))
             result = adapter.run(prompt, context)
         except Exception as exc:
+            if lease_attempt is not None and not self.store.owns_lease(task_id, lease_attempt):
+                raise PermanentAdapterError("task lease lost; stop this CLI without substitution") from exc
             for attempt in getattr(exc, "route_attempts", []):
                 self.store.append_event(task_id, "agent.provider_attempt", {"agent":agent_config.name, "run_id":run_id, **attempt})
             latency = int((time.monotonic() - started) * 1000)
@@ -507,9 +510,12 @@ class Orchestrator:
             receipt.associate_result(str(run_id), "adapter-result:" + str(run_id), exit_code=1)
             failure = classify_failure(exc)
             self.store.finish_agent_run(
-                run_id, status, None, str(exc), latency, failure_class=failure.name
+                run_id, status, None, str(exc), latency, failure_class=failure.name,
+                expected_attempt=lease_attempt,
             )
             raise
+        if lease_attempt is not None and not self.store.owns_lease(task_id, lease_attempt):
+            raise PermanentAdapterError("task lease lost; discard this CLI result without substitution")
         for attempt in getattr(result, "route_attempts", []):
             self.store.append_event(task_id, "agent.provider_attempt", {"agent":agent_config.name, "run_id":run_id, **attempt})
         resolved_model = getattr(result, "model", "") or agent_model
@@ -519,7 +525,9 @@ class Orchestrator:
             tool_calls=1, tool_results=1, exit_code=0,
         )
         run_status = "completed" if associated else "receipt_association_failed"
-        self.store.finish_agent_run(run_id, run_status, result.output, None, result.latency_ms)
+        self.store.finish_agent_run(
+            run_id, run_status, result.output, None, result.latency_ms, expected_attempt=lease_attempt,
+        )
         result.run_id = run_id
         result.associated = associated
         result.command_hash = cmd_hash
@@ -1497,7 +1505,7 @@ class Orchestrator:
             from .experience_workflow import policy, complete_audit
             audit_only = policy(task)["kind"] == "audit"
             if audit_only:
-                complete_audit(self.store, task["id"], final)
+                complete_audit(self.store, task["id"], final, expected_attempt=int(task["attempts"]))
             else:
                 staged = self.memory.staged_path(task["id"])
 
@@ -1520,6 +1528,9 @@ class Orchestrator:
             # its candidate queued must not be sent back to retry. If the state
             # cannot be read, this raises and the task stays leased.
             if not self._completion_committed(task["id"]):
+                if not self.store.owns_lease(task["id"], task["attempts"]):
+                    return task_result({"status": "lease_lost", "task_id": task["id"],
+                                        "error": "Execution ownership lost before settlement"})
                 # The atomic Worker store call restores staged files under
                 # its write lock when settlement fails.
                 worker = self.config.worker

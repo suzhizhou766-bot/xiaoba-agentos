@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 
 
-INTERNAL_TOP_LEVEL = {".runtime", "skills", "工具", "工作区", "第二大脑", "系统", "配置"}
+INTERNAL_TOP_LEVEL = {".runtime", "_待删", "skills", "工具", "工作区", "第二大脑", "系统", "配置"}
 DATE_DIRECTORY = re.compile(r"20\d{2}-\d{2}-\d{2}$")
 ASSET_NOTE = re.compile(r"资料入口|模块")
 TASTE_OR_AESTHETICS = re.compile(r"审美|taste|视觉|摄影", re.IGNORECASE)
@@ -370,6 +370,23 @@ def _collect_skill_index_contracts(skill_index: Path, assistant_root: Path | Non
             continue
         if isinstance(entry.get("id"), str):
             ids.add(entry["id"])
+        if entry.get("status") in (None, "active") and entry.get("callable") is not False:
+            for rel_key in ("directory", "entrypoint"):
+                rel_val = entry.get(rel_key)
+                if not isinstance(rel_val, str) or not rel_val.strip():
+                    continue
+                p_rel = Path(rel_val.strip())
+                if p_rel.is_absolute() or any(part in (".", "..") for part in p_rel.parts):
+                    raise ValueError(f"unsafe path traversal in skill index: {rel_val}")
+                try:
+                    if assistant_root:
+                        sources.add(
+                            _validate_safe_path(assistant_root, Path("skills") / p_rel, allow_within_root_only=True)
+                        )
+                    else:
+                        sources.add((skill_index.parent / p_rel).resolve())
+                except ValueError:
+                    pass
         if isinstance(entry.get("entity_source_path"), str):
             src_str = entry["entity_source_path"]
             p_src = Path(src_str)

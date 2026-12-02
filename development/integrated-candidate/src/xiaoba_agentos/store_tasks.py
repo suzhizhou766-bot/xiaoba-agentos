@@ -176,10 +176,7 @@ class TaskStoreMixin:
 
     def owns_lease(self, task_id: str, attempt: int) -> bool:
         with self.read_only() as conn:
-            return bool(conn.execute(
-                "SELECT 1 FROM tasks WHERE id=? AND status='running' AND attempts=? AND lease_until>?",
-                (task_id, attempt, time.time()),
-            ).fetchone())
+            return self._lease_live_tx(conn, task_id, attempt)
 
     def current_lease_until(self, task_id: str, attempt: int) -> Optional[float]:
         """Read-only lease expiry for this attempt, so pacing can ask "how much is left"
@@ -239,7 +236,10 @@ class TaskStoreMixin:
                 self._append_event_tx(conn, task_id, 'task.dispatch_wait', {'status': status, 'reason': reason})
 
     def _lease_live_tx(self, conn, task_id, attempt):
-        return bool(conn.execute("SELECT 1 FROM tasks WHERE id=? AND attempts=? AND lease_until>?", (task_id,attempt,time.time())).fetchone())
+        return bool(conn.execute(
+            "SELECT 1 FROM tasks WHERE id=? AND status='running' AND attempts=? AND lease_until>?",
+            (task_id, attempt, time.time()),
+        ).fetchone())
 
     def lease_next(self, lease_seconds: int, task_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self.connect() as conn:
@@ -259,9 +259,14 @@ class TaskStoreMixin:
             result.update({"attempts": attempts, "status": "running", "lease_until": lease_until, "updated_at": now})
             return result
 
-    def start_agent_run(self, task_id: str, agent_name: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    def start_agent_run(self, task_id: str, agent_name: str, metadata: Optional[Dict[str, Any]] = None,
+                        *, expected_attempt: Optional[int] = None) -> str:
         run_id = str(uuid.uuid4())
         with self.connect() as conn:
+            if expected_attempt is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._lease_live_tx(conn, task_id, expected_attempt):
+                    raise ValueError("task lease lost before agent run")
             conn.execute(
                 "INSERT INTO agent_runs(id,task_id,agent_name,status,created_at) VALUES(?,?,?,?,?)",
                 (run_id, task_id, agent_name, "running", time.time()),
@@ -297,11 +302,19 @@ class TaskStoreMixin:
         error: Optional[str],
         latency_ms: int,
         failure_class: Optional[str] = None,
+        *,
+        expected_attempt: Optional[int] = None,
     ) -> None:
         with self.connect() as conn:
-            row = conn.execute("SELECT task_id,agent_name FROM agent_runs WHERE id=?", (run_id,)).fetchone()
+            if expected_attempt is not None:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT task_id,agent_name,status FROM agent_runs WHERE id=?", (run_id,)).fetchone()
             if not row:
                 raise KeyError(run_id)
+            if expected_attempt is not None and (
+                row["status"] != "running" or not self._lease_live_tx(conn, row["task_id"], expected_attempt)
+            ):
+                raise ValueError("task lease lost before agent run settlement")
             conn.execute(
                 "UPDATE agent_runs SET status=?,output=?,error=?,failure_class=?,latency_ms=?,finished_at=? WHERE id=?",
                 (status, output, error, failure_class, latency_ms, time.time(), run_id),

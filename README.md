@@ -2,18 +2,9 @@
 
 ## 现行入口（先读这里）
 
-权威顺序（高→低）：**用户最新确认** → **本机运行根** `…/小八AgentOS/.runtime/releases/index.json` 的 `current_release` → **架构拓扑** → **`development/` 候选源码** → 历史快照（默认只读）。
+先读[源码导航与常用命令](START_HERE.md)。改动核心、监看或接入口前，在该页定位权威目录。查询本机运行版本时使用同页的 `verify-release`。
 
-| 要找什么 | 去哪里 | 不要当成现行 |
-|---|---|---|
-| 用户意图与裁决 | [docs/architecture-topology](docs/architecture-topology/README.md) | 过期的 README 时点句 |
-| 候选实现 | `development/integrated-candidate/`、`development/review-ingress/` | `release/agentos`（v1.6.1 定版） |
-| 活动监看源码 | `architecture-package-20261027/shared/工具/小八监看/` | `monitor/`（2026-10-14 快照） |
-| 工作入口技能（候选侧） | `development/interface/SKILL.md` | `release/interface/SKILL.md`（仍写 AGY+DSH） |
-| 线上是否已切换某版 | 只信本机运行根指针 | 本仓库目录名或 `pyproject.toml` 版本号 |
-| 系统复盘与防复发草稿 | [docs/reviews/2026-11-21-nine-lens-system-audit](docs/reviews/2026-11-21-nine-lens-system-audit/README.md) | 写入 `release/second-brain/` |
-
-下面「当前云端开发」「历史 v1.6.1」各节是时点或定版留存，**不覆盖**上表。
+用户最新确认决定设计意图。既有设计见[架构拓扑与裁决](docs/architecture-topology/README.md)，工作入口的构包来源见[候选接口卡](development/interface/SKILL.md)。下方保留项目历史。
 
 ## 架构拓扑（Agent 先读）
 

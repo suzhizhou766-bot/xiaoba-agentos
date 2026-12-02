@@ -375,6 +375,32 @@ def active_names(config: Any, store: Any = None, purpose: str = "review") -> Lis
     return []
 
 
+def skill_publish_review_roster(
+    config: Any, store: Any = None,
+) -> Tuple[List[str], Optional[Dict[str, Tuple[str, str]]]]:
+    """All currently ready review nodes and their independence keys for skill-publish.
+
+    Unlike ``active_names(purpose="review")`` which picks only the next 2 seats via
+    ``choose_pair``, ``skill-publish`` verifies an already-completed review task, so any
+    currently enabled & ready review node in the pool is eligible as long as >=2 distinct
+    independent sources exist.
+    """
+    nodes = load_nodes(store) if store is not None else load_nodes_from_database(
+        getattr(config, "database_path", None)
+    )
+    if nodes:
+        ready = [node for node in _review_role_nodes(nodes) if node.get("ready_review")]
+        independence_map: Dict[str, Tuple[str, str]] = {
+            str(node["node_id"]): tuple(node.get("independence") or (str(node["node_id"]), ""))
+            for node in ready
+        }
+        return sorted(independence_map), independence_map
+    mocks = _mock_agents(config)
+    if mocks:
+        return sorted(agent.name for agent in mocks), None
+    return [], {}
+
+
 def review_report(nodes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     decision = select_reviewers(nodes)
     selected_pool_vote_count = len(decision["reviewers"])

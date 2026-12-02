@@ -303,6 +303,8 @@ class OpenReviewModule(Module):
                          and row['candidate_sha256'] == candidate_sha256), None)
             if item is None:
                 raise ValueError('候选已变化或不在待价值评分队列，请刷新')
+            if item['dispatch']['status'] == 'needs_info':
+                return {'route': 'needs_info', 'request_id': request_id, 'reason': item['dispatch']['reason']}
             self.store.record_value_dispatch(
                 candidate_id, candidate_sha256, request_id, 'started',
             )
@@ -344,11 +346,13 @@ class OpenReviewModule(Module):
                         continue
                     self.backends.execute(assignment['id'], require_test=True)
                 request = self.store.get(request_id)
-                still_pending = any(
-                    row['task_id'] == candidate_id and row['candidate_sha256'] == candidate_sha256
-                    for row in self.store.native.value_review_queue()
-                )
-                if still_pending:
+                self.store.deliver(self.inbox)
+                self.store.recover_pending_references()
+                pending = next((row for row in self.store.native.value_review_queue()
+                                if row['task_id'] == candidate_id and row['candidate_sha256'] == candidate_sha256), None)
+                if pending and pending['dispatch']['status'] == 'needs_info':
+                    return {'route': 'needs_info', 'request_id': request_id, 'reason': pending['dispatch']['reason']}
+                if pending:
                     reason = '两份有效价值评分回执尚未齐备；候选仍留在待价值评分队列。'
                     self.store.record_value_dispatch(
                         candidate_id, candidate_sha256, request_id, 'waiting_receipts', reason,

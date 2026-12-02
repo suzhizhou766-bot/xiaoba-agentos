@@ -10,17 +10,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-def _find_repo_root() -> Path:
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        if (parent / "development/integrated-candidate/src").is_dir():
-            return parent
-    return Path("/Users/suzhizhou/Documents/小八AgentOS/xiaoba-agentos")
-
-
-ROOT = _find_repo_root()
-CORE = ROOT / "development/integrated-candidate"
-sys.path[:0] = [str(CORE / "src"), str(CORE / "tests"), str(ROOT / "development/review-ingress"), str(Path(__file__).resolve().parents[1])]
+MONITOR = Path(__file__).resolve().parents[1]
+if MONITOR.name == "xiaoba_monitor_shared":
+    core = MONITOR.parent.parent  # Packaged agentos/src/xiaoba_monitor_shared.
+    module_roots = [core / "src", core / "tests", MONITOR]
+else:
+    development = MONITOR.parent / "development"
+    core = development / "integrated-candidate"
+    module_roots = [core / "src", core / "tests", development / "review-ingress", MONITOR]
+if not all(path.is_dir() for path in module_roots):
+    raise ImportError(f"Incomplete AgentOS test layout at {MONITOR}")
+sys.path[:0] = [str(path) for path in module_roots]
 import test_card51_scoring as fixtures
 from xiaoba_agentos import task_scores
 from xiaoba_review.store import ReviewStore

@@ -1337,9 +1337,11 @@ def _content_index_command(config: AppConfig, args: Any) -> int:
         if args.command == "skill-review-prompt":
             print(prompt, end="")
             return 0
-        from .pool_dispatch import active_names
-        reviewers = active_names(config, purpose="review")
-        problems = content_index.review_problems(config.database_path, args.review_task, prompt, reviewers)
+        from .pool_dispatch import skill_publish_review_roster
+        reviewers, independence_map = skill_publish_review_roster(config)
+        problems = content_index.review_problems(
+            config.database_path, args.review_task, prompt, reviewers, independence_map=independence_map,
+        )
         result = {"ok": not problems, "skill": args.skill_id, "review_task": args.review_task, "index": str(config.skills_index)}
         if problems:
             result.update(status="blocked", problems=problems)

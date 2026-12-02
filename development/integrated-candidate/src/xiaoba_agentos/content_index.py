@@ -218,22 +218,121 @@ def review_prompt(entry: Dict[str, Any], directory: Path) -> str:
     return "\n\n".join(parts).strip() + "\n"
 
 
-def review_problems(database: Path, task_id: str, expected_prompt: str, reviewers: Optional[List[str]] = None) -> List[str]:
+def _source_independence_from_db(connection: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+    has_sources = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ri_sources'"
+    ).fetchone()
+    if not has_sources:
+        return None
+    rows = connection.execute("SELECT data FROM ri_sources ORDER BY rowid").fetchall()
+    if not rows:
+        return None
+    from .pool_dispatch import _loads_source, independence_pair, infer_agent_type
+
+    mapping: Dict[str, Any] = {}
+    for row in rows:
+        try:
+            source = _loads_source(row)
+        except (TypeError, ValueError):
+            continue
+        node = source.get("node") if isinstance(source.get("node"), dict) else {}
+        node_id = source.get("reviewer_id")
+        if not node_id:
+            continue
+        light_view = {
+            "node_id": node_id,
+            "entry": node.get("entry"),
+            "model": node.get("model"),
+            "interface": node.get("interface"),
+            "agent_type": infer_agent_type(node),
+            "source_ref": source.get("source_ref"),
+            "entry_program": node.get("entry_program"),
+        }
+        mapping[str(node_id)] = independence_pair(light_view)
+    return mapping or None
+
+
+def review_problems(
+    database: Path,
+    task_id: str,
+    expected_prompt: str,
+    reviewers: Optional[List[str]] = None,
+    *,
+    independence_map: Optional[Dict[str, Any]] = None,
+) -> List[str]:
     """核对一条审查任务是否足以发布这份内容；返回问题清单，空表示可以。只读数据库。
 
     任务里存的说明必须与 expected_prompt 逐字节相同（只忽略首尾空白，命令行传参会去掉末尾换行）。
-    新发布时 reviewers 是现在可用的审查节点，只有它们的结论算数。核对已发布内容时不传：
-    审查发生在过去，节点后来改了不该让它失效，看任务里实际跑过的记录。
+    新发布时 reviewers 是现在可用的全部就绪审查节点，只有它们的结论算数，且通过票须来自至少两个彼此独立的来源。
+    核对已发布内容时不传：审查发生在过去，节点后来改了不该让它失效，看任务里实际跑过的记录。
     """
-    if reviewers is not None and len(set(reviewers)) < 2:
-        return ["启用的审查后台不足两个"]
+    allowed = set(reviewers) if reviewers is not None else None
+    if allowed is not None:
+        if len(allowed) < 2:
+            return ["启用的审查后台不足两个"]
+        if independence_map is not None and len({independence_map.get(r, (r,)) for r in allowed}) < 2:
+            return ["启用的审查后台缺少两个独立来源（同一入口程序与模型不能计两票）"]
     try:
         connection = sqlite3.connect(f"file:{Path(database).resolve()}?mode=ro", uri=True, timeout=2)
         try:
-            task = connection.execute("SELECT status,prompt FROM tasks WHERE id=?", (task_id,)).fetchone()
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            task_cols = {row[1] for row in connection.execute("PRAGMA table_info(tasks)").fetchall()}
+            select_snapshot = ",execution_snapshot_json" if "execution_snapshot_json" in task_cols else ",NULL"
+            task = connection.execute(
+                f"SELECT status,prompt{select_snapshot} FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            run_cols = {row[1] for row in connection.execute("PRAGMA table_info(agent_runs)").fetchall()}
+            select_run_id = "id" if "id" in run_cols else "NULL"
             runs = connection.execute(
-                "SELECT agent_name,status,output FROM agent_runs WHERE task_id=? ORDER BY created_at", (task_id,)
+                f"SELECT {select_run_id},agent_name,status,output FROM agent_runs WHERE task_id=? ORDER BY created_at",
+                (task_id,),
             ).fetchall()
+            purposes: Dict[str, Any] = {}
+            if "events" in tables and "id" in run_cols:
+                for (raw_payload,) in connection.execute(
+                    "SELECT payload_json FROM events WHERE task_id=? AND event_type='agent.started'",
+                    (task_id,),
+                ).fetchall():
+                    try:
+                        payload = json.loads(raw_payload)
+                        rid = payload.get("run_id")
+                        if rid:
+                            purposes[str(rid)] = (payload.get("execution") or {}).get("purpose")
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+            frozen_roster: Optional[set[str]] = None
+            excluded_ids: set[str] = set()
+            if task is not None and task[2]:
+                try:
+                    snapshot = json.loads(task[2])
+                except (TypeError, ValueError):
+                    snapshot = {}
+                if isinstance(snapshot, dict):
+                    workflow = snapshot.get("workflow") if isinstance(snapshot.get("workflow"), dict) else {}
+                    if workflow.get("phase") == "review" and isinstance(workflow.get("agents"), list):
+                        frozen_roster = {str(a) for a in workflow["agents"] if a}
+                    for item in (snapshot.get("exclude_node_ids") or []):
+                        if item:
+                            excluded_ids.add(str(item))
+                    if workflow.get("phase") == "work":
+                        excluded_ids.update(str(a) for a in (workflow.get("agents") or []) if a)
+                    review_ctx = snapshot.get("review_context") if isinstance(snapshot.get("review_context"), dict) else {}
+                    work_task_id = workflow.get("work_task_id") or review_ctx.get("work_task_id")
+                    if work_task_id:
+                        excluded_ids.update(
+                            str(r[0]) for r in connection.execute(
+                                "SELECT DISTINCT agent_name FROM agent_runs WHERE task_id=?",
+                                (str(work_task_id),),
+                            ).fetchall() if r[0]
+                        )
+                    host = snapshot.get("host") or review_ctx.get("host")
+                    if isinstance(host, dict) and (host.get("worked") or host.get("author")) and host.get("id"):
+                        excluded_ids.add(str(host["id"]))
+            effective_ind_map = independence_map if independence_map is not None else _source_independence_from_db(connection)
         finally:
             connection.close()
     except sqlite3.Error as exc:
@@ -243,15 +342,28 @@ def review_problems(database: Path, task_id: str, expected_prompt: str, reviewer
     problems = []
     if str(task[1]).strip() != expected_prompt.strip():
         problems.append("审查任务的说明与这份内容生成的审查说明不是同一份（内容在审查之后变了，或说明不是工具生成的）")
-    verdicts = {}
-    for agent, status, output in runs:
-        if status == "completed" and (reviewers is None or agent in reviewers):
-            verdicts.setdefault(agent, []).append(_VERDICT.findall(str(output or "")))
+    verdicts: Dict[str, List[List[str]]] = {}
+    for run_id, agent, status, output in runs:
+        if run_id is not None and purposes.get(str(run_id)) not in (None, "", "review"):
+            continue
+        if status != "completed":
+            continue
+        if allowed is not None and agent not in allowed:
+            continue
+        if frozen_roster is not None and agent not in frozen_roster:
+            continue
+        if agent in excluded_ids:
+            problems.append(f"后台 {agent} 参与过来源任务工作或为作者，不能计入独立审查")
+            continue
+        verdicts.setdefault(agent, []).append(_VERDICT.findall(str(output or "")))
     for agent in sorted(verdicts):
         if verdicts[agent] != [["PASS"]]:
             problems.append(f"后台 {agent} 没有给出唯一的通过结论")
+    passing = [agent for agent, v in verdicts.items() if v == [["PASS"]]]
     if len(verdicts) < 2:
         problems.append("通过审查的后台不足两个")
+    elif effective_ind_map is not None and len({effective_ind_map.get(a, (a,)) for a in passing}) < 2:
+        problems.append("通过审查的后台缺少两个独立来源（同一入口程序与模型不能计两票）")
     return problems
 
 

@@ -337,13 +337,15 @@ def suggest_trials(store, problem_key=None, query=None):
 
 
 
-def complete_audit(store, task_id, result, *, release_hold=False):
+def complete_audit(store, task_id, result, *, release_hold=False, expected_attempt=None):
     """Settle once, retaining audit provenance without staging an experience."""
     with store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None or policy(dict(row))["kind"] != "audit":
             raise ValueError("audit settlement requires a frozen audit disposition")
+        if expected_attempt is not None and not store._lease_live_tx(conn, task_id, expected_attempt):
+            raise ValueError("task lease lost before audit settlement")
         hold = conn.execute("SELECT * FROM constraint_holds WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
         if hold and not release_hold:
             return False
