@@ -30,6 +30,13 @@
       "after_sha256": "07d4e48f33d22b584d46eeb74d63b29574e1fedeb70291ec71201399b820f622"
     },
     {
+      "asset": "monitor_review_backend.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/review_backend.py",
+      "before_sha256": "4749861ace5503e36df630977f226e00da91e1f6d43663a51652229b57178fbc",
+      "after_sha256": "810fe500de77566f7a4ada5f760eb20b014e85df1c37f8af41b041627f845f0d"
+    },
+    {
       "asset": "monitor_system.py",
       "base": "assistant",
       "relative": "工具/小八监看/monitor_core/modules/system.py",
@@ -61,8 +68,8 @@
       "asset": "server.py",
       "base": "project",
       "relative": "integrations/review-center/server.py",
-      "before_sha256": "9a62b2bbfc774c9ae689634f561d8e7b516c1c81b00812c84e81bcc4b6829375",
-      "after_sha256": "17fdb01fdbcf87f6c88026345ae7f2a2898013cf92d230fadd900fdb9eddd529"
+      "before_sha256": "17fdb01fdbcf87f6c88026345ae7f2a2898013cf92d230fadd900fdb9eddd529",
+      "after_sha256": "a715a2639d6237d3b0ea068537f1c557ca95c1bc0ffe750f53d1de06a18be2b9"
     },
     {
       "asset": "xiaoba-monitor.html",
@@ -82,8 +89,8 @@
       "asset": "monitor-review-center.js",
       "base": "assistant",
       "relative": "工具/小八监看/monitor-review-center.js",
-      "before_sha256": "24ac43752c068efcbe50b7705ce2f59f94e6c45e13eca14769002ddedd253ac4",
-      "after_sha256": "f8537eca3a907172c5d93bc49c519c5d93836a3796869ab8c03a16eacc930165"
+      "before_sha256": "f8537eca3a907172c5d93bc49c519c5d93836a3796869ab8c03a16eacc930165",
+      "after_sha256": "04a76754df0cd3f046dd6286275466556e999ea4677e26a4212382a159710238"
     },
     {
       "asset": "monitor_taskcards.py",

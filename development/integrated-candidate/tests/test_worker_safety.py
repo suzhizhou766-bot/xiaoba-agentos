@@ -68,15 +68,40 @@ class LeaseReleaseTest(unittest.TestCase):
     def test_worker_error_releases_the_lease(self):
         with tempfile.TemporaryDirectory() as directory:
             config = _config(Path(directory))
+            store = EventStore(config.database_path)
+            store.initialize()
+            owned = store.submit("本次认领任务", 3)
+            sibling = store.submit("并发兄弟任务", 3)
+            claimed_owned = store.lease_next(1800, task_id=owned)
+            claimed_sibling = store.lease_next(1800, task_id=sibling)
+            # 1) When an exception escapes AFTER claiming a task, release ONLY that (task_id, attempt).
             output = io.StringIO()
             with patch("xiaoba_agentos.cli.Orchestrator") as orchestrator, patch(
                 "xiaoba_agentos.cli.time.sleep"
-            ), patch.object(EventStore, "expire_running_leases", return_value=1) as release, redirect_stdout(output):
-                orchestrator.return_value.run_once.side_effect = RuntimeError("boom")
+            ), redirect_stdout(output):
+                inst = orchestrator.return_value
+                inst.active_lease = (claimed_owned["id"], claimed_owned["attempts"])
+                inst.run_once.side_effect = RuntimeError("boom-after-claim")
                 main(["--config", str(config.path), "run", "--max-idle-polls", "1"])
-            release.assert_called_once()
             report = next(json.loads(line) for line in output.getvalue().splitlines() if "worker_error" in line)
             self.assertEqual(1, report["leases_released"])
+            self.assertEqual(owned, report["released_task_id"])
+            self.assertEqual(claimed_owned["attempts"], report["released_attempt"])
+            self.assertFalse(store.owns_lease(owned, claimed_owned["attempts"]))
+            self.assertTrue(store.owns_lease(sibling, claimed_sibling["attempts"]))
+            # 2) Pre-claim exception logs diagnostics only and touches ZERO live leases.
+            output_pre = io.StringIO()
+            with patch("xiaoba_agentos.cli.Orchestrator") as orchestrator, patch(
+                "xiaoba_agentos.cli.time.sleep"
+            ), redirect_stdout(output_pre):
+                inst = orchestrator.return_value
+                inst.active_lease = None
+                inst.run_once.side_effect = RuntimeError("boom-before-claim")
+                main(["--config", str(config.path), "run", "--max-idle-polls", "1"])
+            report_pre = next(json.loads(line) for line in output_pre.getvalue().splitlines() if "worker_error" in line)
+            self.assertEqual(0, report_pre["leases_released"])
+            self.assertEqual("no_claimed_task", report_pre["lease_release_skipped"])
+            self.assertTrue(store.owns_lease(sibling, claimed_sibling["attempts"]))
 
 
 class SessionClosingTest(unittest.TestCase):

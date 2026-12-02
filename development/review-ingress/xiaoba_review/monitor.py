@@ -262,24 +262,49 @@ class OpenReviewModule(Module):
             request=self.store.create(data['candidate_id'],selected['review'],selected['review_2'],data['scope'],data['evidence'],
                 request_id=data['request_id'],dsh_channel='backend_adapter',peer_channel='backend_adapter',
                 review_type=review_type, duplicate_of=data.get('duplicate_of'))
+            # R4: Reconcile existing valid receipts, orphaned dead-PID claims, and pending outbox first.
+            self.store.reconcile_request(request['id'], inbox=self.inbox)
+            request=self.store.get(request['id'])
             # Existing successful receipts are retained on exact request retries.
             for assignment in request['assignments']:
+                if not assignment['active']:continue
                 if any(r['assignment_id']==assignment['id'] and r['status']=='valid' for r in request['receipts']):continue
                 self.backends.execute(assignment['id'],require_test=True)
             return {'route':'completed','questions':[],'request':self.store.get(request['id'])}
         return self.perform(action)
+
+    @staticmethod
+    def _project_value_queue_item(item):
+        """O10: Preserve safe queue diagnostics and explicit allowed actions for HTTP/UI."""
+        from xiaoba_agentos.recovery import sanitize_diagnostic_text
+        queue_status = item.get('queue_status') or 'awaiting_value_review'
+        raw_error = item.get('queue_error')
+        queue_error = sanitize_diagnostic_text(str(raw_error))[:300] if raw_error else None
+        dispatch = dict(item.get('dispatch') or {'status': 'not_started', 'request_id': None, 'reason': ''})
+        if dispatch.get('reason'):
+            dispatch['reason'] = sanitize_diagnostic_text(str(dispatch['reason']))[:300]
+        if queue_status == 'blocked_event' or not item.get('task_id') or not item.get('candidate_sha256'):
+            allowed_actions = []
+        elif dispatch.get('status') == 'needs_info':
+            allowed_actions = ['view_review'] if dispatch.get('request_id') else []
+        else:
+            allowed_actions = ['dispatch']
+        return {
+            'task_id': item['task_id'],
+            'candidate_sha256': item['candidate_sha256'],
+            'reason': item['reason'],
+            'queue_status': queue_status,
+            'queue_error': queue_error,
+            'allowed_actions': allowed_actions,
+            'dispatch': dispatch,
+        }
 
     def value_review_queue(self, req):
         try:
             items = self.store.native.value_review_queue()
             return 200, {
                 'ok': True,
-                'items': [{
-                    'task_id': item['task_id'],
-                    'candidate_sha256': item['candidate_sha256'],
-                    'reason': item['reason'],
-                    'dispatch': item['dispatch'],
-                } for item in items],
+                'items': [self._project_value_queue_item(item) for item in items],
             }
         except Exception as exc:
             return 503, {'ok': False, 'error': str(exc)}
@@ -292,6 +317,7 @@ class OpenReviewModule(Module):
             return 400, {'ok': False, 'error': '需要候选 task_id 和当前正文哈希'}
 
         def action():
+            from xiaoba_agentos.recovery import sanitize_diagnostic_text
             candidate_id = data['candidate_id']
             candidate_sha256 = data['candidate_sha256']
             request_id = str(uuid.uuid5(
@@ -303,6 +329,9 @@ class OpenReviewModule(Module):
                          and row['candidate_sha256'] == candidate_sha256), None)
             if item is None:
                 raise ValueError('候选已变化或不在待价值评分队列，请刷新')
+            if item.get('queue_status') == 'blocked_event':
+                reason = sanitize_diagnostic_text(str(item.get('queue_error') or '待评分事件异常，需人工核对'))[:300]
+                return {'route': 'blocked_event', 'request_id': None, 'reason': reason}
             if item['dispatch']['status'] == 'needs_info':
                 return {'route': 'needs_info', 'request_id': request_id, 'reason': item['dispatch']['reason']}
             self.store.record_value_dispatch(
@@ -312,6 +341,8 @@ class OpenReviewModule(Module):
                 with self.store.native.read_only() as db:
                     existing = db.execute('SELECT 1 FROM ri_requests WHERE id=?', (request_id,)).fetchone()
                 if existing:
+                    # R4: Reconcile outbox & orphaned claims before re-executing any missing seat.
+                    self.store.reconcile_request(request_id, inbox=self.inbox)
                     request = self.store.get(request_id)
                 else:
                     prepared = self.pool.runtime.prepare(

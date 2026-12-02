@@ -29,6 +29,14 @@ LABELS = {'pending_delivery_review':'待初审','revision_requested':'待修改'
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
+def file_identity(path):
+    target=Path(path).expanduser()
+    try: resolved=target.resolve()
+    except OSError: resolved=target
+    try: st=resolved.stat()
+    except OSError: return {'path':str(resolved),'exists':False,'dev':None,'ino':None}
+    return {'path':str(resolved),'exists':True,'dev':int(st.st_dev),'ino':int(st.st_ino)}
+
 def atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name('.'+path.name+'.'+uuid.uuid4().hex+'.tmp')
@@ -38,10 +46,14 @@ def atomic(path, text):
 class Center:
     def __init__(self, root=ROOT, port=8797, config_path=None):
         self.root=Path(root); self.config_path=Path(config_path) if config_path else self.root/'config/agentos.json'
-        self.config=json.loads(self.config_path.read_text())
+        raw_bytes=self.config_path.read_bytes()
+        self.config_sha256=hashlib.sha256(raw_bytes).hexdigest()
+        self.config=json.loads(raw_bytes.decode('utf-8'))
         # Database and working directory follow the configuration, not the code location.
         runtime_dir=Path(self.config['runtime_dir'])
         self.db=runtime_dir/'agentos.sqlite3'
+        self.db_identity=file_identity(self.db)
+        self.generation=f'{os.getpid()}:{uuid.uuid4().hex[:12]}'
         self.runtime=runtime_dir/'review-center'; self.runtime.mkdir(parents=True,exist_ok=True)
         self.vault=Path(self.config['memory']['obsidian_vault'])
         self.graph=Path(self.config['memory']['knowlp_graph_dir'])
@@ -54,7 +66,32 @@ class Center:
             conn.execute('CREATE TABLE IF NOT EXISTS submissions (id TEXT PRIMARY KEY, digest TEXT NOT NULL, request TEXT NOT NULL, result TEXT, created REAL NOT NULL)')
         os.chmod(self.journal_path,0o600)
 
+    def identity_state(self, port=None, managed_by=None):
+        record={
+            'pid': os.getpid(),
+            'config_path': str(self.config_path.resolve()),
+            'config_sha256': self.config_sha256,
+            'database_path': str(self.db.expanduser().resolve()),
+            'database_identity': dict(self.db_identity),
+            'process_generation': self.generation,
+            'public_url': self.url,
+            'started_at': time.time(),
+        }
+        if port is not None: record['port']=int(port)
+        if managed_by is not None: record['managed_by']=managed_by
+        return record
+
     def verify(self):
+        try:
+            current_sha=hashlib.sha256(self.config_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise RuntimeError('裁决中心配置文件不可读，请检查后重启') from exc
+        if current_sha!=self.config_sha256:
+            raise RuntimeError('裁决中心配置内容在启动后已变化，请重启裁决中心以保持 B09 一致')
+        if self.db_identity.get('exists'):
+            live_db=file_identity(self.db)
+            if not live_db.get('exists') or (live_db['dev'],live_db['ino'])!=(self.db_identity['dev'],self.db_identity['ino']):
+                raise RuntimeError('裁决中心绑定的运行数据库已被替换，请重启裁决中心')
         r=subprocess.run([str(self.verifier),'--config',str(self.config_path)],capture_output=True,text=True,timeout=45)
         value=json.loads(r.stdout)
         if r.returncode or not value.get('ok'): raise RuntimeError('AgentOS 发布完整性检查未通过')

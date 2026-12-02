@@ -9,7 +9,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from .config import AppConfig
+from .config import AppConfig, file_identity, same_file_identity
 from .adapters import CLI_IDLE_TIMEOUT_SECONDS
 from .gateway import local_cli_readiness
 from .interpreter import describe as describe_interpreter
@@ -49,6 +49,39 @@ _SERVICE_LABELS = {
 }
 # Written by the review backend while it runs (the monitor centre starts it on demand).
 _REVIEW_BACKEND_STATE = ("review-center", "backend-state.json")
+
+
+def runtime_identity_check(
+    config: AppConfig,
+    store: EventStore,
+    *,
+    expected_db_identity: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """R3: Verify that the in-memory AppConfig bytes and SQLite file identity still match disk."""
+    problems: list[str] = []
+    snapshot = config.identity_snapshot(database_path=store.path)
+    disk_sha: Optional[str] = None
+    if getattr(config, "_parsed_sha256", None) is not None:
+        try:
+            disk_sha = hashlib.sha256(config.path.read_bytes()).hexdigest()
+        except OSError:
+            problems.append(f"配置文件不可读：{config.path}")
+        else:
+            if disk_sha != config.config_sha256:
+                problems.append("配置文件内容在加载后已变化（同路径换内容），请重新加载或重启进程")
+    if config.database_path.resolve() != store.path.resolve():
+        problems.append("配置数据库路径与当前运行库不一致")
+    live_db = file_identity(store.path)
+    if expected_db_identity is not None and not same_file_identity(expected_db_identity, live_db):
+        problems.append("运行数据库文件在进程启动后已被替换，请重启进程")
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "snapshot": snapshot,
+        "disk_config_sha256": disk_sha,
+        "database_identity": live_db,
+    }
+
 
 def monitor_database_identity(
     config: AppConfig,
@@ -107,7 +140,8 @@ def monitor_database_identity(
             path = Path(path).expanduser().resolve()
             native = AppConfig.load(path)
             item = {"path": str(path), "database": str(native.database_path.resolve()),
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                    "database_identity": file_identity(native.database_path),
+                    "sha256": native.config_sha256}
             out["identities"][label] = item
             return item
         except Exception as exc:
@@ -115,6 +149,11 @@ def monitor_database_identity(
             out["problems"].append(label + " 配置不可读：" + type(exc).__name__)
             return None
     session = identity("session", config.path)
+    if session is not None and getattr(config, "_parsed_sha256", None) is not None:
+        if config.config_sha256 != session["sha256"]:
+            issues.append("different_config")
+            out["problems"].append("当前会话加载的配置快照与磁盘配置内容不一致")
+            session["loaded_sha256"] = config.config_sha256
     monitor = identity("monitor", selected)
     def compare(label, other):
         if session is None or other is None:
@@ -149,6 +188,29 @@ def monitor_database_identity(
                 backend = identity("review_backend", recorded_path)
                 if backend:
                     backend.update(pid=pid, alive=True)
+                    if record.get("process_generation"):
+                        backend["process_generation"] = str(record["process_generation"])
+                    recorded_sha = record.get("config_sha256")
+                    recorded_db = record.get("database_path")
+                    recorded_db_id = record.get("database_identity")
+                    if isinstance(recorded_sha, str) and recorded_sha.strip():
+                        backend["loaded_sha256"] = recorded_sha
+                    if isinstance(recorded_db, str) and recorded_db.strip():
+                        backend["loaded_database"] = str(Path(recorded_db).expanduser().resolve())
+                    if isinstance(recorded_db_id, dict):
+                        backend["loaded_database_identity"] = recorded_db_id
+                    if session is not None:
+                        if backend.get("loaded_database") and backend["loaded_database"] != session["database"]:
+                            issues.append("different_database")
+                            out["problems"].append("review_backend 启动时绑定的库不同于当前会话库")
+                        elif isinstance(recorded_db_id, dict) and recorded_db_id.get("exists") and not same_file_identity(
+                            recorded_db_id, session["database_identity"]
+                        ):
+                            issues.append("different_database")
+                            out["problems"].append("review_backend 启动时绑定的数据库文件已被替换，请重启裁决后端")
+                        elif backend.get("loaded_sha256") and backend["loaded_sha256"] != session["sha256"]:
+                            issues.append("different_config")
+                            out["problems"].append("review_backend 启动时加载的配置快照与当前配置内容不一致，请重启裁决后端")
                 compare("review_backend", backend)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             issues.append("unavailable")
@@ -169,31 +231,32 @@ def _inside(path: Path, parent: Path) -> bool:
         return False
 
 
-def _review_backend_config(config: AppConfig) -> Optional[Path]:
-    """Config path of the review backend that is running right now, if any.
-
-    The backend is no longer a permanent LaunchAgent: the monitor centre starts it
-    on demand and it records the config it actually loaded. A missing, unreadable
-    or stale record (its process is gone) means no backend is running, which is a
-    normal state and not a consistency problem.
-    """
+def _review_backend_record(config: AppConfig) -> Optional[Dict[str, Any]]:
+    """Live identity record of the running review backend, if any."""
     state = config.runtime_dir.joinpath(*_REVIEW_BACKEND_STATE)
     try:
         record = json.loads(state.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            return None
         pid = int(record["pid"])
         raw_path = record["config_path"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
     if pid <= 0 or not isinstance(raw_path, str) or not raw_path.strip():
         return None
-    path = Path(raw_path)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return None
     except OSError:
         pass  # exists but not signalable from here (e.g. sandbox): still a live consumer
-    return path
+    return dict(record, pid=pid, config_path=raw_path)
+
+
+def _review_backend_config(config: AppConfig) -> Optional[Path]:
+    """Config path of the review backend that is running right now, if any."""
+    record = _review_backend_record(config)
+    return Path(record["config_path"]) if record else None
 
 
 def config_consistency(
@@ -287,9 +350,27 @@ def config_consistency(
         if value:
             register(name, Path(str(value)))
 
-    backend_config = _review_backend_config(config)
-    if backend_config is not None:
-        register("review_backend", backend_config)
+    backend_record = _review_backend_record(config)
+    if backend_record is not None:
+        backend_path = Path(backend_record["config_path"])
+        register("review_backend", backend_path)
+        if "review_backend" in consumers:
+            recorded_sha = backend_record.get("config_sha256")
+            recorded_db = backend_record.get("database_path")
+            recorded_db_id = backend_record.get("database_identity")
+            if isinstance(recorded_sha, str) and recorded_sha.strip():
+                consumers["review_backend"]["loaded_sha256"] = recorded_sha
+                consumers["review_backend"]["sha256"] = recorded_sha
+            if backend_record.get("process_generation"):
+                consumers["review_backend"]["process_generation"] = str(backend_record["process_generation"])
+            if isinstance(recorded_db, str) and recorded_db.strip():
+                consumers["review_backend"]["database"] = str(Path(recorded_db).expanduser().resolve())
+                if Path(recorded_db).expanduser().resolve() != config.database_path.resolve():
+                    problems.append("review_backend 启动时绑定的数据库路径与当前会话不一致")
+            if isinstance(recorded_db_id, dict) and recorded_db_id.get("exists"):
+                consumers["review_backend"]["database_identity"] = recorded_db_id
+                if not same_file_identity(recorded_db_id, file_identity(config.database_path)):
+                    problems.append("review_backend 启动时绑定的数据库文件已被替换，请重启裁决后端")
 
     monitor = monitor_database_identity(
         config, monitor_json, worker_plist=home / "Library/LaunchAgents/com.xiaoba.agentos.plist")
@@ -551,7 +632,13 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
             "delivery_review_required": True,
             "final_review_required": True,
             "index_verification_required": True,
-            "retire_after_failed_reuses": int(config.memory.get("retire_after_failed_reuses", 2)),
+            "formal_auto_retirement": False,
+            "retirement_policy": "manual_final_review_only",
+            "legacy_retire_after_failed_reuses_declared": (
+                int(config.memory["retire_after_failed_reuses"])
+                if "retire_after_failed_reuses" in config.memory
+                else None
+            ),
             "bulk_publish_allowed": False,
         },
         "recovery": {

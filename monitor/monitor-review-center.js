@@ -71,12 +71,19 @@ const ReviewCenter = (() => {
         const row=document.createElement("tr"), idCell=document.createElement("td"), hashCell=document.createElement("td"), statusCell=document.createElement("td"), dispatchCell=document.createElement("td"), actionCell=document.createElement("td");
         idCell.textContent=item.task_id||"—";
         const hash=document.createElement("code"); hash.textContent=item.candidate_sha256||"—"; hash.style.overflowWrap="anywhere"; hashCell.append(hash);
-        statusCell.textContent="待价值评分";
+        statusCell.textContent=item.queue_status==="blocked_event"?"待人工核对":"待价值评分";
         // 卡07 C07-03：顶层 item.reason 是未评分/回执缺项的原因，必须与派工状态分开显示。
         if(item.reason){ const why=document.createElement("div"); why.className="foot"; why.textContent=item.reason; statusCell.append(why); }
+        if(item.queue_error){ const diag=document.createElement("div"); diag.className="foot"; diag.textContent="诊断："+item.queue_error; statusCell.append(diag); }
         const dispatch=item.dispatch||{status:"not_started",reason:""};
-        dispatchCell.textContent=VALUE_DISPATCH_LABEL[dispatch.status]||dispatch.status||"状态未知";
+        const allowedActions=Array.isArray(item.allowed_actions)?item.allowed_actions:null;
+        dispatchCell.textContent=item.queue_status==="blocked_event"?"事件阻断":(VALUE_DISPATCH_LABEL[dispatch.status]||dispatch.status||"状态未知");
         if(dispatch.reason){ const reason=document.createElement("div"); reason.className="foot"; reason.textContent=dispatch.reason; dispatchCell.append(reason); }
+        if(item.queue_status==="blocked_event" || (allowedActions && !allowedActions.includes("dispatch") && dispatch.status!=="needs_info")){
+          actionCell.textContent="待人工核对（不可直接派工）";
+          row.append(idCell,hashCell,statusCell,dispatchCell,actionCell); rows.append(row);
+          continue;
+        }
         if(dispatch.status==="needs_info"){
           statusCell.textContent="待补材料";
           if(dispatch.request_id){

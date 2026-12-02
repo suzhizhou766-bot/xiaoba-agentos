@@ -52,10 +52,14 @@ class TaskAtomicityTest(unittest.TestCase):
     def test_retry_uses_attempts_and_limit_from_the_locked_database_row(self):
         task_id = self.store.submit("retry from current row", 3)
         leased = self.store.lease_next(60)
-        forged_snapshot = dict(leased)
-        forged_snapshot.update(attempts=99, max_attempts=99)
+        stale_attempt_snapshot = dict(leased)
+        stale_attempt_snapshot.update(attempts=99, max_attempts=99)
+        with self.assertRaises(ValueError):
+            self.store.retry_or_fail(stale_attempt_snapshot, "temporary", 1)
 
-        self.assertEqual("retry", self.store.retry_or_fail(forged_snapshot, "temporary", 1))
+        forged_limit_snapshot = dict(leased)
+        forged_limit_snapshot.update(max_attempts=1)
+        self.assertEqual("retry", self.store.retry_or_fail(forged_limit_snapshot, "temporary", 1))
         current = self.store.get_task(task_id)
         self.assertEqual("retry", current["status"])
         self.assertEqual(1, current["attempts"])

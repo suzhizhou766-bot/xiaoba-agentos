@@ -18,7 +18,7 @@ from .adjudication import (
     detect_output_constraints,
 )
 from .capabilities import CapabilityRegistry, capable_agents, web_capable_agents
-from .config import AppConfig
+from .config import AppConfig, file_identity
 from .gateway import local_cli_readiness
 from .routing import adjudicated_label
 from .memory import MemoryBridge
@@ -28,7 +28,7 @@ from .receipts import ExecutionReceiptStore
 from .recovery import classify_failure, sanitize_diagnostic_text
 from .circuit_breaker import CircuitBreaker
 from .task_context import render_context
-from .store import EventStore
+from .store import EventStore, LeaseLostError
 from .legacy_compat import (
     EXTERNAL_FAILURES,
     allow_legacy_standby_cover,
@@ -344,6 +344,36 @@ class Orchestrator:
         self.store = store
         self.memory = MemoryBridge(config, store)
         self.circuit_breaker = CircuitBreaker(threshold=2)
+        self.active_lease: Optional[Tuple[str, int]] = None
+        self._expected_db_identity = file_identity(store.path)
+
+    def _dual_agent_side_effect_gate(self) -> Optional[Dict[str, Any]]:
+        """R3: Shared B09 + release + chain gate for all dual-agent Worker side effects."""
+        from .health import runtime_identity_check
+        identity = runtime_identity_check(
+            self.config, self.store, expected_db_identity=self._expected_db_identity,
+        )
+        if not identity["ok"]:
+            return {
+                "status": "blocked_configuration",
+                "error": "；".join(identity["problems"]),
+                "runtime_identity": identity,
+            }
+        release_binding = release_binding_status(self.config)
+        if not release_binding.get("ok", False):
+            return {
+                "status": "blocked_configuration",
+                "error": "活动源码未绑定到已验证不可变发布；任务队列未被消费",
+                "release_binding": release_binding,
+            }
+        event_chain = self.store.verify_event_chain()
+        if not event_chain["ok"]:
+            return {
+                "status": "blocked_configuration",
+                "error": "审计链校验失败；任务队列未被消费",
+                "event_chain": event_chain,
+            }
+        return None
 
     def dispatch_pending_value_reviews(self, *, runner=None, limit: int = 1) -> Dict[str, Any]:
         """W2-H2: 旁路受控自动派发待价值评分项（开关可控、同哈希至多一次、异常不反噬主业务）。"""
@@ -358,8 +388,20 @@ class Orchestrator:
                 "error": str(exc)[:240],
             }
 
-    def _fail_task(self, task: Dict[str, Any], error: str) -> str:
-        return self.store.fail(task["id"], error, expected_attempt=int(task["attempts"]))
+    def _fail_task(
+        self,
+        task: Dict[str, Any],
+        error: str,
+        *,
+        extra_events: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
+    ) -> str:
+        return self.store.fail(
+            task["id"],
+            error,
+            expected_attempt=int(task["attempts"]),
+            require_live_lease=True,
+            extra_events=extra_events,
+        )
 
     def _material_files(self, task_id: str) -> list:
         """冻结的任务材料声明：submit --material 的 material_files，
@@ -725,8 +767,10 @@ class Orchestrator:
         3. ``_stage_cover_and_validate``: standby cover (mock-only), leak quarantine, receipt gates.
         4. ``_stage_judge_and_settle``: deterministic judge, constraint hold, atomic completion.
         """
+        self.active_lease = None
         early, claim = self._stage_preflight_and_claim(preflight_when_idle)
         if early is not None:
+            self.active_lease = None
             return early
         assert claim is not None
         prior_substitution = self._prior_substitution(claim["task"]["id"])
@@ -740,14 +784,26 @@ class Orchestrator:
             names the task's cover (this attempt's, else an earlier one's)."""
             return {**payload, "standby_substitution": state["substitution"] or state["prior_substitution"]}
 
-        early, exec_ctx = self._stage_prepare_and_execute(claim, state, task_result)
-        if early is not None:
-            return early
-        assert exec_ctx is not None
-        early = self._stage_cover_and_validate(claim, exec_ctx, state, task_result)
-        if early is not None:
-            return early
-        return self._stage_judge_and_settle(claim, exec_ctx, state, task_result)
+        try:
+            early, exec_ctx = self._stage_prepare_and_execute(claim, state, task_result)
+            if early is not None:
+                self.active_lease = None
+                return early
+            assert exec_ctx is not None
+            early = self._stage_cover_and_validate(claim, exec_ctx, state, task_result)
+            if early is not None:
+                self.active_lease = None
+                return early
+            outcome = self._stage_judge_and_settle(claim, exec_ctx, state, task_result)
+            self.active_lease = None
+            return outcome
+        except LeaseLostError as exc:
+            self.active_lease = None
+            return task_result({
+                "status": "lease_lost",
+                "task_id": claim["task"]["id"],
+                "error": str(exc),
+            })
 
     def _stage_preflight_and_claim(
         self, preflight_when_idle: bool
@@ -766,22 +822,18 @@ class Orchestrator:
             except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
                 return ({"status": "idle", "formal_review_warning": str(exc)}), None
             if bool(self.config.worker.get("auto_dispatch_value_review", False)):
+                blocked = self._dual_agent_side_effect_gate()
+                if blocked is not None:
+                    return blocked, None
                 return ({
                     "status": "idle",
                     "value_review_auto_dispatch": self.dispatch_pending_value_reviews(),
                 }), None
             return ({"status": "idle"}), None
-        release_binding = release_binding_status(self.config)
-        if not release_binding.get("ok", False):
-            return ({
-                "status": "blocked_configuration",
-                "error": "活动源码未绑定到已验证不可变发布；任务队列未被消费",
-                "release_binding": release_binding,
-            }), None
+        blocked = self._dual_agent_side_effect_gate()
+        if blocked is not None:
+            return blocked, None
         worker = self.config.worker
-        event_chain = self.store.verify_event_chain()
-        if not event_chain["ok"]:
-            return ({"status": "blocked_configuration", "error": "审计链校验失败；任务队列未被消费", "event_chain": event_chain}), None
         self.store.recover_expired()
         # Dispatch comes from the Agent pool. Config agents are historical
         # route notes, except an all-mock roster kept for existing unit tests.
@@ -886,6 +938,7 @@ class Orchestrator:
         task = self.store.lease_next(int(worker["lease_seconds"]), task_id=nxt["id"])
         if not task:
             return ({"status": "idle"}), None
+        self.active_lease = (str(task["id"]), int(task["attempts"]))
         return None, {
             "task": task,
             "roster": roster,
@@ -926,6 +979,13 @@ class Orchestrator:
         except (ValueError, KeyError, OSError) as exc:
             self._fail_task(task, "invalid collaboration evidence: " + str(exc))
             return (task_result({"status": "failed", "task_id": task["id"], "errors": [str(exc)]})), None
+        if roster.get("resume_selection"):
+            self.store.append_event_for_attempt(
+                task["id"],
+                int(task["attempts"]),
+                "task.resume_roster_selected",
+                roster["resume_selection"],
+            )
         workflow = _snap.get("workflow", {})
         host_review = bool(roster.get("host"))
         _req_caps = list(_snap.get("required_capabilities") or [])
@@ -955,6 +1015,7 @@ class Orchestrator:
         enabled = _gate_agents
 
         latest = self.store.latest_agent_runs(task["id"])
+        runs_by_id = {str(r["id"]): r for r in self.store.task_runs(task["id"])}
         try:
             frozen_record = json.loads(task.get("freeze_json") or "{}")
         except (TypeError, json.JSONDecodeError):
@@ -1037,7 +1098,10 @@ class Orchestrator:
         failures: List[Dict[str, Any]] = []
         candidates = []
         for agent in enabled:
-            previous = latest.get(agent.name)
+            frozen_run_id = agent.raw.get("frozen_run_id")
+            previous = runs_by_id.get(str(frozen_run_id)) if frozen_run_id else latest.get(agent.name)
+            if previous is None:
+                previous = latest.get(agent.name)
             if _reusable_run(previous, task, bool(agent.raw.get("pool_node")), host_review=host_review):
                 reused = AgentResult(agent.name, previous["output"], int(previous.get("latency_ms") or 0))
                 reused.run_id = previous["id"]
@@ -1085,17 +1149,19 @@ class Orchestrator:
         needed = max(0, minimum - len(results))
         if remaining_budget < needed:
             error = f"Agent 调用预算不足：剩余 {remaining_budget}，至少需要 {needed}"
-            self.store.append_event(
-                task["id"],
-                "execution.budget_exhausted",
-                {
-                    "base_budget": base_invocation_budget,
-                    "recovery_allowance": recovery_allowance,
-                    "invocations": self.store.agent_invocation_count(task["id"]),
-                    "needed": needed,
-                },
+            self._fail_task(
+                task,
+                error,
+                extra_events=[(
+                    "execution.budget_exhausted",
+                    {
+                        "base_budget": base_invocation_budget,
+                        "recovery_allowance": recovery_allowance,
+                        "invocations": self.store.agent_invocation_count(task["id"]),
+                        "needed": needed,
+                    },
+                )],
             )
-            self._fail_task(task, error)
             return (task_result({"status": "failed", "task_id": task["id"], "errors": [error]})), None
         candidates = candidates[:remaining_budget]
 
@@ -1281,15 +1347,16 @@ class Orchestrator:
                 clean_results.append(result)
         if quarantined:
             results = exec_ctx['results'] = clean_results
-            self.store.append_event(
-                task["id"], "output_hygiene.quarantined", {"candidates": quarantined}
-            )
             if len(results) < minimum:
                 reason = (
                     "output_hygiene: 候选答案含未剥离的模型推理内容，已隔离且干净候选不足："
                     + ", ".join(item["agent"] for item in quarantined)
                 )
-                self._fail_task(task, reason)
+                self._fail_task(
+                    task,
+                    reason,
+                    extra_events=[("output_hygiene.quarantined", {"candidates": quarantined})],
+                )
                 return task_result({
                     "status": "failed",
                     "task_id": task["id"],
@@ -1297,6 +1364,9 @@ class Orchestrator:
                     "output_hygiene": quarantined,
                     "standby_substitution": substitution or prior_substitution,
                 })
+            self.store.append_event_for_attempt(
+                task["id"], int(task["attempts"]), "output_hygiene.quarantined", {"candidates": quarantined}
+            )
 
         if len(results) < minimum:
             if results and any(
@@ -1340,16 +1410,20 @@ class Orchestrator:
             contributions = contribution_records(self.config, self.store, task["id"], workflow["agents"])
             bundle = {"phase": "work", "status": "awaiting_integration", "contributions": contributions,
                       "outputs": {item.agent: item.output for item in results}}
-            self.store.append_event(task["id"], "collaboration.work_completed", {"contributions": contributions})
             payload = json.dumps(bundle, ensure_ascii=False, sort_keys=True)
             leak = detect_reasoning_leak(payload)
             if leak:
                 reason = f"output_hygiene: 协作交付内容未通过最终扫描，命中特征 {leak[:5]}"
                 self._fail_task(task, reason)
                 return task_result({"status": "failed", "task_id": task["id"], "errors": [reason]})
-            self.store.complete(task["id"], payload,
-                                provenance_kind="agentos_collaboration_work",
-                                expected_attempt=int(task["attempts"]))
+            self.store.complete(
+                task["id"],
+                payload,
+                provenance_kind="agentos_collaboration_work",
+                expected_attempt=int(task["attempts"]),
+                require_live_lease=True,
+                extra_events=[("collaboration.work_completed", {"contributions": contributions})],
+            )
             return task_result({**bundle, "status": "completed", "task_id": task["id"], "next_stage": "integration"})
 
         from .value_scoring import settlement_value_receipt_problem
@@ -1362,12 +1436,17 @@ class Orchestrator:
         if incomplete:
             # A semantic receipt problem is repairable input, not a backend
             # outage. Freeze without changing node health or settling scores.
-            frozen = self.store.freeze_task(task["id"], failure_class="needs_info",
-                failures=incomplete, receipts=self._completed_receipt_hashes(task["id"], results))
-            self.store.append_event(task["id"], "review.needs_info", {
-                "verdict": "NEEDS_INFO", "receipts": incomplete,
-                "freeze_hash": frozen["freeze_hash"],
-            })
+            frozen = self.store.freeze_task(
+                task["id"],
+                failure_class="needs_info",
+                failures=incomplete,
+                receipts=self._completed_receipt_hashes(task["id"], results),
+                expected_attempt=int(task["attempts"]),
+                on_frozen_events=lambda fh: [(
+                    "review.needs_info",
+                    {"verdict": "NEEDS_INFO", "receipts": incomplete, "freeze_hash": fh},
+                )],
+            )
             return task_result({"status": "needs_info", "verdict": "NEEDS_INFO",
                 "task_id": task["id"], "task_status": "frozen_paused",
                 "freeze_hash": frozen["freeze_hash"], "requires_explicit_resume": True,
@@ -1425,47 +1504,47 @@ class Orchestrator:
         )
         if roster.get("label"):
             final = roster["label"] + "\n\n" + final
-        self.store.append_event(
-            task["id"],
-            "judge.breakdown",
-            {
-                "breakdown": breakdown,
-                "constraint_detection": {
-                    "status": detection.status,
-                    "numeral_signal": detection.numeral_signal,
-                    "no_extra_signal": detection.no_extra_signal,
+        judge_events: List[Tuple[str, Dict[str, Any]]] = [
+            (
+                "judge.breakdown",
+                {
+                    "breakdown": breakdown,
+                    "constraint_detection": {
+                        "status": detection.status,
+                        "numeral_signal": detection.numeral_signal,
+                        "no_extra_signal": detection.no_extra_signal,
+                    },
                 },
-            },
-        )
-        self.store.append_event(
-            task["id"],
-            "judge.decided",
-            {
-                "winner": winner.agent,
-                "scores": scores,
-                "successful_agents": len(results),
-                "strategy_version": 1,
-                "decision_basis": basis,
-                "restatement_task": breakdown[winner.agent]["restatement_task"],
-                "detected_constraints": breakdown[winner.agent]["constraints"],
-                "detected_constraints_by_agent": {
-                    agent: entry["constraints"]
-                    for agent, entry in sorted(breakdown.items())
+            ),
+            (
+                "judge.decided",
+                {
+                    "winner": winner.agent,
+                    "scores": scores,
+                    "successful_agents": len(results),
+                    "strategy_version": 1,
+                    "decision_basis": basis,
+                    "restatement_task": breakdown[winner.agent]["restatement_task"],
+                    "detected_constraints": breakdown[winner.agent]["constraints"],
+                    "detected_constraints_by_agent": {
+                        agent: entry["constraints"]
+                        for agent, entry in sorted(breakdown.items())
+                    },
+                    "violations": {
+                        agent: entry["violations"]
+                        for agent, entry in sorted(breakdown.items())
+                    },
+                    "constraint_detection_status": detection.status,
+                    "standby_substitution": substitution or prior_substitution,
                 },
-                "violations": {
-                    agent: entry["violations"]
-                    for agent, entry in sorted(breakdown.items())
-                },
-                "constraint_detection_status": detection.status,
-                "standby_substitution": substitution or prior_substitution,
-            },
-        )
+            ),
+        ]
         # Final scan, part 2: nothing reaches tasks.result or memory staging
         # until the assembled answer is confirmed free of reasoning leakage.
         leak = detect_reasoning_leak(final)
         if leak:
             reason = f"output_hygiene: 裁判结果未通过最终扫描，命中特征 {leak[:5]}"
-            self._fail_task(task, reason)
+            self._fail_task(task, reason, extra_events=judge_events)
             return task_result({
                 "status": "failed",
                 "task_id": task["id"],
@@ -1489,6 +1568,8 @@ class Orchestrator:
                         task["prompt"].encode("utf-8")
                     ).hexdigest(),
                 },
+                expected_attempt=int(task["attempts"]),
+                extra_events=judge_events,
             )
             return task_result({
                 "status": "constraint_hold",
@@ -1505,7 +1586,13 @@ class Orchestrator:
             from .experience_workflow import policy, complete_audit
             audit_only = policy(task)["kind"] == "audit"
             if audit_only:
-                complete_audit(self.store, task["id"], final, expected_attempt=int(task["attempts"]))
+                complete_audit(
+                    self.store,
+                    task["id"],
+                    final,
+                    expected_attempt=int(task["attempts"]),
+                    extra_events=judge_events,
+                )
             else:
                 staged = self.memory.staged_path(task["id"])
 
@@ -1520,6 +1607,7 @@ class Orchestrator:
                 self.store.complete_worker_with_memory_candidate(
                     task["id"], final, str(staged), stage_candidate, memory_source_task_ids,
                     expected_attempt=int(task["attempts"]),
+                    extra_events=judge_events,
                 )
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             # An exception here does not say whether the transaction committed
@@ -1528,7 +1616,7 @@ class Orchestrator:
             # its candidate queued must not be sent back to retry. If the state
             # cannot be read, this raises and the task stays leased.
             if not self._completion_committed(task["id"]):
-                if not self.store.owns_lease(task["id"], task["attempts"]):
+                if isinstance(exc, LeaseLostError) or not self.store.owns_lease(task["id"], task["attempts"]):
                     return task_result({"status": "lease_lost", "task_id": task["id"],
                                         "error": "Execution ownership lost before settlement"})
                 # The atomic Worker store call restores staged files under
@@ -1594,6 +1682,7 @@ class Orchestrator:
             failure_class=str(priority.get("failure_class") or "unknown"),
             failures=failures,
             receipts=self._completed_receipt_hashes(task["id"], results),
+            expected_attempt=int(task["attempts"]),
         )
         for item in failures:
             failed_agent = str(item.get("agent") or "")

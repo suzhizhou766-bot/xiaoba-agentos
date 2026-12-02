@@ -6,6 +6,7 @@ receipt by file, with a separate local provenance confirmation.
 """
 import json
 import hashlib
+import os
 import time
 import threading
 from .store import Conflict, canonical, identifier
@@ -150,7 +151,11 @@ class BackendRegistry:
     def execute(self, assignment_id, require_test=False):
         token = identifier()
         adapter = None
+        generation = 0
+        card_digest = None
         with self.store.transaction() as db:
+            # R4: Reconcile dead-PID orphaned `running` tokens / pending receipts first.
+            self.store.reconcile_assignment_tx(db, assignment_id)
             row = db.execute('SELECT * FROM ri_assignments WHERE id=?', (assignment_id,)).fetchone()
             if row is None or not row['active'] or row['running']:
                 raise Conflict('任务卡不存在、失效或正在执行')
@@ -158,6 +163,7 @@ class BackendRegistry:
             if not self.store.fresh(db, request):
                 raise ValueError('原卡已失效')
             card = json.loads(row['card'])
+            card_digest = card.get('card_digest')
             from .agent_pool import require_enabled
             source=self.store.source(db,row['source_id'])
             require_enabled(source)
@@ -191,8 +197,17 @@ class BackendRegistry:
             prior = db.execute("SELECT id FROM ri_receipts WHERE assignment_id=? AND status='valid'", (assignment_id,)).fetchone()
             if prior:
                 raise Conflict('已有有效回执；重审需新指派，不能自动重跑')
+            last_gen, _ = self.store.latest_backend_start_tx(db, assignment_id)
+            generation = last_gen + 1
             db.execute('UPDATE ri_assignments SET running=? WHERE id=?', (token, assignment_id))
-            self.store.event(db, row['request_id'], 'backend_started', {'assignment_id': assignment_id, 'attempt': token})
+            self.store.event(db, row['request_id'], 'backend_started', {
+                'assignment_id': assignment_id,
+                'attempt': token,
+                'generation': generation,
+                'card_digest': card_digest,
+                'pid': os.getpid(),
+                'started_at': time.time(),
+            })
         try:
             started = time.time()
             result = adapter.run(card)
@@ -205,22 +220,19 @@ class BackendRegistry:
                 if key in result:
                     payload[key] = result[key]
             payload.update(receipt_id=token, started_at=started, finished_at=time.time())
-            with self.store.transaction() as db:
-                current = db.execute('SELECT running,active FROM ri_assignments WHERE id=?', (assignment_id,)).fetchone()
-                if not current['active'] or current['running'] != token:
-                    raise Conflict('失去本次执行权，不结算旧执行')
-            receipt = self.store.receive(payload)
-            attested = self.store.attest(
-                token, receipt['digest'], '后台适配器实际执行；attempt=' + token,
-                backend_attempt=token,
+            return self.store.commit_backend_receipt(
+                assignment_id, payload, token, generation, card_digest,
+                '后台适配器实际执行；attempt=' + token,
             )
-            current = next(r for r in attested['receipts'] if r['id'] == token)
-            return {k:current[k] for k in ('id','digest','status','reason')}
         except Exception as exc:
             with self.store.transaction() as db:
-                self.store.event(db, row['request_id'], 'backend_failed',
-                                 {'assignment_id': assignment_id, 'attempt': token, 'error_type': type(exc).__name__})
-                if gated and not getattr(exc,'preserve_node_health',False):
+                current = db.execute('SELECT running FROM ri_assignments WHERE id=?', (assignment_id,)).fetchone()
+                still_owner = bool(current and current['running'] == token)
+                self.store.event(db, row['request_id'], 'backend_failed', {
+                    'assignment_id': assignment_id, 'attempt': token, 'generation': generation,
+                    'error_type': type(exc).__name__, 'still_owner': still_owner,
+                })
+                if gated and still_owner and not getattr(exc,'preserve_node_health',False):
                     source=self.store.source(db,row['source_id'])
                     node=source['node'];node['test']={'status':'failed','reason':'task_execution_failed'};node['revision']+=1
                     db.execute('UPDATE ri_sources SET data=? WHERE id=?',(canonical(source),row['source_id']))

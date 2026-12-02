@@ -321,10 +321,6 @@ class AgentPool:
             raise ValueError('需要明确的节点动作和修订号')
         if operation == 'toggle' and type(enabled) is not bool:
             raise ValueError('启用状态必须为布尔值')
-        if operation == 'remove':
-            # Drop a waiting in-person job before the node disappears, or the
-            # wait would keep judging a node the user already removed.
-            self.tmux.cancel_waiting(node_id)
         with self.store.transaction() as db:
             source = self.store.source(db,node_id)
             state = node_state(source)
@@ -340,12 +336,19 @@ class AgentPool:
                 raise Conflict('节点已变化，请刷新后重试')
             if (state['enabled'],state['removed'])==target:
                 return source
+            # O3: Validate node identity and revision BEFORE cancelling waiting
+            # tmux jobs, and record the cancellation inside the same transaction.
+            cancelled_jobs = self.tmux.cancel_waiting_tx(db, node_id) if operation == 'remove' else []
             before = dict(state)
             state.update(enabled=target[0],removed=target[1],revision=state['revision']+1)
             source['node']=state
             db.execute('UPDATE ri_sources SET data=? WHERE id=?', (canonical(source),node_id))
-            self.store.native._append_event_tx(db,None,'agent_pool.'+operation,{
+            event_payload = {
                 'node_id':node_id,'before':before,'after':state,
-                'running_calls':'retain existing execution and its receipt'})
+                'running_calls':'retain existing execution and its receipt',
+            }
+            if operation == 'remove':
+                event_payload['cancelled_tmux_jobs'] = cancelled_jobs
+            self.store.native._append_event_tx(db,None,'agent_pool.'+operation,event_payload)
         if not state['enabled']:self.backends.retire_resource(node_id)
         return source

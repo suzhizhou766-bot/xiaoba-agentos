@@ -1,14 +1,49 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 class ConfigError(RuntimeError):
     pass
+
+
+def file_identity(path: Path) -> Dict[str, Any]:
+    """Return resolved path plus OS (dev, ino) identity for B09 file-swap detection."""
+    target = Path(path).expanduser()
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    try:
+        st = resolved.stat()
+    except OSError:
+        return {"path": str(resolved), "exists": False, "dev": None, "ino": None}
+    return {
+        "path": str(resolved),
+        "exists": True,
+        "dev": int(st.st_dev),
+        "ino": int(st.st_ino),
+    }
+
+
+def same_file_identity(expected: Optional[Dict[str, Any]], current: Dict[str, Any]) -> bool:
+    """True when an existing tracked file still refers to the same (dev, ino) object."""
+    if not isinstance(expected, dict) or not expected.get("exists"):
+        return True
+    return bool(
+        isinstance(current, dict)
+        and current.get("exists")
+        and current.get("dev") == expected.get("dev")
+        and current.get("ino") == expected.get("ino")
+    )
 
 
 @dataclass(frozen=True)
@@ -62,23 +97,52 @@ def agy_configured_model(route: Dict[str, Any], route_name: str) -> str:
 
 
 class AppConfig:
-    def __init__(self, path: Path, raw: Dict[str, Any]):
+    def __init__(self, path: Path, raw: Dict[str, Any], *, raw_bytes: Optional[bytes] = None):
         self.path = path
         self.raw = raw
+        self._parsed_sha256: Optional[str] = (
+            hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else None
+        )
+        self.loaded_at = time.time()
+        self.process_generation = f"{os.getpid()}:{uuid.uuid4().hex[:12]}"
+
+    @property
+    def config_sha256(self) -> str:
+        """SHA-256 of the exact bytes parsed when this AppConfig was loaded."""
+        if self._parsed_sha256 is not None:
+            return self._parsed_sha256
+        try:
+            return hashlib.sha256(self.path.read_bytes()).hexdigest()
+        except OSError:
+            canonical = json.dumps(self.raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            return hashlib.sha256(canonical).hexdigest()
+
+    def identity_snapshot(self, *, database_path: Optional[Path] = None) -> Dict[str, Any]:
+        """R3: Shared B09 identity snapshot binding parsed bytes, database inode, and process generation."""
+        db_path = Path(database_path).expanduser().resolve() if database_path is not None else self.database_path
+        return {
+            "config_path": str(self.path.resolve()),
+            "config_sha256": self.config_sha256,
+            "database_path": str(db_path),
+            "database_identity": file_identity(db_path),
+            "process_generation": self.process_generation,
+            "pid": os.getpid(),
+        }
 
     @classmethod
     def load(cls, path: Path) -> "AppConfig":
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw_bytes = path.read_bytes()
+            raw = json.loads(raw_bytes.decode("utf-8"))
         except FileNotFoundError as exc:
             raise ConfigError(f"配置文件不存在：{path}") from exc
-        except json.JSONDecodeError as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ConfigError(f"配置文件不是有效 JSON：{exc}") from exc
         if raw.get("schema_version") != 2:
             if raw.get("schema_version") == 1 and raw.get("agents") and all(item.get("type") == "mock" for item in raw["agents"]):
-                return cls(path.resolve(), raw)
+                return cls(path.resolve(), raw, raw_bytes=raw_bytes)
             raise ConfigError("只支持 schema_version=2")
-        config = cls(path.resolve(), raw)
+        config = cls(path.resolve(), raw, raw_bytes=raw_bytes)
         config._validate_release_policy()
         config._validate_worker_policy()
         config._validate_recovery_policy()

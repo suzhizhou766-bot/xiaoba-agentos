@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
 from .store_common import (
+    LeaseLostError,
     _canonical,
     _DERIVED_SNAPSHOT_KEYS,
     _submitted_content,
@@ -144,11 +145,10 @@ class TaskStoreMixin:
             return recovered
 
     def expire_running_leases(self) -> int:
-        """Make every leased task recoverable on the next poll.
+        """Make every leased task recoverable on the next poll (manual/test helper).
 
-        For a single worker that has just lost track of what it was running.
-        Only tasks still marked running are touched; recover_expired() then
-        moves them to retry and marks their open agent runs interrupted.
+        Long-running Workers MUST use release_task_lease(task_id, attempt) instead
+        so one Worker's fault never expires another concurrent run's live lease.
         """
         now = time.time()
         with self.connect() as conn:
@@ -156,6 +156,32 @@ class TaskStoreMixin:
                 "UPDATE tasks SET lease_until=? WHERE status='running' AND (lease_until IS NULL OR lease_until>?)",
                 (now - 1, now - 1),
             ).rowcount
+
+    def release_task_lease(self, task_id: str, expected_attempt: int) -> int:
+        """R10: Expire ONLY the lease held by this exact (task_id, attempt)."""
+        now = time.time()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return conn.execute(
+                "UPDATE tasks SET lease_until=? "
+                "WHERE id=? AND status='running' AND attempts=? "
+                "AND (lease_until IS NULL OR lease_until>?)",
+                (now - 1, task_id, int(expected_attempt), now - 1),
+            ).rowcount
+
+    def append_event_for_attempt(
+        self,
+        task_id: str,
+        expected_attempt: int,
+        event_type: str,
+        payload: Dict[str, Any],
+    ) -> str:
+        """R1: Append a task event only while (task_id, expected_attempt) still holds a live lease."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._lease_live_tx(conn, task_id, int(expected_attempt)):
+                raise LeaseLostError(f"task {task_id!r} lease lost before recording {event_type}")
+            return self._append_event_tx(conn, task_id, event_type, payload)
 
     def has_runnable_work(self) -> bool:
         """Cheap read-only check: is there anything a worker poll could act on?
@@ -228,7 +254,7 @@ class TaskStoreMixin:
             row = conn.execute('SELECT status,attempts,last_error,lease_until FROM tasks WHERE id=?', (task_id,)).fetchone()
             if not row or row['status'] not in {'pending','retry','running'}:raise ValueError('任务不在可等待状态')
             if row['status']=='running' and (expected_attempt != row['attempts'] or not self._lease_live_tx(conn, task_id, expected_attempt)):
-                raise ValueError('执行权已失效')
+                raise LeaseLostError('执行权已失效')
             if row['status'] == 'pending' and row['last_error'] == message and row['lease_until'] is None:
                 return
             conn.execute("UPDATE tasks SET status='pending',lease_until=NULL,last_error=?,updated_at=? WHERE id=?", (message,time.time(),task_id))
@@ -266,7 +292,7 @@ class TaskStoreMixin:
             if expected_attempt is not None:
                 conn.execute("BEGIN IMMEDIATE")
                 if not self._lease_live_tx(conn, task_id, expected_attempt):
-                    raise ValueError("task lease lost before agent run")
+                    raise LeaseLostError("task lease lost before agent run")
             conn.execute(
                 "INSERT INTO agent_runs(id,task_id,agent_name,status,created_at) VALUES(?,?,?,?,?)",
                 (run_id, task_id, agent_name, "running", time.time()),
@@ -314,7 +340,7 @@ class TaskStoreMixin:
             if expected_attempt is not None and (
                 row["status"] != "running" or not self._lease_live_tx(conn, row["task_id"], expected_attempt)
             ):
-                raise ValueError("task lease lost before agent run settlement")
+                raise LeaseLostError("task lease lost before agent run settlement")
             conn.execute(
                 "UPDATE agent_runs SET status=?,output=?,error=?,failure_class=?,latency_ms=?,finished_at=? WHERE id=?",
                 (status, output, error, failure_class, latency_ms, time.time(), run_id),
@@ -335,7 +361,8 @@ class TaskStoreMixin:
             )
 
     def complete(self, task_id: str, result: str, provenance_kind: str = "agentos_multi_adjudicated",
-                 expected_attempt: Optional[int] = None) -> None:
+                 expected_attempt: Optional[int] = None, *, require_live_lease: bool = False,
+                 extra_events: Optional[Iterable[tuple[str, Dict[str, Any]]]] = None) -> None:
         if expected_attempt is None:
             raise TypeError("complete() 必须传入 expected_attempt；手动结算请用 complete_manually()")
         provenance = {
@@ -345,23 +372,37 @@ class TaskStoreMixin:
         }
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = conn.execute("SELECT status,attempts FROM tasks WHERE id=?", (task_id,)).fetchone()
+            current = conn.execute("SELECT status,attempts,lease_until FROM tasks WHERE id=?", (task_id,)).fetchone()
             if current is None:
                 raise KeyError(task_id)
-            if int(current["attempts"]) != int(expected_attempt):
-                raise ValueError(f"task {task_id!r} 旧尝试不能结算任务")
-            if current["status"] not in TASK_SETTLEMENT_SOURCE_STATES:
-                raise ValueError(
-                    f"task {task_id!r} cannot complete from status {current['status']!r}"
-                )
             now = time.time()
-            changed = conn.execute(
-                "UPDATE tasks SET status='completed',result=?,provenance_json=?,last_error=NULL,lease_until=NULL,updated_at=? "
-                "WHERE id=? AND status IN ('pending','running')",
-                (result, _canonical(provenance), now, task_id),
-            ).rowcount
-            if changed != 1:
-                raise RuntimeError(f"task {task_id!r} completion update affected {changed} rows")
+            if require_live_lease:
+                if (current["status"] != "running" or int(current["attempts"]) != int(expected_attempt)
+                        or current["lease_until"] is None or float(current["lease_until"]) <= now):
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before completion")
+                changed = conn.execute(
+                    "UPDATE tasks SET status='completed',result=?,provenance_json=?,last_error=NULL,lease_until=NULL,updated_at=? "
+                    "WHERE id=? AND status='running' AND attempts=? AND lease_until>?",
+                    (result, _canonical(provenance), now, task_id, int(expected_attempt), now),
+                ).rowcount
+                if changed != 1:
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before completion")
+            else:
+                if int(current["attempts"]) != int(expected_attempt):
+                    raise LeaseLostError(f"task {task_id!r} 旧尝试不能结算任务")
+                if current["status"] not in TASK_SETTLEMENT_SOURCE_STATES:
+                    raise ValueError(
+                        f"task {task_id!r} cannot complete from status {current['status']!r}"
+                    )
+                changed = conn.execute(
+                    "UPDATE tasks SET status='completed',result=?,provenance_json=?,last_error=NULL,lease_until=NULL,updated_at=? "
+                    "WHERE id=? AND status IN ('pending','running')",
+                    (result, _canonical(provenance), now, task_id),
+                ).rowcount
+                if changed != 1:
+                    raise RuntimeError(f"task {task_id!r} completion update affected {changed} rows")
+            for event_type, event_payload in (extra_events or ()):
+                self._append_event_tx(conn, task_id, event_type, event_payload)
             self._append_event_tx(conn, task_id, "task.completed", {"result_sha256": hashlib.sha256(result.encode()).hexdigest()})
 
     def complete_manually(self, task_id: str, result: str, provenance_kind: str = "host_manual") -> None:
@@ -394,6 +435,7 @@ class TaskStoreMixin:
             self._append_event_tx(conn, task_id, "task.completed", {"result_sha256": hashlib.sha256(result.encode()).hexdigest(), "manual": True})
 
     def retry_or_fail(self, task: Dict[str, Any], error: str, delay_seconds: int) -> str:
+        expected_attempt = task.get("attempts")
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
@@ -403,49 +445,76 @@ class TaskStoreMixin:
             if current is None:
                 raise KeyError(task["id"])
             if current["status"] != "running":
-                raise ValueError(
+                raise LeaseLostError(
                     f"task {task['id']!r} cannot retry or fail from status {current['status']!r}"
+                )
+            if expected_attempt is not None and int(current["attempts"]) != int(expected_attempt):
+                raise LeaseLostError(
+                    f"task {task['id']!r} stale attempt {expected_attempt} cannot retry or fail active attempt {current['attempts']}"
                 )
             now = time.time()
             if current["lease_until"] is None or float(current["lease_until"]) <= now:
-                raise ValueError(f"task {task['id']!r} lease is no longer valid")
+                raise LeaseLostError(f"task {task['id']!r} lease is no longer valid")
             # The worker's task dictionary is a snapshot.  Exhaustion must use
             # the row locked above so an old attempts/max_attempts pair cannot
             # resurrect or prematurely fail a task.
             exhausted = int(current["attempts"]) >= int(current["max_attempts"])
             status = "failed" if exhausted else "retry"
-            changed = conn.execute(
-                "UPDATE tasks SET status=?,run_after=?,lease_until=NULL,last_error=?,updated_at=? "
-                "WHERE id=? AND status='running' AND lease_until>?",
-                (status, now if exhausted else now + delay_seconds, error[:4000], now, task["id"], now),
-            ).rowcount
+            if expected_attempt is not None:
+                changed = conn.execute(
+                    "UPDATE tasks SET status=?,run_after=?,lease_until=NULL,last_error=?,updated_at=? "
+                    "WHERE id=? AND status='running' AND attempts=? AND lease_until>?",
+                    (status, now if exhausted else now + delay_seconds, error[:4000], now, task["id"], int(expected_attempt), now),
+                ).rowcount
+            else:
+                changed = conn.execute(
+                    "UPDATE tasks SET status=?,run_after=?,lease_until=NULL,last_error=?,updated_at=? "
+                    "WHERE id=? AND status='running' AND lease_until>?",
+                    (status, now if exhausted else now + delay_seconds, error[:4000], now, task["id"], now),
+                ).rowcount
             if changed != 1:
-                raise RuntimeError(f"task {task['id']!r} retry update affected {changed} rows")
+                raise LeaseLostError(f"task {task['id']!r} retry update affected {changed} rows")
             self._append_event_tx(conn, task["id"], f"task.{status}", {"delay_seconds": 0 if exhausted else delay_seconds, "error": error[:500]})
         return status
 
-    def fail(self, task_id: str, error: str, expected_attempt: Optional[int] = None) -> str:
+    def fail(self, task_id: str, error: str, expected_attempt: Optional[int] = None, *,
+             require_live_lease: bool = False,
+             extra_events: Optional[Iterable[tuple[str, Dict[str, Any]]]] = None) -> str:
         if expected_attempt is None:
             raise TypeError("fail() 必须传入 expected_attempt；手动结算请用 fail_manually()")
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = conn.execute("SELECT status,attempts FROM tasks WHERE id=?", (task_id,)).fetchone()
+            current = conn.execute("SELECT status,attempts,lease_until FROM tasks WHERE id=?", (task_id,)).fetchone()
             if current is None:
                 raise KeyError(task_id)
-            if int(current["attempts"]) != int(expected_attempt):
-                raise ValueError(f"task {task_id!r} 旧尝试不能结算任务")
-            if current["status"] not in TASK_SETTLEMENT_SOURCE_STATES:
-                raise ValueError(
-                    f"task {task_id!r} cannot fail from status {current['status']!r}"
-                )
             now = time.time()
-            changed = conn.execute(
-                "UPDATE tasks SET status='failed',run_after=?,lease_until=NULL,last_error=?,updated_at=? "
-                "WHERE id=? AND status IN ('pending','running')",
-                (now, error[:4000], now, task_id),
-            ).rowcount
-            if changed != 1:
-                raise RuntimeError(f"task {task_id!r} failure update affected {changed} rows")
+            if require_live_lease:
+                if (current["status"] != "running" or int(current["attempts"]) != int(expected_attempt)
+                        or current["lease_until"] is None or float(current["lease_until"]) <= now):
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before failure settlement")
+                changed = conn.execute(
+                    "UPDATE tasks SET status='failed',run_after=?,lease_until=NULL,last_error=?,updated_at=? "
+                    "WHERE id=? AND status='running' AND attempts=? AND lease_until>?",
+                    (now, error[:4000], now, task_id, int(expected_attempt), now),
+                ).rowcount
+                if changed != 1:
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before failure settlement")
+            else:
+                if int(current["attempts"]) != int(expected_attempt):
+                    raise LeaseLostError(f"task {task_id!r} 旧尝试不能结算任务")
+                if current["status"] not in TASK_SETTLEMENT_SOURCE_STATES:
+                    raise ValueError(
+                        f"task {task_id!r} cannot fail from status {current['status']!r}"
+                    )
+                changed = conn.execute(
+                    "UPDATE tasks SET status='failed',run_after=?,lease_until=NULL,last_error=?,updated_at=? "
+                    "WHERE id=? AND status IN ('pending','running')",
+                    (now, error[:4000], now, task_id),
+                ).rowcount
+                if changed != 1:
+                    raise RuntimeError(f"task {task_id!r} failure update affected {changed} rows")
+            for event_type, event_payload in (extra_events or ()):
+                self._append_event_tx(conn, task_id, event_type, event_payload)
             self._append_event_tx(conn, task_id, "task.failed", {"delay_seconds": 0, "error": error[:500]})
         return "failed"
 
@@ -537,13 +606,20 @@ class TaskStoreMixin:
         failure_class: str,
         failures: List[Dict[str, Any]],
         receipts: Optional[List[Dict[str, Any]]] = None,
+        expected_attempt: Optional[int] = None,
+        extra_events: Optional[Iterable[tuple[str, Dict[str, Any]]]] = None,
+        on_frozen_events: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        now = time.time()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
             task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if not task:
                 raise KeyError(task_id)
+            if expected_attempt is not None:
+                if (task["status"] != "running" or int(task["attempts"]) != int(expected_attempt)
+                        or task["lease_until"] is None or float(task["lease_until"]) <= now):
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before freeze")
             if task["status"] in {"completed", "failed"}:
                 raise ValueError("terminal task cannot be frozen")
             runs = conn.execute(
@@ -591,11 +667,21 @@ class TaskStoreMixin:
             error = "; ".join(
                 f"{item.get('agent', 'unknown')}: {item.get('error', 'unknown')}" for item in failures
             )[:4000]
-            conn.execute(
-                """UPDATE tasks SET status='frozen_paused',freeze_json=?,freeze_hash=?,failure_class=?,
-                       last_error=?,lease_until=NULL,updated_at=? WHERE id=?""",
-                (payload_json, freeze_hash, failure_class, error, now, task_id),
-            )
+            if expected_attempt is not None:
+                changed = conn.execute(
+                    """UPDATE tasks SET status='frozen_paused',freeze_json=?,freeze_hash=?,failure_class=?,
+                           last_error=?,lease_until=NULL,updated_at=?
+                       WHERE id=? AND status='running' AND attempts=? AND lease_until>?""",
+                    (payload_json, freeze_hash, failure_class, error, now, task_id, int(expected_attempt), now),
+                ).rowcount
+                if changed != 1:
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before freeze")
+            else:
+                conn.execute(
+                    """UPDATE tasks SET status='frozen_paused',freeze_json=?,freeze_hash=?,failure_class=?,
+                           last_error=?,lease_until=NULL,updated_at=? WHERE id=?""",
+                    (payload_json, freeze_hash, failure_class, error, now, task_id),
+                )
             self._append_event_tx(
                 conn,
                 task_id,
@@ -607,6 +693,11 @@ class TaskStoreMixin:
                     "failure_class": failure_class,
                 },
             )
+            for event_type, event_payload in (extra_events or ()):
+                self._append_event_tx(conn, task_id, event_type, event_payload)
+            if on_frozen_events is not None:
+                for event_type, event_payload in on_frozen_events(freeze_hash):
+                    self._append_event_tx(conn, task_id, event_type, event_payload)
             return {"task_id": task_id, "status": "frozen_paused", "freeze_hash": freeze_hash, **payload}
 
     @staticmethod
@@ -640,6 +731,7 @@ class TaskStoreMixin:
         enabled_names: Iterable[str],
         health_max_age_seconds: float,
         retested_nodes: Optional[Dict[str, float]] = None,
+        explicit_substitutes: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         """Resume a frozen task on the user's explicit instruction, and only then.
 
@@ -748,10 +840,25 @@ class TaskStoreMixin:
                 if current.get(name) != "healthy" and name not in retested
             }
             completed_agents = {str(item.get("agent")) for item in completed.values()}
+            substitutes = list(dict.fromkeys(
+                str(name).strip() for name in (explicit_substitutes or ()) if str(name).strip()
+            ))
+            # For explicit substitutes, also allow ready pool nodes tested BEFORE freeze
+            # (an already-healthy third node does not need an artificial retest when the
+            # user explicitly authorizes swapping it in for a failed seat).
+            pool_retested_all = {str(name) for name in (retested_nodes or {})}
+            if substitutes:
+                for sub in substitutes:
+                    if sub in completed_agents:
+                        raise ValueError(f"显式替补节点 {sub} 已完成本任务审查，不能重复担任第二席")
+                    if frozen_review_agents is not None and sub not in frozen_review_agents:
+                        raise ValueError(f"显式替补节点 {sub} 不在冻结审查名单中")
+                    if current.get(sub) != "healthy" and sub not in pool_retested_all:
+                        raise ValueError(f"显式替补节点 {sub} 当前未启用或未通过测试运行")
             healthy_substitutes = ({
                 name for name, status in current.items()
                 if status == "healthy" and name not in failed_agents
-            } | (retested - failed_agents)) - completed_agents
+            } | (retested - failed_agents) | (set(substitutes) - failed_agents)) - completed_agents
             if frozen_review_agents is not None:
                 healthy_substitutes &= frozen_review_agents
             if uncovered and len(healthy_substitutes) < len(uncovered):
@@ -771,16 +878,19 @@ class TaskStoreMixin:
                        resume_generation=?,max_attempts=?,updated_at=? WHERE id=?""",
                 (now, generation, max_attempts, now, task_id),
             )
+            resumed_payload: Dict[str, Any] = {
+                "freeze_hash": task["freeze_hash"],
+                "resume_generation": generation,
+                "resumed_from": resumed_from,
+                "resumed_by": "explicit_user_command",
+            }
+            if substitutes:
+                resumed_payload["explicit_substitutes"] = substitutes
             self._append_event_tx(
                 conn,
                 task_id,
                 "task.resumed",
-                {
-                    "freeze_hash": task["freeze_hash"],
-                    "resume_generation": generation,
-                    "resumed_from": resumed_from,
-                    "resumed_by": "explicit_user_command",
-                },
+                resumed_payload,
             )
             result = {
                 "task_id": task_id,
@@ -789,6 +899,8 @@ class TaskStoreMixin:
                 "resume_generation": generation,
                 "resumed_from": resumed_from,
             }
+            if substitutes:
+                result["explicit_substitutes"] = substitutes
             budget_agents = sorted({
                 str(item.get("agent"))
                 for item in frozen_failures

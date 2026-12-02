@@ -111,6 +111,7 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                     config.worker.get("health_max_age_seconds", 86400)
                 ),
                 retested_nodes=retested_nodes(store),
+                explicit_substitutes=getattr(args, "substitute", None),
             )
         except (KeyError, ValueError) as exc:
             _print({"status": "blocked", "error": str(exc), "task_id": args.task_id}, True)

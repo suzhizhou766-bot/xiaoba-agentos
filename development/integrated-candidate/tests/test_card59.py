@@ -295,13 +295,25 @@ class Card59PolicyTests(unittest.TestCase):
 
     def test_overview_asset_upgrade_starts_from_published_v1623(self):
         previous = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.23.json').read_text())
+        v1624 = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.24.json').read_text())
+        old_entries = {entry['asset']: entry for entry in previous['files']}
+        v1624_entries = {entry['asset']: entry for entry in v1624['files']}
+        self.assertEqual(old_entries.keys(), v1624_entries.keys())
+        for asset, old in old_entries.items():
+            if asset in {'xiaoba-monitor.html', 'monitor-review-center.js'}:
+                self.assertEqual(old['after_sha256'], v1624_entries[asset]['before_sha256'])
+            else:
+                self.assertEqual(old, v1624_entries[asset])
+
+    def test_v1625_asset_upgrade_starts_from_published_v1624(self):
+        previous = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.24.json').read_text())
         current_path = REPO / 'development/integrated-candidate/src/xiaoba_agentos/review_ui_assets/manifest.json'
         current = json.loads(current_path.read_text())
         old_entries = {entry['asset']: entry for entry in previous['files']}
         new_entries = {entry['asset']: entry for entry in current['files']}
-        self.assertEqual(old_entries.keys(), new_entries.keys())
+        self.assertEqual(set(old_entries) | {'monitor_review_backend.py'}, set(new_entries))
         upgraded_sources = {
-            'xiaoba-monitor.html': REPO / 'monitor/xiaoba-monitor.html',
+            'server.py': REPO / 'development/integrated-candidate/src/xiaoba_agentos/review_ui_assets/server.py',
             'monitor-review-center.js': REPO / 'monitor/monitor-review-center.js',
         }
         for asset, old in old_entries.items():
@@ -313,6 +325,14 @@ class Card59PolicyTests(unittest.TestCase):
                 }, new_entries[asset])
             else:
                 self.assertEqual(old, new_entries[asset])
+        backend_src = REPO / 'monitor/monitor_core/review_backend.py'
+        self.assertEqual({
+            'asset': 'monitor_review_backend.py',
+            'base': 'assistant',
+            'relative': '工具/小八监看/monitor_core/review_backend.py',
+            'before_sha256': '4749861ace5503e36df630977f226e00da91e1f6d43663a51652229b57178fbc',
+            'after_sha256': hashlib.sha256(backend_src.read_bytes()).hexdigest(),
+        }, new_entries['monitor_review_backend.py'])
 
     def test_B3_release_tool_declares_marker(self):
         import importlib.util

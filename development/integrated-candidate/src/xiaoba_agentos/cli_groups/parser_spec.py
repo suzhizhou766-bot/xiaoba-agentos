@@ -186,6 +186,12 @@ def build_parser() -> argparse.ArgumentParser:
     task_resume = sub.add_parser("task-resume")
     task_resume.add_argument("task_id")
     task_resume.add_argument("--freeze-hash", required=True)
+    task_resume.add_argument(
+        "--substitute",
+        action="append",
+        default=[],
+        help="显式指定用于顶替失败审查席位的就绪池节点 ID（可重复指定）",
+    )
     task_abandon = sub.add_parser("task-abandon", help="放弃一个冻结任务：结束任务，记录保留，不再运行")
     task_abandon.add_argument("task_id")
     task_abandon.add_argument("--freeze-hash", required=True)

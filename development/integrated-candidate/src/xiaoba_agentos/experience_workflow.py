@@ -337,21 +337,23 @@ def suggest_trials(store, problem_key=None, query=None):
 
 
 
-def complete_audit(store, task_id, result, *, release_hold=False, expected_attempt=None):
+def complete_audit(store, task_id, result, *, release_hold=False, expected_attempt=None, extra_events=None):
     """Settle once, retaining audit provenance without staging an experience."""
+    from .store_common import LeaseLostError
     with store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None or policy(dict(row))["kind"] != "audit":
             raise ValueError("audit settlement requires a frozen audit disposition")
+        now = time.time()
         if expected_attempt is not None and not store._lease_live_tx(conn, task_id, expected_attempt):
-            raise ValueError("task lease lost before audit settlement")
+            raise LeaseLostError("task lease lost before audit settlement")
         hold = conn.execute("SELECT * FROM constraint_holds WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
         if hold and not release_hold:
             return False
         if hold:
             result = str(hold["result"])
-            conn.execute("UPDATE constraint_holds SET status='released',released_at=? WHERE task_id=?", (time.time(), task_id))
+            conn.execute("UPDATE constraint_holds SET status='released',released_at=? WHERE task_id=?", (now, task_id))
             store._append_event_tx(conn, task_id, "constraint_hold.released", {"memory_disposition": "audit_only"})
         if row["status"] == "completed" and row["result"] is not None:
             return False
@@ -360,8 +362,19 @@ def complete_audit(store, task_id, result, *, release_hold=False, expected_attem
         sha = hashlib.sha256(result.encode()).hexdigest()
         provenance = {"kind": "agentos_multi_adjudicated", "status": "completed",
                       "result_sha256": sha, "memory_disposition": "audit_only"}
-        conn.execute("UPDATE tasks SET status='completed',result=?,provenance_json=?,last_error=NULL,lease_until=NULL,updated_at=? WHERE id=?",
-                     (result, json.dumps(provenance), time.time(), task_id))
+        if expected_attempt is not None:
+            changed = conn.execute(
+                "UPDATE tasks SET status='completed',result=?,provenance_json=?,last_error=NULL,lease_until=NULL,updated_at=? "
+                "WHERE id=? AND status='running' AND attempts=? AND lease_until>?",
+                (result, json.dumps(provenance), now, task_id, int(expected_attempt), now),
+            ).rowcount
+            if changed != 1:
+                raise LeaseLostError("task lease lost before audit settlement")
+        else:
+            conn.execute("UPDATE tasks SET status='completed',result=?,provenance_json=?,last_error=NULL,lease_until=NULL,updated_at=? WHERE id=?",
+                         (result, json.dumps(provenance), now, task_id))
+        for event_type, event_payload in (extra_events or ()):
+            store._append_event_tx(conn, task_id, event_type, event_payload)
         store._append_event_tx(conn, task_id, "task.completed", {"result_sha256": sha, "memory_disposition": "audit_only"})
         store._append_event_tx(conn, task_id, "audit.settled", {"result_sha256": sha})
         trial = verified_snapshot(dict(row)).get("experience_trial")

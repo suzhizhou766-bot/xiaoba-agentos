@@ -6,6 +6,7 @@ import time
 import uuid
 
 from .store_common import (
+    LeaseLostError,
     _canonical,
     _DERIVED_SNAPSHOT_KEYS,
     _submitted_content,

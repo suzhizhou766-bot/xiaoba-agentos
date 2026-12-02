@@ -4,7 +4,7 @@
   "project_dir": "/Users/suzhizhou/Documents/小八AgentOS",
   "release": {
     "index_path": "/Users/suzhizhou/Documents/小八AgentOS/.runtime/releases/index.json",
-    "expected_version": "v1.6.24",
+    "expected_version": "v1.6.25",
     "final_publish_requires_human": true
   },
   "worker": {
@@ -29,7 +29,6 @@
     "obsidian_subdir": "70_复利规则/经验",
     "catalog_note": "70_复利规则/经验索引.md",
     "publish_enabled": true,
-    "retire_after_failed_reuses": 2,
     "knowlp_python": "/Users/suzhizhou/Documents/私人助理/.runtime/venvs/knowlp/bin/python",
     "knowlp_module": "/Users/suzhizhou/Documents/Codex/KnowLP/runtime/knowlp_mcp.py",
     "knowlp_vault": "/Users/suzhizhou/Documents/私人助理/第二大脑",

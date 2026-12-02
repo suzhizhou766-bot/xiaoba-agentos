@@ -233,6 +233,17 @@ class TmuxChannel:
                     job['receipt_error'] = reason
                 self._save(db, job)
 
+    def cancel_waiting_tx(self, db, node_id):
+        """O3: Cancel this node's active in-person waits inside an existing BEGIN IMMEDIATE tx."""
+        cancelled = []
+        now = time.time()
+        for job in self.jobs(db).values():
+            if job['node_id'] == node_id and job['status'] in ACTIVE:
+                job.update(status='cancelled', finished_at=now)
+                self._save(db, job)
+                cancelled.append(job['job_id'])
+        return cancelled
+
     def cancel_waiting(self, node_id):
         """Cancel this node's in-person waits. No-op when it has none."""
         with self.store.native.read_only() as db:

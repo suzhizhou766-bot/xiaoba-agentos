@@ -34,6 +34,20 @@ def identifier():
     return str(uuid.uuid4())
 
 
+def _is_pid_alive(pid):
+    if type(pid) is not int or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
 # 卡 75C：业务提交后、侧车入队前的待登记表；与 EventStore schema 指纹无关的 ri_* 附加表。
 PENDING_REFERENCE_BATCH = 50
 PENDING_REFERENCE_FAILURE_LIMIT = 3
@@ -916,148 +930,297 @@ class ReviewStore:
             return False
         return True
 
-    def receive(self, data):
+    def _backend_starts_tx(self, db, assignment_id):
+        starts = []
+        for event in db.execute(
+            "SELECT sequence,payload_json FROM events WHERE event_type='open_review.backend_started' ORDER BY sequence"
+        ):
+            payload = json.loads(event['payload_json'])
+            if payload.get('assignment_id') == assignment_id:
+                starts.append((int(event['sequence']), payload))
+        return starts
+
+    def latest_backend_start_tx(self, db, assignment_id):
+        """Return (generation, payload) for the newest backend_started event of this assignment."""
+        starts = self._backend_starts_tx(db, assignment_id)
+        if not starts:
+            return 0, None
+        _, latest = starts[-1]
+        raw_gen = latest.get('generation')
+        generation = int(raw_gen) if isinstance(raw_gen, int) and raw_gen > 0 else len(starts)
+        return generation, latest
+
+    def _receive_in_tx(self, db, data):
         if not isinstance(data, dict) or not isinstance(data.get('receipt_id'), str) or not data['receipt_id']:
             raise ValueError('需要稳定回执 ID')
         checksum = digest(data)
-        with self.transaction() as db:
-            old = db.execute('SELECT * FROM ri_receipts WHERE id=?', (data['receipt_id'],)).fetchone()
-            if old:
-                if old['digest'] != checksum:
-                    raise Conflict('同 ID 不同回执内容')
-                return dict(old, verdict='NEEDS_INFO' if old['status'] == 'invalid'
-                            else json.loads(old['data']).get('verdict'))
-            assignment = db.execute('SELECT * FROM ri_assignments WHERE id=?', (data.get('assignment_id'),)).fetchone()
-            if assignment is None:
-                raise ValueError('找不到任务卡；未关联回执不写入经验')
-            request = db.execute('SELECT * FROM ri_requests WHERE id=?', (assignment['request_id'],)).fetchone()
-            card = json.loads(assignment['card'])
-            contract = card.get('receipt_contract', {})
-            contract_version = contract.get('version', 1)
-            reason = ''
-            for key in ('review_request_id', 'assignment_id', 'reviewer_role', 'plan_revision', 'reviewer_id', 'source_ref',
-                        'candidate_sha256', 'input_digest', 'card_digest'):
-                if data.get(key) != card.get(key):
-                    reason = '任务卡关联不符：' + key
+        old = db.execute('SELECT * FROM ri_receipts WHERE id=?', (data['receipt_id'],)).fetchone()
+        if old:
+            if old['digest'] != checksum:
+                raise Conflict('同 ID 不同回执内容')
+            return dict(old, verdict='NEEDS_INFO' if old['status'] == 'invalid'
+                        else json.loads(old['data']).get('verdict'))
+        assignment = db.execute('SELECT * FROM ri_assignments WHERE id=?', (data.get('assignment_id'),)).fetchone()
+        if assignment is None:
+            raise ValueError('找不到任务卡；未关联回执不写入经验')
+        request = db.execute('SELECT * FROM ri_requests WHERE id=?', (assignment['request_id'],)).fetchone()
+        card = json.loads(assignment['card'])
+        contract = card.get('receipt_contract', {})
+        contract_version = contract.get('version', 1)
+        reason = ''
+        for key in ('review_request_id', 'assignment_id', 'reviewer_role', 'plan_revision', 'reviewer_id', 'source_ref',
+                    'candidate_sha256', 'input_digest', 'card_digest'):
+            if data.get(key) != card.get(key):
+                reason = '任务卡关联不符：' + key
+                break
+        text = data.get('findings')
+        if not reason and (data.get('verdict') not in {'PASS', 'FAIL', 'NEEDS_INFO'}
+                           or not isinstance(text, str) or not text.strip()
+                           or contains_non_answer_markers(text) or detect_reasoning_leak(text)
+                           or not isinstance(data.get('evidence_refs'), list) or not data['evidence_refs']):
+            reason = '缺少有效审查正文、结论或证据，或违反 B19'
+        if not reason:
+            for item in data['evidence_refs']:
+                if item is None or (isinstance(item, str) and not item.strip()):
+                    reason = '证据引用包含空值或空字符串'
                     break
-            text = data.get('findings')
-            if not reason and (data.get('verdict') not in {'PASS', 'FAIL', 'NEEDS_INFO'}
-                               or not isinstance(text, str) or not text.strip()
-                               or contains_non_answer_markers(text) or detect_reasoning_leak(text)
-                               or not isinstance(data.get('evidence_refs'), list) or not data['evidence_refs']):
-                reason = '缺少有效审查正文、结论或证据，或违反 B19'
-            if not reason:
-                for item in data['evidence_refs']:
-                    if item is None or (isinstance(item, str) and not item.strip()):
-                        reason = '证据引用包含空值或空字符串'
+                if contract_version >= 2:
+                    matched = False
+                    card_evidence = card.get('evidence_refs', [])
+                    if isinstance(item, str):
+                        matched = any(isinstance(c, dict) and c.get('ref') == item for c in card_evidence)
+                    elif isinstance(item, dict):
+                        ref = item.get('ref')
+                        sha = item.get('sha256')
+                        if isinstance(ref, str) and ref.strip() and isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha):
+                            matched = any(isinstance(c, dict) and c.get('ref') == ref and c.get('sha256') == sha for c in card_evidence)
+                    if not matched:
+                        reason = '证据引用未对应任务卡材料：' + str(item)
                         break
-                    if contract_version >= 2:
-                        matched = False
-                        card_evidence = card.get('evidence_refs', [])
-                        if isinstance(item, str):
-                            matched = any(isinstance(c, dict) and c.get('ref') == item for c in card_evidence)
-                        elif isinstance(item, dict):
-                            ref = item.get('ref')
-                            sha = item.get('sha256')
-                            if isinstance(ref, str) and ref.strip() and isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha):
-                                matched = any(isinstance(c, dict) and c.get('ref') == ref and c.get('sha256') == sha for c in card_evidence)
-                        if not matched:
-                            reason = '证据引用未对应任务卡材料：' + str(item)
-                            break
-            if not reason and contract_version >= 2:
-                review_type = data.get('review_type')
-                if review_type not in {'new_experience', 'revalidation', 'reuse_change'}:
-                    reason = '缺少审查类型或审查类型无效'
-                elif card.get('review_type') and review_type != card['review_type']:
-                    reason = '审查类型与任务卡不符'
-                if not reason:
-                    if 'score' not in data or data['score'] is None:
-                        reason = '缺少评分'
-                    else:
-                        score = data['score']
-                        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not (0 <= score <= 10):
-                            reason = '评分超出有效范围（0–10）'
-                if not reason:
-                    applicability = data.get('applicability')
-                    if not isinstance(applicability, str) or not applicability.strip():
-                        reason = '缺少适用条件与限制说明'
-                    elif contains_non_answer_markers(applicability) or detect_reasoning_leak(applicability):
-                        reason = '适用条件违反 B19'
-                if not reason:
-                    dup = data.get('duplicate_of')
-                    if dup is not None and not isinstance(dup, str):
-                        reason = '重复经验标识格式无效'
-            start, finish = data.get('started_at'), data.get('finished_at')
-            if not reason and (any(type(x) not in (int, float) or not math.isfinite(x) for x in (start, finish))
-                               or finish < start or start <= 0 or finish > time.time() + 300):
-                reason = '执行时间无效'
-            if not assignment['active'] or not self.refresh(db, request):
-                reason = '任务卡已被替换或原卡/初审版本失效'
-            # Public imports NEVER trust a payload claiming verified identity.
-            status = 'invalid' if reason else 'identity_pending'
-            db.execute('INSERT INTO ri_receipts VALUES (?,?,?,?,?,?,?,NULL)',
-                       (data['receipt_id'], request['id'], assignment['id'], canonical(data), checksum, status, reason))
-            effective_verdict = 'NEEDS_INFO' if reason else data['verdict']
-            self.event(db, request['id'], 'receipt_received', {'receipt_id': data['receipt_id'], 'status': status,
-                       'reason': reason, 'verdict': effective_verdict})
-            self.prepare(db, request)
+        if not reason and contract_version >= 2:
+            review_type = data.get('review_type')
+            if review_type not in {'new_experience', 'revalidation', 'reuse_change'}:
+                reason = '缺少审查类型或审查类型无效'
+            elif card.get('review_type') and review_type != card['review_type']:
+                reason = '审查类型与任务卡不符'
+            if not reason:
+                if 'score' not in data or data['score'] is None:
+                    reason = '缺少评分'
+                else:
+                    score = data['score']
+                    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not (0 <= score <= 10):
+                        reason = '评分超出有效范围（0–10）'
+            if not reason:
+                applicability = data.get('applicability')
+                if not isinstance(applicability, str) or not applicability.strip():
+                    reason = '缺少适用条件与限制说明'
+                elif contains_non_answer_markers(applicability) or detect_reasoning_leak(applicability):
+                    reason = '适用条件违反 B19'
+            if not reason:
+                dup = data.get('duplicate_of')
+                if dup is not None and not isinstance(dup, str):
+                    reason = '重复经验标识格式无效'
+        start, finish = data.get('started_at'), data.get('finished_at')
+        if not reason and (any(type(x) not in (int, float) or not math.isfinite(x) for x in (start, finish))
+                           or finish < start or start <= 0 or finish > time.time() + 300):
+            reason = '执行时间无效'
+        if not assignment['active'] or not self.refresh(db, request):
+            reason = '任务卡已被替换或原卡/初审版本失效'
+        # Public imports NEVER trust a payload claiming verified identity.
+        status = 'invalid' if reason else 'identity_pending'
+        db.execute('INSERT INTO ri_receipts VALUES (?,?,?,?,?,?,?,NULL)',
+                   (data['receipt_id'], request['id'], assignment['id'], canonical(data), checksum, status, reason))
+        effective_verdict = 'NEEDS_INFO' if reason else data['verdict']
+        self.event(db, request['id'], 'receipt_received', {'receipt_id': data['receipt_id'], 'status': status,
+                   'reason': reason, 'verdict': effective_verdict})
+        self.prepare(db, request)
         return {'id': data['receipt_id'], 'digest': checksum, 'status': status, 'reason': reason,
                 'verdict': effective_verdict}
 
-    def attest(self, receipt_id, expected_digest, note, *, backend_attempt=None):
+    def receive(self, data):
+        with self.transaction() as db:
+            return self._receive_in_tx(db, data)
+
+    def _attest_in_tx(
+        self, db, receipt_id, expected_digest, note, *,
+        backend_attempt=None, expected_generation=None, expected_card_digest=None,
+    ):
         if not isinstance(note, str) or not note.strip():
             raise ValueError('请记录实际来源核对或交接依据')
+        row = db.execute('SELECT * FROM ri_receipts WHERE id=?', (receipt_id,)).fetchone()
+        if row is None or row['digest'] != expected_digest:
+            raise Conflict('回执不存在或版本变化')
+        request = db.execute('SELECT * FROM ri_requests WHERE id=?', (row['request_id'],)).fetchone()
+        assignment = db.execute('SELECT * FROM ri_assignments WHERE id=?', (row['assignment_id'],)).fetchone()
+        if row['status'] == 'invalid' or not assignment['active'] or not self.refresh(db, request):
+            raise ValueError('失效回执不能确认来源')
+        bound_generation = None
+        bound_card_digest = None
+        if backend_attempt is not None:
+            if not isinstance(backend_attempt, str) or not backend_attempt.strip() or len(backend_attempt) > 128:
+                raise ValueError('后台执行编号无效')
+            card = json.loads(assignment['card'])
+            data = json.loads(row['data'])
+            latest_gen, latest_start = self.latest_backend_start_tx(db, assignment['id'])
+            matched_start = None
+            matched_gen = 0
+            for idx, (_, payload) in enumerate(self._backend_starts_tx(db, assignment['id']), start=1):
+                if payload.get('request_id') == request['id'] and payload.get('attempt') == backend_attempt:
+                    raw_gen = payload.get('generation')
+                    matched_gen = int(raw_gen) if isinstance(raw_gen, int) and raw_gen > 0 else idx
+                    matched_start = payload
+            if (card.get('channel') != 'backend_adapter' or data.get('receipt_id') != receipt_id
+                    or data.get('assignment_id') != assignment['id'] or matched_start is None):
+                raise ValueError('后台回执没有绑定本次任务卡执行')
+            # R4: Bind current assignment generation and frozen card digest at commit point.
+            if latest_start is not None and (
+                latest_start.get('attempt') != backend_attempt or matched_gen != latest_gen
+            ):
+                raise Conflict('指派世代已更新，拒绝认定旧世代后台回执')
+            if expected_generation is not None and matched_gen != int(expected_generation):
+                raise Conflict('指派世代不匹配，拒绝认定旧世代后台回执')
+            if assignment['running'] is not None and assignment['running'] != backend_attempt:
+                raise Conflict('失去本次执行权，拒绝认定旧世代后台回执')
+            card_digest = card.get('card_digest')
+            if expected_card_digest is not None and card_digest != expected_card_digest:
+                raise Conflict('冻结任务卡摘要不匹配，拒绝认定回执')
+            if matched_start.get('card_digest') and matched_start.get('card_digest') != card_digest:
+                raise Conflict('指派记录的任务卡摘要与当前冻结卡不一致')
+            if data.get('card_digest') != card_digest:
+                raise Conflict('回执正文的任务卡摘要与当前冻结卡不一致')
+            bound_generation = matched_gen
+            bound_card_digest = card_digest
+        if row['status'] != 'valid':
+            db.execute("UPDATE ri_receipts SET status='valid',attestation=? WHERE id=?", (note, receipt_id))
+            self.event(db, request['id'], 'source_attested', {'receipt_id': receipt_id, 'basis': note})
+        elif row['attestation'] != note:
+            raise Conflict('同一回执已有不同来源核对依据')
+        if backend_attempt is not None:
+            ready = False
+            for event in db.execute(
+                "SELECT payload_json FROM events WHERE event_type='open_review.backend_receipt_ready' ORDER BY sequence"
+            ):
+                payload = json.loads(event['payload_json'])
+                if (payload.get('request_id') == request['id']
+                        and payload.get('assignment_id') == assignment['id']
+                        and payload.get('attempt') == backend_attempt
+                        and payload.get('receipt_id') == receipt_id
+                        and payload.get('receipt_digest') == expected_digest):
+                    ready = True
+                    break
+            if not ready:
+                ready_payload = {
+                    'assignment_id': assignment['id'], 'attempt': backend_attempt,
+                    'receipt_id': receipt_id, 'receipt_digest': expected_digest,
+                }
+                if bound_generation is not None:
+                    ready_payload['generation'] = bound_generation
+                if bound_card_digest is not None:
+                    ready_payload['card_digest'] = bound_card_digest
+                self.event(db, request['id'], 'backend_receipt_ready', ready_payload)
+        self.prepare(db, request)
+        return row['request_id']
+
+    def attest(self, receipt_id, expected_digest, note, *, backend_attempt=None,
+               expected_generation=None, expected_card_digest=None):
         with self.transaction() as db:
-            row = db.execute('SELECT * FROM ri_receipts WHERE id=?', (receipt_id,)).fetchone()
-            if row is None or row['digest'] != expected_digest:
-                raise Conflict('回执不存在或版本变化')
-            request = db.execute('SELECT * FROM ri_requests WHERE id=?', (row['request_id'],)).fetchone()
-            assignment = db.execute('SELECT * FROM ri_assignments WHERE id=?', (row['assignment_id'],)).fetchone()
-            if row['status'] == 'invalid' or not assignment['active'] or not self.refresh(db, request):
-                raise ValueError('失效回执不能确认来源')
-            if backend_attempt is not None:
-                if not isinstance(backend_attempt, str) or not backend_attempt.strip() or len(backend_attempt) > 128:
-                    raise ValueError('后台执行编号无效')
-                card = json.loads(assignment['card'])
-                data = json.loads(row['data'])
-                started = False
-                for event in db.execute(
-                    "SELECT payload_json FROM events WHERE event_type='open_review.backend_started' ORDER BY sequence"
-                ):
-                    payload = json.loads(event['payload_json'])
-                    if (payload.get('request_id') == request['id']
-                            and payload.get('assignment_id') == assignment['id']
-                            and payload.get('attempt') == backend_attempt):
-                        started = True
-                        break
-                if (card.get('channel') != 'backend_adapter' or data.get('receipt_id') != receipt_id
-                        or data.get('assignment_id') != assignment['id'] or not started):
-                    raise ValueError('后台回执没有绑定本次任务卡执行')
-            if row['status'] != 'valid':
-                db.execute("UPDATE ri_receipts SET status='valid',attestation=? WHERE id=?", (note, receipt_id))
-                self.event(db, request['id'], 'source_attested', {'receipt_id': receipt_id, 'basis': note})
-            elif row['attestation'] != note:
-                raise Conflict('同一回执已有不同来源核对依据')
-            if backend_attempt is not None:
-                ready = False
-                for event in db.execute(
-                    "SELECT payload_json FROM events WHERE event_type='open_review.backend_receipt_ready' ORDER BY sequence"
-                ):
-                    payload = json.loads(event['payload_json'])
-                    if (payload.get('request_id') == request['id']
-                            and payload.get('assignment_id') == assignment['id']
-                            and payload.get('attempt') == backend_attempt
-                            and payload.get('receipt_id') == receipt_id
-                            and payload.get('receipt_digest') == expected_digest):
-                        ready = True
-                        break
-                if not ready:
-                    self.event(db, request['id'], 'backend_receipt_ready', {
-                        'assignment_id': assignment['id'], 'attempt': backend_attempt,
-                        'receipt_id': receipt_id, 'receipt_digest': expected_digest,
-                    })
+            request_id = self._attest_in_tx(
+                db, receipt_id, expected_digest, note,
+                backend_attempt=backend_attempt,
+                expected_generation=expected_generation,
+                expected_card_digest=expected_card_digest,
+            )
+        return self.get(request_id)
+
+    def commit_backend_receipt(self, assignment_id, payload, attempt, generation, card_digest, note):
+        """R4: Atomically verify ownership/generation/card_digest, receive, attest, prepare, and release running."""
+        with self.transaction() as db:
+            current = db.execute('SELECT * FROM ri_assignments WHERE id=?', (assignment_id,)).fetchone()
+            if current is None or not current['active'] or current['running'] != attempt:
+                raise Conflict('失去本次执行权，不结算旧执行')
+            card = json.loads(current['card'])
+            if card.get('card_digest') != card_digest:
+                raise Conflict('冻结任务卡摘要已变化，不结算旧执行')
+            latest_gen, latest_start = self.latest_backend_start_tx(db, assignment_id)
+            if latest_start is None or latest_start.get('attempt') != attempt or latest_gen != int(generation):
+                raise Conflict('指派世代已更新，不结算旧世代执行')
+            receipt = self._receive_in_tx(db, payload)
+            if receipt['status'] == 'identity_pending':
+                self._attest_in_tx(
+                    db, attempt, receipt['digest'], note,
+                    backend_attempt=attempt,
+                    expected_generation=generation,
+                    expected_card_digest=card_digest,
+                )
+                db.execute('UPDATE ri_assignments SET running=NULL WHERE id=? AND running=?', (assignment_id, attempt))
+            saved = db.execute('SELECT id,digest,status,reason FROM ri_receipts WHERE id=?', (attempt,)).fetchone()
+            result = {k: saved[k] for k in ('id', 'digest', 'status', 'reason')}
+        if result['status'] == 'invalid':
+            raise ValueError('失效回执不能确认来源')
+        return result
+
+    def reconcile_assignment_tx(self, db, assignment_id):
+        """R4: Reconcile dead-PID orphaned `running` claim before deciding whether to re-claim."""
+        row = db.execute('SELECT * FROM ri_assignments WHERE id=?', (assignment_id,)).fetchone()
+        if row is None or not row['active'] or not row['running']:
+            return {'action': 'none'}
+        running_token = row['running']
+        latest_gen, start_payload = self.latest_backend_start_tx(db, assignment_id)
+        if not start_payload or start_payload.get('attempt') != running_token:
+            return {'action': 'active_unknown_owner'}
+        pid = start_payload.get('pid')
+        if type(pid) is not int or pid <= 0 or _is_pid_alive(pid):
+            return {'action': 'still_alive', 'pid': pid}
+        request = db.execute('SELECT * FROM ri_requests WHERE id=?', (row['request_id'],)).fetchone()
+        card = json.loads(row['card'])
+        valid = db.execute("SELECT id FROM ri_receipts WHERE assignment_id=? AND status='valid' LIMIT 1", (assignment_id,)).fetchone()
+        if valid:
+            db.execute('UPDATE ri_assignments SET running=NULL WHERE id=? AND running=?', (assignment_id, running_token))
+            self.event(db, row['request_id'], 'backend_orphaned', {
+                'assignment_id': assignment_id, 'attempt': running_token, 'generation': latest_gen,
+                'pid': pid, 'resolution': 'already_valid', 'receipt_id': valid['id'],
+            })
             self.prepare(db, request)
-        return self.get(row['request_id'])
+            return {'action': 'cleared_already_valid', 'receipt_id': valid['id']}
+        pending = db.execute(
+            "SELECT * FROM ri_receipts WHERE id=? AND assignment_id=? AND status='identity_pending'",
+            (running_token, assignment_id),
+        ).fetchone()
+        if pending and self.refresh(db, request):
+            pending_data = json.loads(pending['data'])
+            if pending_data.get('card_digest') == card.get('card_digest'):
+                self._attest_in_tx(
+                    db, running_token, pending['digest'],
+                    '后台适配器实际执行（中断对账恢复）；attempt=' + running_token,
+                    backend_attempt=running_token,
+                    expected_generation=latest_gen,
+                    expected_card_digest=card.get('card_digest'),
+                )
+                db.execute('UPDATE ri_assignments SET running=NULL WHERE id=? AND running=?', (assignment_id, running_token))
+                self.event(db, row['request_id'], 'backend_orphaned', {
+                    'assignment_id': assignment_id, 'attempt': running_token, 'generation': latest_gen,
+                    'pid': pid, 'resolution': 'reconciled_pending_receipt', 'receipt_id': running_token,
+                })
+                return {'action': 'attested_pending', 'receipt_id': running_token}
+        db.execute('UPDATE ri_assignments SET running=NULL WHERE id=? AND running=?', (assignment_id, running_token))
+        self.event(db, row['request_id'], 'backend_orphaned', {
+            'assignment_id': assignment_id, 'attempt': running_token, 'generation': latest_gen,
+            'pid': pid, 'resolution': 'released_for_reclaim',
+        })
+        return {'action': 'released', 'orphaned_attempt': running_token}
+
+    def reconcile_request(self, request_id, inbox=None):
+        """R4: Reconcile outbox deliveries and orphaned assignment claims before re-dispatching missing seats."""
+        if inbox is not None:
+            self.deliver(inbox)
+        actions = {}
+        with self.transaction() as db:
+            rows = db.execute('SELECT id FROM ri_assignments WHERE request_id=? AND active=1 ORDER BY rowid', (request_id,)).fetchall()
+            for row in rows:
+                actions[row['id']] = self.reconcile_assignment_tx(db, row['id'])
+        if inbox is not None:
+            self.deliver(inbox)
+        return actions
 
     def record_value_dispatch(self, task_id, candidate_sha256, request_id, status, reason=''):
         with self.transaction() as db:

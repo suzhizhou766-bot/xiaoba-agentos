@@ -491,6 +491,18 @@
       "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
       "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
       "file_disposition": "基于已上线v1.6.23；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.25",
+      "release_date": "2026-12-02",
+      "status": "candidate",
+      "summary": "稳健收敛第二批深水区加固（基于已上线 v1.6.24 基线 68babc4，补齐 2026-11-30 全库审查报告第二批状态机与身份契约）：① R1 剩余 6 个写事务租约围栏收口（store_tasks/store_memory/experience_workflow/orchestrator）：协作完成、失败结算、retry_or_fail 尝试号核验、freeze_task、hold_constraint_task 与 judge.breakdown/judge.decided 均在单事务内检查 (task_id, attempt, running, live lease) 并与业务事件同提交，同时保留宿主手工结算路径；② R10 长驻 Worker 异常精确释放租约（maintenance_ops/store_tasks/orchestrator）：新增 release_task_lease(task_id, attempt)，顶层异常仅释放本次持有的精确任务租约、认领前异常只记诊断不碰任何在途租约；③ O3 节点移除与 tmux 等待取消同事务化（agent_pool/resource_tmux）：先校验节点身份与修订号再在同事务内取消等待任务，过期修订与重复移除零副作用；④ O10 价值评分 HTTP 投影与前端诊断对齐 + doctor.memory_review 口径清理（xiaoba_review/monitor.py、monitor-review-center.js、health.py、config/agentos.json）：暴露 queue_status、脱敏 queue_error 与 allowed_actions，阻断项不展示派工按钮且后端拒绝派工，doctor.memory_review 明确 formal_auto_retirement=false 与 manual_final_review_only，随包配置移除遗留 retire_after_failed_reuses；⑤ R3 B09 共享配置字节摘要、数据库文件身份与进程世代一致化（config.py、health.py、server.py、review_backend.py、orchestrator.py、maintenance_ops.py）：捕获同路径换内容与数据库文件替换，统一 Worker 自动价值评分与普通认领的同一门禁；⑥ R4 审查指派世代、冻结卡哈希与回执单事务绑定及崩溃对账（review_store.py、backends.py、monitor.py、value_queue.py）：commit_backend_receipt 单事务接收并认定，reconcile_request 在重派前先对账待送 outbox、dead-PID 孤儿 running 与收票后未认定回执，拒绝旧世代迟到提交；⑦ R5 冻结任务恢复选席与新任务排序解耦（pool_dispatch.py、store_tasks.py、orchestrator.py、CLI task-resume --substitute）：恢复时按冻结身份保全有效已完成席位不受周榜换榜或后续模型改写影响，支持显式 --substitute 指定替补并写入 task.resume_roster_selected 选席理由事件。包外 UI 清单扩充至 15 项（新增 monitor_review_backend.py，同步更新 server.py 与 monitor-review-center.js）。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.24。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.24；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
     }
   ]
 }

@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
 from .store_common import (
+    LeaseLostError,
     _canonical,
     _DERIVED_SNAPSHOT_KEYS,
     _submitted_content,
@@ -1306,6 +1307,7 @@ class MemoryStoreMixin:
         *,
         expected_attempt: int,
         provenance_kind: str = "agentos_multi_adjudicated",
+        extra_events: Optional[Iterable[tuple[str, Dict[str, Any]]]] = None,
     ) -> bool:
         """Stage and settle a Worker result under the same live-lease write lock."""
         target = Path(staged_path)
@@ -1323,7 +1325,7 @@ class MemoryStoreMixin:
                 now = time.time()
                 if (row["status"] != "running" or int(row["attempts"]) != int(expected_attempt)
                         or row["lease_until"] is None or float(row["lease_until"]) <= now):
-                    raise ValueError(f"task {task_id!r} Worker attempt or live lease was lost before staging")
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before staging")
                 if target.is_symlink() or sidecar.is_symlink():
                     raise ValueError("Worker candidate staging paths cannot be symlinks")
                 previous_body = target.read_bytes() if target.exists() else None
@@ -1341,6 +1343,7 @@ class MemoryStoreMixin:
                         conn, task_id, result, str(target), staged_sha256,
                         source_task_ids, provenance, result_sha256, time.time(),
                         expected_attempt=expected_attempt, require_live_lease=True,
+                        extra_events=extra_events,
                     )
                 except BaseException:
                     self._restore_worker_stage(target, previous_body, sidecar, previous_sidecar)
@@ -1529,6 +1532,7 @@ class MemoryStoreMixin:
         evidence_sha256: str, source_task_ids: Optional[List[str]],
         provenance: Dict[str, Any], result_sha256: str, now: float,
         *, expected_attempt: Optional[int], require_live_lease: bool = False,
+        extra_events: Optional[Iterable[tuple[str, Dict[str, Any]]]] = None,
     ) -> bool:
         row = conn.execute("SELECT status,attempts,lease_until FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None:
@@ -1538,9 +1542,9 @@ class MemoryStoreMixin:
         if require_live_lease:
             if (row["status"] != "running" or int(row["attempts"]) != int(expected_attempt)
                     or row["lease_until"] is None or float(row["lease_until"]) <= time.time()):
-                raise ValueError(f"task {task_id!r} Worker attempt or live lease was lost before settlement")
+                raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before settlement")
         elif row["status"] not in {"completed"} and int(row["attempts"]) != int(expected_attempt):
-            raise ValueError(f"task {task_id!r} 旧尝试不能结算任务")
+            raise LeaseLostError(f"task {task_id!r} 旧尝试不能结算任务")
         if not self._candidate_gates_tx(conn, task_id):
             if require_live_lease:
                 raise ValueError("Worker task is held and cannot stage a candidate")
@@ -1587,7 +1591,9 @@ class MemoryStoreMixin:
                 (result, _canonical(provenance), now, task_id),
             ).rowcount
         if changed != 1:
-            raise ValueError(f"task {task_id!r} Worker attempt or live lease was lost before settlement")
+            raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before settlement")
+        for event_type, event_payload in (extra_events or ()):
+            self._append_event_tx(conn, task_id, event_type, event_payload)
         admitted = self._insert_candidate_tx(conn, task_id, staged_path, evidence_sha256, source_task_ids, now)
         final = conn.execute('SELECT result FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
         result_sha256 = hashlib.sha256(final.encode()).hexdigest()
@@ -1596,26 +1602,57 @@ class MemoryStoreMixin:
             self._append_event_tx(conn, task_id, "memory.candidate_staged", {"evidence_sha256": evidence_sha256})
         return True
 
-    def hold_constraint_task(self, task_id: str, result: str, details: Dict[str, Any]) -> None:
+    def hold_constraint_task(
+        self,
+        task_id: str,
+        result: str,
+        details: Dict[str, Any],
+        *,
+        expected_attempt: Optional[int] = None,
+        extra_events: Optional[Iterable[tuple[str, Dict[str, Any]]]] = None,
+    ) -> None:
         """Complete execution while keeping the result out of delivery fields."""
         result_hash = hashlib.sha256(result.encode("utf-8")).hexdigest()
-        now = time.time()
         with self.connect() as conn:
-            conn.execute(
-                "UPDATE tasks SET status='completed',result=NULL,provenance_json=?,"
-                "last_error=NULL,lease_until=NULL,updated_at=? WHERE id=?",
-                (_canonical({
-                    "kind": "agentos_multi_adjudicated",
-                    "status": "constraint_hold",
-                    "result_sha256": result_hash,
-                }), now, task_id),
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            if expected_attempt is not None:
+                row = conn.execute("SELECT status,attempts,lease_until FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if row is None:
+                    raise KeyError(task_id)
+                if (row["status"] != "running" or int(row["attempts"]) != int(expected_attempt)
+                        or row["lease_until"] is None or float(row["lease_until"]) <= now):
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before constraint hold")
+                changed = conn.execute(
+                    "UPDATE tasks SET status='completed',result=NULL,provenance_json=?,"
+                    "last_error=NULL,lease_until=NULL,updated_at=? "
+                    "WHERE id=? AND status='running' AND attempts=? AND lease_until>?",
+                    (_canonical({
+                        "kind": "agentos_multi_adjudicated",
+                        "status": "constraint_hold",
+                        "result_sha256": result_hash,
+                    }), now, task_id, int(expected_attempt), now),
+                ).rowcount
+                if changed != 1:
+                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before constraint hold")
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status='completed',result=NULL,provenance_json=?,"
+                    "last_error=NULL,lease_until=NULL,updated_at=? WHERE id=?",
+                    (_canonical({
+                        "kind": "agentos_multi_adjudicated",
+                        "status": "constraint_hold",
+                        "result_sha256": result_hash,
+                    }), now, task_id),
+                )
             conn.execute(
                 "INSERT INTO constraint_holds(task_id,result,status,details_json,created_at) "
                 "VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET result=excluded.result,"
                 "status='pending',details_json=excluded.details_json,released_at=NULL",
                 (task_id, result, "pending", _canonical(details), now),
             )
+            for event_type, event_payload in (extra_events or ()):
+                self._append_event_tx(conn, task_id, event_type, event_payload)
             self._append_event_tx(
                 conn, task_id, "constraint_detection_miss",
                 {**details, "result_sha256": result_hash},

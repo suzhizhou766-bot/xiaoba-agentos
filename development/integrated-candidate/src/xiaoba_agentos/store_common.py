@@ -17,6 +17,10 @@ from zoneinfo import ZoneInfo
 from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
 
 
+class LeaseLostError(ValueError):
+    """Raised inside a write transaction when a Worker's (task_id, attempt) lease is no longer live."""
+
+
 def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 

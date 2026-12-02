@@ -740,6 +740,8 @@ def _run_value_review_request(store, review_store, backends, pool, item, request
     with store.read_only() as conn:
         existing = conn.execute("SELECT 1 FROM ri_requests WHERE id=?", (request_id,)).fetchone()
     if existing:
+        if hasattr(review_store, "reconcile_request"):
+            review_store.reconcile_request(request_id, inbox=inbox)
         request = review_store.get(request_id)
     else:
         prepared = pool.runtime.prepare(["review", "review_2"], candidate_id=candidate_id)

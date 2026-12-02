@@ -150,13 +150,31 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
         _print({"task_id": task_id, "production_loop": result, "event_chain": demo_store.verify_event_chain(), "database": str(demo_store.path)}, True)
         return 0
     if args.command == "run":
+        def _release_claimed_lease(orch_obj: Any) -> tuple[int, Any]:
+            held = getattr(orch_obj, "active_lease", None) if orch_obj is not None else None
+            if (isinstance(held, tuple) and len(held) == 2
+                    and isinstance(held[0], str) and isinstance(held[1], int)
+                    and not isinstance(held[1], bool)):
+                return store.release_task_lease(held[0], held[1]), held
+            return 0, None
+
         if args.once:
-            result = Orchestrator(config, store).run_once()
+            orch = Orchestrator(config, store)
+            try:
+                result = orch.run_once()
+            except Exception:
+                try:
+                    _release_claimed_lease(orch)
+                except Exception:
+                    pass
+                raise
             _print(result, True)
             return 0 if result["status"] in (
                 "idle", "completed", "retry", "frozen_paused", "degraded_health"
             ) else 1
+        from ..config import file_identity, same_file_identity
         worker_state = _write_worker_state(config, store)
+        initial_db_identity = file_identity(store.path)
         print(json.dumps({"status": "worker_started", **worker_state}, ensure_ascii=False), flush=True)
         stopping = False
 
@@ -170,12 +188,18 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
         total_polls = 0
         last_report_key = None
         while not stopping:
+            orch = None
             try:
                 reloaded = AppConfig.load(config.path)
                 if reloaded.database_path != store.path:
                     result = {
                         "status": "blocked_configuration",
                         "error": "运行时数据库路径已改变；为避免跨库执行，请重启 Worker",
+                    }
+                elif not same_file_identity(initial_db_identity, file_identity(store.path)):
+                    result = {
+                        "status": "blocked_configuration",
+                        "error": "运行时数据库文件在 Worker 启动后已被替换；为避免跨库执行，请重启 Worker",
                     }
                 else:
                     config = reloaded
@@ -184,23 +208,29 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
                     )))
                     # Full preflight on the first poll and on every heartbeat;
                     # in between, an empty queue costs one read-only query.
-                    result = Orchestrator(config, store).run_once(
+                    orch = Orchestrator(config, store)
+                    result = orch.run_once(
                         preflight_when_idle=(total_polls % heartbeat_polls == 0)
                     )
             except ConfigError as exc:
                 result = {"status": "blocked_configuration", "error": str(exc)}
             except Exception as exc:  # noqa: BLE001 - the worker must outlive one bad poll
-                # Exiting here would only hide the failure behind launchd
-                # restarts. The lease is released below so the task is
-                # recovered on the next poll instead of after its full lease.
+                # R10: Release ONLY the (task_id, attempt) actually held by this
+                # poll so a concurrent Worker or `run --once` keeps its live lease.
+                # Pre-claim errors log diagnostics only without touching any lease.
                 result = {
                     "status": "worker_error",
                     "error_type": type(exc).__name__,
                     "error": str(exc)[:500],
                 }
                 try:
-                    # Do not make the task wait out its whole lease.
-                    result["leases_released"] = store.expire_running_leases()
+                    released, held = _release_claimed_lease(orch)
+                    result["leases_released"] = released
+                    if held is not None:
+                        result["released_task_id"] = held[0]
+                        result["released_attempt"] = held[1]
+                    else:
+                        result["lease_release_skipped"] = "no_claimed_task"
                 except Exception as release_exc:  # noqa: BLE001
                     result["lease_release_error"] = type(release_exc).__name__
             total_polls += 1

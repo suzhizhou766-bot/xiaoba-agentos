@@ -57,11 +57,13 @@ def main():
     server = module.Server(("127.0.0.1", args.port), headless_handler(module))
     server.center = center
     threading.Thread(target=center.watch, daemon=True).start()
-    # 记下“现在是哪个进程、用哪份配置在跑裁决后端”，供 AgentOS 的 doctor 做配置一致性比对；退出时清掉
+    # 记下“现在是哪个进程、用哪份配置快照与数据库身份在跑裁决后端”，供 AgentOS 的 doctor 做 B09 一致性比对；退出时清掉
     state = center.runtime / "backend-state.json"
-    state.write_text(json.dumps({"pid": os.getpid(), "port": args.port, "config_path": str(center.config_path),
-                                 "public_url": center.url, "managed_by": "xiaoba-monitor", "started_at": time.time()},
-                                ensure_ascii=False), encoding="utf-8")
+    record = (center.identity_state(port=args.port, managed_by="xiaoba-monitor")
+              if hasattr(center, "identity_state")
+              else {"pid": os.getpid(), "port": args.port, "config_path": str(center.config_path),
+                    "public_url": center.url, "managed_by": "xiaoba-monitor", "started_at": time.time()})
+    state.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     print("Review backend listening on 127.0.0.1:%d, links -> %s" % (args.port, center.url), flush=True)
     try:

@@ -474,6 +474,10 @@ def _agent_from_node(config: Any, node: Dict[str, Any], store: Any = None) -> Ag
         "pool_source": source,
         "workspace_root": str(workspace_root(config, store)),
     }
+    if node.get("_preserved_frozen"):
+        raw["preserved_frozen"] = True
+        if node.get("_frozen_run_id"):
+            raw["frozen_run_id"] = node["_frozen_run_id"]
     return AgentConfig(
         name=str(node["node_id"]),
         type="pool_cli",
@@ -484,6 +488,338 @@ def _agent_from_node(config: Any, node: Dict[str, Any], store: Any = None) -> Ag
         raw=raw,
         standby=False,
     )
+
+
+def _frozen_execution_meta(store: Any, task_id: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Read agent_runs and agent.started execution identities for frozen-task resume (R5)."""
+    runs_by_id: Dict[str, Dict[str, Any]] = {}
+    started_by_run: Dict[str, Dict[str, Any]] = {}
+    if store is None or not hasattr(store, "read_only"):
+        return runs_by_id, started_by_run
+    with store.read_only() as db:
+        for row in db.execute("SELECT * FROM agent_runs WHERE task_id=? ORDER BY created_at", (task_id,)):
+            item = dict(row)
+            runs_by_id[str(item["id"])] = item
+        for row in db.execute(
+            "SELECT payload_json FROM events WHERE task_id=? AND event_type='agent.started' ORDER BY sequence",
+            (task_id,),
+        ):
+            try:
+                payload = json.loads(str(row[0]))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            run_id = str(payload.get("run_id") or "")
+            if run_id:
+                started_by_run[run_id] = payload
+    return runs_by_id, started_by_run
+
+
+def _latest_resume_substitutes(store: Any, task_id: str, resume_generation: int) -> List[str]:
+    if store is None or not hasattr(store, "read_only"):
+        return []
+    with store.read_only() as db:
+        rows = db.execute(
+            "SELECT payload_json FROM events WHERE task_id=? AND event_type='task.resumed' ORDER BY sequence DESC",
+            (task_id,),
+        ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(str(row[0]))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if int(payload.get("resume_generation") or 0) == int(resume_generation):
+            subs = payload.get("explicit_substitutes") or []
+            return [str(s) for s in subs if isinstance(s, str) and s.strip()]
+    return []
+
+
+def select_resume_reviewers(
+    store: Any,
+    task: Dict[str, Any],
+    nodes: Sequence[Dict[str, Any]],
+    *,
+    exclude_ids: Iterable[str] = (),
+    host: Optional[Dict[str, Any]] = None,
+    user_chose_host: bool = False,
+    frozen_workflow_agents: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """R5: Decoupled seat selection for resumed frozen tasks.
+
+    Unlike initial dispatch (`select_reviewers` -> `choose_pair`), resuming a frozen
+    task preserves valid completed seats by their frozen identity and receipt regardless
+    of weekly ranking changes or later model edits, and only fills missing/failed seats
+    according to explicit substitutes, recovered original failed seats, or independent
+    pool substitutes, recording explicit per-seat selection reasons.
+    """
+    import hashlib
+    from .output_hygiene import detect_reasoning_leak
+    from .task_scores import choose_pair
+
+    try:
+        frozen = json.loads(str(task.get("freeze_json") or "{}"))
+    except (TypeError, ValueError):
+        frozen = {}
+    if not isinstance(frozen, dict):
+        frozen = {}
+    excluded = {str(item) for item in exclude_ids}
+    workflow_allowed = (
+        {str(item) for item in frozen_workflow_agents if isinstance(item, str) and item}
+        if frozen_workflow_agents is not None else None
+    )
+    by_id = {str(n.get("node_id")): n for n in nodes}
+    runs_by_id, started_by_run = _frozen_execution_meta(store, str(task["id"]))
+
+    chosen: List[Dict[str, Any]] = []
+    chosen_ids: set[str] = set()
+    chosen_ind_keys: set[Tuple[str, str]] = set()
+    preserved_ids: List[str] = []
+    seat_reasons: List[Dict[str, Any]] = []
+
+    # 1. Preserve valid frozen completed seats (immune to ranking/week rotation).
+    for item in frozen.get("completed_runs") or []:
+        if not isinstance(item, dict):
+            continue
+        run_id = str(item.get("run_id") or "")
+        nid = str(item.get("agent") or "")
+        if not run_id or not nid or nid in chosen_ids:
+            continue
+        if nid in excluded or (workflow_allowed is not None and nid not in workflow_allowed):
+            seat_reasons.append({"node_id": nid, "action": "dropped", "reason": "excluded_or_outside_frozen_roster", "run_id": run_id})
+            continue
+        run = runs_by_id.get(run_id)
+        if not run or run.get("status") != "completed" or not run.get("output"):
+            seat_reasons.append({"node_id": nid, "action": "dropped", "reason": "frozen_run_missing_or_incomplete", "run_id": run_id})
+            continue
+        actual_sha = hashlib.sha256(str(run.get("output") or "").encode()).hexdigest()
+        if actual_sha != item.get("output_sha256") or detect_reasoning_leak(str(run.get("output") or "")):
+            seat_reasons.append({"node_id": nid, "action": "dropped", "reason": "frozen_run_hash_or_hygiene_invalid", "run_id": run_id})
+            continue
+
+        live = by_id.get(nid)
+        started = started_by_run.get(run_id) or {}
+        execution = started.get("execution") if isinstance(started.get("execution"), dict) else {}
+        pool_score = execution.get("pool_score") if isinstance(execution.get("pool_score"), dict) else {}
+        frozen_model = (
+            pool_score.get("model")
+            or execution.get("configured_model")
+            or (started.get("workday_identity") or {}).get("model")
+            or (live.get("model") if live else None)
+        )
+        if frozen_model == "未记录":
+            frozen_model = live.get("model") if live else None
+        frozen_source_ref = pool_score.get("source_ref") or execution.get("pool_source_ref") or (live.get("source_ref") if live else None)
+        frozen_view = dict(live) if live else {
+            "node_id": nid,
+            "kind": "review",
+            "role": ROLE_REVIEW,
+            "name": nid,
+            "entry": execution.get("driver") or nid,
+            "model": frozen_model,
+            "interface": "cli",
+            "agent_type": execution.get("driver") or "other",
+            "source_ref": frozen_source_ref or ("agent-entry:" + nid),
+            "entry_program": pool_score.get("entry_program"),
+            "enabled": True,
+            "removed": False,
+            "test_passed": True,
+            "ready_review": True,
+            "no_progress_seconds": DEFAULT_NO_PROGRESS_SECONDS,
+        }
+        if frozen_model is not None:
+            frozen_view["model"] = frozen_model
+        if pool_score.get("entry_program"):
+            frozen_view["entry_program"] = pool_score["entry_program"]
+        if frozen_source_ref:
+            frozen_view["source_ref"] = frozen_source_ref
+        frozen_ind = independence_pair(frozen_view)
+        if frozen_ind in chosen_ind_keys:
+            seat_reasons.append({"node_id": nid, "action": "dropped", "reason": "duplicate_independence_key", "run_id": run_id})
+            continue
+        frozen_view["independence"] = frozen_ind
+        frozen_view["_preserved_frozen"] = True
+        frozen_view["_frozen_run_id"] = run_id
+        live_model = live.get("model") if live else None
+        model_changed = bool(live is not None and frozen_model is not None and live_model != frozen_model)
+        chosen.append(frozen_view)
+        chosen_ids.add(nid)
+        chosen_ind_keys.add(frozen_ind)
+        preserved_ids.append(nid)
+        seat_reasons.append({
+            "node_id": nid,
+            "action": "preserved",
+            "reason": "valid_frozen_receipt_model_changed" if model_changed else "valid_frozen_receipt",
+            "frozen_model": frozen_model,
+            "live_model": live_model,
+            "model_changed": model_changed,
+            "run_id": run_id,
+        })
+
+    # 2. Compute eligible ready pool candidates for missing seats.
+    review_nodes = _review_role_nodes(nodes)
+    if workflow_allowed is not None:
+        review_nodes = [n for n in review_nodes if str(n.get("node_id")) in workflow_allowed]
+    eligible = [
+        n for n in review_nodes
+        if n.get("ready_review") and str(n.get("node_id")) not in excluded and str(n.get("node_id")) not in chosen_ids
+    ]
+    eligible_by_id = {str(n["node_id"]): n for n in eligible}
+    resume_gen = int(task.get("resume_generation") or 0)
+    explicit_substitutes = _latest_resume_substitutes(store, str(task["id"]), resume_gen)
+    target_seats = 2
+
+    def _same_entry_collision(node: Dict[str, Any]) -> bool:
+        return tuple(node.get("independence") or ()) in chosen_ind_keys
+
+    collision_seen = False
+    rejected_substitutes: List[Dict[str, Any]] = []
+
+    # 2a. Honor explicit user substitutes first.
+    for sub_id in explicit_substitutes:
+        if len(chosen) >= target_seats:
+            break
+        node = eligible_by_id.get(sub_id)
+        if node is None:
+            rejected_substitutes.append({"node_id": sub_id, "reason": "substitute_not_ready_or_excluded"})
+            seat_reasons.append({"node_id": sub_id, "action": "rejected", "reason": "explicit_substitute_unavailable"})
+            continue
+        if _same_entry_collision(node):
+            collision_seen = True
+            rejected_substitutes.append({"node_id": sub_id, "reason": "substitute_same_source_as_preserved"})
+            seat_reasons.append({"node_id": sub_id, "action": "rejected", "reason": "explicit_substitute_same_entry_collision"})
+            continue
+        chosen.append(node)
+        chosen_ids.add(sub_id)
+        chosen_ind_keys.add(tuple(node["independence"]))
+        seat_reasons.append({
+            "node_id": sub_id,
+            "action": "selected",
+            "reason": "explicit_user_substitute",
+            "live_model": node.get("model"),
+        })
+
+    if explicit_substitutes and rejected_substitutes and len(chosen) < target_seats:
+        reason_msg = SAME_ENTRY if collision_seen else f"显式指定的替补节点当前不可用：{', '.join(r['node_id'] for r in rejected_substitutes)}"
+        return {
+            "route": "blocked" if collision_seen else "ask_user",
+            "reviewers": chosen,
+            "host": False,
+            "label": None,
+            "message": reason_msg,
+            "resume_selection": {
+                "resume_generation": resume_gen,
+                "preserved_seats": preserved_ids,
+                "selected_seats": [str(n["node_id"]) for n in chosen],
+                "seat_reasons": seat_reasons,
+                "explicit_substitutes": explicit_substitutes,
+                "rejected_substitutes": rejected_substitutes,
+                "ranking_bypassed_for_preserved": True,
+            },
+        }
+
+    # 2b. Prefer original failed seat(s) if currently ready & independent of preserved seats.
+    failed_ids = list(dict.fromkeys(
+        str(item.get("agent")) for item in (frozen.get("failures") or [])
+        if isinstance(item, dict) and item.get("agent")
+    ))
+    failed_prior_models: Dict[str, Optional[str]] = {}
+    for run_id, started in started_by_run.items():
+        agent_name = str(started.get("agent") or "")
+        if agent_name in failed_ids:
+            execution = started.get("execution") if isinstance(started.get("execution"), dict) else {}
+            pool_score = execution.get("pool_score") if isinstance(execution.get("pool_score"), dict) else {}
+            failed_prior_models[agent_name] = pool_score.get("model") or execution.get("configured_model")
+
+    for fid in failed_ids:
+        if len(chosen) >= target_seats:
+            break
+        if fid in chosen_ids:
+            continue
+        node = eligible_by_id.get(fid)
+        if node is None:
+            seat_reasons.append({"node_id": fid, "action": "skipped", "reason": "original_failed_node_not_ready"})
+            continue
+        if _same_entry_collision(node):
+            collision_seen = True
+            seat_reasons.append({
+                "node_id": fid,
+                "action": "skipped",
+                "reason": "original_failed_node_model_collided_with_preserved_seat",
+                "live_model": node.get("model"),
+            })
+            continue
+        prior_model = failed_prior_models.get(fid)
+        model_changed = bool(prior_model is not None and node.get("model") != prior_model)
+        chosen.append(node)
+        chosen_ids.add(fid)
+        chosen_ind_keys.add(tuple(node["independence"]))
+        seat_reasons.append({
+            "node_id": fid,
+            "action": "selected",
+            "reason": "original_failed_node_retested_model_changed" if model_changed else "original_failed_node_recovered",
+            "prior_model": prior_model,
+            "live_model": node.get("model"),
+            "model_changed": model_changed,
+        })
+
+    # 2c. Fill any still-missing seat from remaining independent ready pool nodes.
+    while len(chosen) < target_seats:
+        remaining = [
+            n for n in eligible
+            if str(n["node_id"]) not in chosen_ids and not _same_entry_collision(n)
+        ]
+        if not remaining:
+            if any(str(n["node_id"]) not in chosen_ids and _same_entry_collision(n) for n in eligible):
+                collision_seen = True
+            break
+        picked = choose_pair(remaining)[0]
+        pid = str(picked["node_id"])
+        chosen.append(picked)
+        chosen_ids.add(pid)
+        chosen_ind_keys.add(tuple(picked["independence"]))
+        seat_reasons.append({
+            "node_id": pid,
+            "action": "selected",
+            "reason": "pool_substitute_for_unavailable_seat",
+            "live_model": picked.get("model"),
+        })
+
+    host_ok = bool(host) and not host.get("worked") and not host.get("author") and str(host.get("id") or "") not in excluded
+    host_key = host.get("independence") if host else None
+    host_can_fill = len(chosen) == 1 and host_ok and host_key not in chosen_ind_keys
+
+    resume_meta: Dict[str, Any] = {
+        "resume_generation": resume_gen,
+        "preserved_seats": preserved_ids,
+        "selected_seats": [str(n["node_id"]) for n in chosen],
+        "seat_reasons": seat_reasons,
+        "explicit_substitutes": explicit_substitutes,
+        "ranking_bypassed_for_preserved": True,
+    }
+    if len(chosen) >= target_seats:
+        return {"route": "run", "reviewers": chosen[:target_seats], "host": False,
+                "label": None, "message": "", "resume_selection": resume_meta}
+    if host_can_fill:
+        resume_meta["seat_reasons"].append({"node_id": str(host.get("id") or "host"), "action": "selected", "reason": "host_backfill"})
+        return {"route": "run", "reviewers": chosen, "host": True,
+                "label": None, "message": "", "resume_selection": resume_meta}
+    if collision_seen and len(chosen) < target_seats:
+        return {"route": "blocked", "reviewers": chosen[:1], "host": False,
+                "label": None, "message": SAME_ENTRY, "resume_selection": resume_meta}
+    if host and (host.get("worked") or host.get("author")) and len(chosen) < target_seats:
+        return {"route": "ask_user", "reviewers": chosen, "host": False,
+                "label": None, "message": HOST_WORKED, "resume_selection": resume_meta}
+    if user_chose_host and host_ok and not chosen:
+        return {"route": "host_fallback", "reviewers": [], "host": True,
+                "label": NO_INDEPENDENT, "message": "", "resume_selection": resume_meta}
+    if not review_nodes and not chosen:
+        return {"route": "blocked", "reviewers": [], "host": False,
+                "label": None, "message": SHORTAGE, "resume_selection": resume_meta}
+    return {"route": "ask_user", "reviewers": chosen, "host": False,
+            "label": None, "message": ASK_HOST, "resume_selection": resume_meta}
 
 
 def task_exclude_ids(task: Optional[Dict[str, Any]]) -> List[str]:
@@ -542,8 +878,25 @@ def worker_roster(config: Any, store: Any, task: Any = None) -> Dict[str, Any]:
         user_chose_host = bool(snapshot.get("user_chose_host"))
         # Ranking changes after dispatch cannot rewrite a frozen review plan.
         frozen = snapshot.get('workflow',{})
-        selection_nodes = [n for n in nodes if n['node_id'] in frozen.get('agents',[])] if frozen.get('phase')=='review' else nodes
-        decision = select_reviewers(selection_nodes, exclude_ids=exclude, host=host, user_chose_host=user_chose_host)
+        frozen_workflow_agents = frozen.get('agents', []) if frozen.get('phase') == 'review' else None
+        is_resumed_frozen = bool(
+            task is not None
+            and task.get("freeze_json")
+            and int(task.get("resume_generation") or 0) > 0
+        )
+        if is_resumed_frozen:
+            decision = select_resume_reviewers(
+                store,
+                task,
+                nodes,
+                exclude_ids=exclude,
+                host=host,
+                user_chose_host=user_chose_host,
+                frozen_workflow_agents=frozen_workflow_agents,
+            )
+        else:
+            selection_nodes = [n for n in nodes if n['node_id'] in (frozen_workflow_agents or [])] if frozen_workflow_agents is not None else nodes
+            decision = select_reviewers(selection_nodes, exclude_ids=exclude, host=host, user_chose_host=user_chose_host)
         if decision["route"] == "run" and decision["reviewers"]:
             return {
                 "mode": "pool",
@@ -554,6 +907,7 @@ def worker_roster(config: Any, store: Any, task: Any = None) -> Dict[str, Any]:
                 "host": bool(decision.get("host")),
                 "label": decision.get("label"),
                 "decision": decision,
+                **({"resume_selection": decision["resume_selection"]} if decision.get("resume_selection") else {}),
             }
         if decision["route"] == "host_fallback":
             return {"mode": "awaiting_host", "agents": [], "message": "",

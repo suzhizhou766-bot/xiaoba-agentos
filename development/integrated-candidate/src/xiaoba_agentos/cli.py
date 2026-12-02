@@ -604,12 +604,30 @@ def _runtime_manifest_fingerprint(project_dir: Path) -> Optional[str]:
 
 
 def _write_worker_state(config: AppConfig, store: EventStore) -> Dict[str, Any]:
+    if hasattr(config, "identity_snapshot") and callable(config.identity_snapshot):
+        identity = config.identity_snapshot(database_path=store.path)
+    else:
+        from .config import file_identity
+
+        cfg_path = getattr(config, "config_path", None)
+        identity = {
+            "config_path": str(Path(cfg_path).resolve()) if cfg_path else None,
+            "config_sha256": getattr(config, "config_sha256", None),
+            "database_path": str(Path(store.path).resolve()),
+            "database_identity": file_identity(store.path),
+            "process_generation": getattr(config, "process_generation", None),
+        }
     state = {
         "pid": os.getpid(),
         "started_at": time.time(),
         "code_fingerprint": _code_fingerprint(config.project_dir),
         "manifest_fingerprint": _manifest_fingerprint(config.project_dir),
         "database_schema_version": store.schema_status().get("current_version"),
+        "config_path": identity["config_path"],
+        "config_sha256": identity["config_sha256"],
+        "database_path": identity["database_path"],
+        "database_identity": identity["database_identity"],
+        "process_generation": identity["process_generation"],
     }
     target = config.runtime_dir / "worker-state.json"
     temporary = config.runtime_dir / f"worker-state.{os.getpid()}.tmp"
