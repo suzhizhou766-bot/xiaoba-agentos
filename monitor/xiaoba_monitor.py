@@ -27,6 +27,7 @@ from pathlib import Path
 
 from monitor_core import VERSION, config as cfg, logs
 from monitor_core import lifecycle
+from monitor_core.modules.atlas import AtlasModule
 from monitor_core.modules.backends import BackendsModule
 from monitor_core.modules.director import DirectorModule
 from monitor_core.modules.frozen import FrozenModule
@@ -47,7 +48,7 @@ SUPERVISOR_UNKNOWN = lifecycle.KIND_UNKNOWN
 SUPERVISOR_STALE = lifecycle.KIND_STALE
 
 # 模块注册表：顺序即启动顺序。
-MODULES = [SystemModule, ReviewModule, FrozenModule, OverviewModule, DirectorModule, LocalToolsModule, StageModule, KeyPoolModule, BackendsModule, TaskCardsModule]
+MODULES = [SystemModule, ReviewModule, FrozenModule, OverviewModule, DirectorModule, LocalToolsModule, StageModule, AtlasModule, KeyPoolModule, BackendsModule, TaskCardsModule]
 
 ROOT = Path(__file__).resolve().parent
 RUN_DIR = ROOT / "run"

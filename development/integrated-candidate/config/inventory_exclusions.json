@@ -41,6 +41,16 @@
       "scope_description": "由 ~/.dsh/storages/schedule.json 中活动定时任务（每周日 03:30）直接调用的本地 DSH 清理脚本目录，不等同于 AgentOS 模块。",
       "decision_source": "2026-11-30 v1.6.24 发版盘点用户裁决",
       "reason": "存在现役 DSH 活动定时任务依赖，用户裁决原位保留在 工具/dsh启动清理，不随 AgentOS 纳入四处模块登记。"
+    },
+    {
+      "id": "小八动效与视觉图鉴库",
+      "name": "小八动效与视觉图鉴库",
+      "target_path": "工具/小八动效与视觉图鉴库",
+      "kind": "tool",
+      "scope": "monitor_embedded_static_asset",
+      "scope_description": "已并入小八监看中心（8799 /atlas/）的本地离线动效与视觉图鉴静态前端资源库，随监看中心 AtlasModule 同源托管并保持原位独立可迭代。",
+      "decision_source": "2026-12-04 v1.6.26 用户明确指令并入监看中心",
+      "reason": "已作为监看中心内置视图「动效图鉴」由 AtlasModule 直接托管，原位保留作为静态前端资源目录，不重复包装为 AgentOS 命令行技能。"
     }
   ]
 }

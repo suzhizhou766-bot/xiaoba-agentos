@@ -811,7 +811,7 @@ class InventoryUnregisteredTest(unittest.TestCase):
             excl_data = json.loads(repo_excl.read_text(encoding="utf-8"))
             excl_ids = {item["id"] for item in excl_data["exclusions"]}
             self.assertNotIn("minimax-h3-video-director", excl_ids)
-            self.assertEqual({"大羽复刻", "每日台账索引总目录", "dsh-purge", "dsh启动清理"}, excl_ids)
+            self.assertEqual({"大羽复刻", "每日台账索引总目录", "dsh-purge", "dsh启动清理", "小八动效与视觉图鉴库"}, excl_ids)
             for pending_skill in (
                 "davinci-resolve", "xiaoba-monitor", "xiaoba-governance",
                 "media-services", "motion-explainer", "origincut",

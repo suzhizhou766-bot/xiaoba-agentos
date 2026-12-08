@@ -503,6 +503,18 @@
       "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
       "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
       "file_disposition": "基于已上线v1.6.24；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.26",
+      "release_date": "2026-12-04",
+      "status": "candidate",
+      "summary": "小八动效与视觉图鉴库正式并入小八监看中心（8799，基于已上线 v1.6.25 基线 1178bbb）：① 新增 monitor/monitor_core/modules/atlas.py（AtlasModule），纯静态同源托管 私人助理/工具/小八动效与视觉图鉴库 于 /atlas/，零额外进程与端口、免重启实时读盘、严格本地 CSP（default-src 'none'，script-src 仅允许同源 /atlas/，无内联脚本与外链）、拦截路径穿越与隐藏文件并上报健康状态；② monitor_core/config.py 默认配置新增 atlas.dir（../小八动效与视觉图鉴库），xiaoba_monitor.py 注册 AtlasModule，monitor_core/modules/system.py 主页面 CSP frame-src 放行同源 /atlas/；③ xiaoba-monitor.html 与 monitor-review-center.js 新增「动效图鉴」标签页（#atlas），内嵌 /atlas/?embedded=1 透明透底融合监看中心海洋液态玻璃背景、自动同步主页面深海/浅海主题与指针追光、提供重新载入与单独窗口打开并接入 /api/health 模块健康状态；④ 包外受管 UI 清单由 15 项扩充至 17 项（新增 monitor_atlas.py 与 xiaoba_monitor.py，同步更新 monitor_config.py、monitor_system.py、xiaoba-monitor.html、monitor-review-center.js 共 6 项），并将 工具/小八动效与视觉图鉴库 登记进 inventory_exclusions.json。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.25。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.25；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
     }
   ]
 }

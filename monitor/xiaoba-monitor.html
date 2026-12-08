@@ -1118,6 +1118,7 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
     <button class="tab" type="button" role="tab" id="tabReview" data-view="review" aria-selected="false" aria-controls="viewReview">裁决中心 <span class="badge" id="tabBadge" hidden>0</span></button>
     <button class="tab" type="button" role="tab" id="tabDirector" data-view="director" aria-selected="false" aria-controls="viewDirector">导演台</button>
     <button class="tab" type="button" role="tab" id="tabStage" data-view="stage" aria-selected="false" aria-controls="viewStage">3D 导演台</button>
+    <button class="tab" type="button" role="tab" id="tabAtlas" data-view="atlas" aria-selected="false" aria-controls="viewAtlas">动效图鉴</button>
     <button class="tab" type="button" role="tab" id="tabKeypool" data-view="keypool" aria-selected="false" aria-controls="viewKeypool">Key 池</button>
     <button class="tab" type="button" role="tab" id="tabTaskcards" data-view="taskcards" aria-selected="false" aria-controls="viewTaskcards">任务卡 <span class="badge" id="tcBadge" hidden>0</span></button>
   </nav>
@@ -1394,6 +1395,16 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
       <a class="btn" id="stageOpen" href="#" target="_blank" rel="noopener">单独窗口打开</a>
     </section>
     <section class="panel dir-frame stage-frame"><iframe id="stageFrame" title="小八 3D 导演台" allow="clipboard-read; clipboard-write; fullscreen"></iframe></section>
+  </div>
+
+  <div class="view" id="viewAtlas" role="tabpanel" aria-labelledby="tabAtlas" hidden>
+    <section class="panel dir-bar">
+      <h2>小八动效与视觉图鉴库</h2><span class="foot" id="atlasNote">264 条全汉化开源动效 · 12 项小八自有审美 · 参数手调与导演交接包 · 数据存本机</span>
+      <div class="spacer"></div>
+      <button class="btn" type="button" id="atlasReload">重新载入</button>
+      <a class="btn" id="atlasOpen" href="#" target="_blank" rel="noopener">单独窗口打开</a>
+    </section>
+    <section class="panel dir-frame stage-frame"><iframe id="atlasFrame" title="小八动效与视觉图鉴库" allow="clipboard-read; clipboard-write; fullscreen"></iframe></section>
   </div>
 
   <div class="view" id="viewTaskcards" role="tabpanel" aria-labelledby="tabTaskcards" hidden>
@@ -2177,6 +2188,44 @@ new MutationObserver(renderAll).observe(document.documentElement,{attributes:tru
   Tabs.onChange(name=>{ if(name==="stage") load(false); });
   if(Tabs.current==="stage") load(false);
 })();
+
+/* 动效图鉴标签：小八动效与视觉图鉴库已并入监看中心（经 /atlas/ 提供）。
+   嵌入模式 ?embedded=1 自动透明透出底层海景，并跟随主页面深海/浅海主题同步切换。 */
+(() => {
+  const frame=$("atlasFrame"), hosted=document.documentElement.dataset.hosted==="1";
+  const baseUrl = new URL("atlas/", location.href).href;
+  let loaded=false;
+  function currentTheme(){
+    const t = document.documentElement.dataset.theme;
+    if(t==="light" || t==="dark") return t;
+    return matchMedia("(prefers-color-scheme:light)").matches ? "light" : "dark";
+  }
+  function syncTheme(){
+    if(!loaded || !frame.contentWindow) return;
+    try{ frame.contentWindow.postMessage({theme: currentTheme()}, location.origin); }catch(e){}
+  }
+  function load(force){
+    if(!hosted){ $("atlasNote").textContent="需要本机监看服务：请从 http://127.0.0.1:8799/ 打开本页。"; return; }
+    if(loaded && !force){ syncTheme(); return; }
+    loaded=true;
+    frame.src = baseUrl + "?embedded=1" + (force ? "&t=" + Date.now() : "");
+  }
+  frame.addEventListener("load", () => {
+    syncTheme();
+    try{
+      const win = frame.contentWindow;
+      win.addEventListener("pointermove", e => {
+        const r = frame.getBoundingClientRect();
+        window.dispatchEvent(new PointerEvent("pointermove", {clientX: e.clientX + r.left, clientY: e.clientY + r.top, pointerType: e.pointerType}));
+      }, {passive: true});
+    }catch(e){}
+  });
+  new MutationObserver(syncTheme).observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
+  if(hosted) $("atlasOpen").href = baseUrl;
+  $("atlasReload").addEventListener("click", () => load(true));
+  Tabs.onChange(name => { if(name==="atlas") load(false); });
+  if(Tabs.current==="atlas") load(false);
+})();
 </script>
 
 <script>
@@ -2185,7 +2234,7 @@ new MutationObserver(renderAll).observe(document.documentElement,{attributes:tru
    ========================================================= */
 (() => {
   if(document.documentElement.dataset.hosted!=="1") return;
-  const tabs = {overview:$("tabOverview"), review:$("tabReview"), director:$("tabDirector"), stage:$("tabStage"), keypool:$("tabKeypool")};
+  const tabs = {overview:$("tabOverview"), review:$("tabReview"), director:$("tabDirector"), stage:$("tabStage"), atlas:$("tabAtlas"), keypool:$("tabKeypool"), taskcards:$("tabTaskcards")};
   async function poll(){
     if(document.hidden) return;
     try{

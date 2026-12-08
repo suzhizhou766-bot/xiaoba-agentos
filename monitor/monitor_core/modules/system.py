@@ -24,6 +24,7 @@ class SystemModule(Module):
         own = "http://127.0.0.1:%d/" % ctx.port
         stage = "http://127.0.0.1:%d/stage/" % ctx.port
         director = "http://127.0.0.1:%d/director/" % ctx.port
+        atlas = "http://127.0.0.1:%d/atlas/" % ctx.port
         pool_scripts = " ".join(own + path for path in (
             "agent-pool.js", "agent-pool-native.js", "open-review-native.js", *_PAGE_SCRIPTS))
         pool_style = own + "agent-pool.css"
@@ -32,8 +33,8 @@ class SystemModule(Module):
             "style-src 'unsafe-inline' https://fonts.googleapis.com %s; "
             "img-src %s %s data: blob:; font-src %s https://fonts.gstatic.com data:; "
             "connect-src %s ws://127.0.0.1:%d/ https://fonts.googleapis.com https://fonts.gstatic.com data: blob:; "
-            "frame-src %s %s; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
-            % (stage, pool_scripts, pool_style, own, stage, own, own, ctx.port, director, stage)
+            "frame-src %s %s %s; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+            % (stage, pool_scripts, pool_style, own, stage, own, own, ctx.port, director, stage, atlas)
         )
 
     def _revision(self):

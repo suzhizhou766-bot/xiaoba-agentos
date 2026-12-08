@@ -13,6 +13,7 @@ import tempfile
 ASSETS = Path(__file__).with_name("review_ui_assets")
 TARGETS = {
     "agentos_config.py": ("assistant", "工具/小八监看/monitor_core/agentos_config.py"),
+    "monitor_atlas.py": ("assistant", "工具/小八监看/monitor_core/modules/atlas.py"),
     "monitor_config.py": ("assistant", "工具/小八监看/monitor_core/config.py"),
     "monitor_overview.py": ("assistant", "工具/小八监看/monitor_core/modules/overview.py"),
     "monitor_review.py": ("assistant", "工具/小八监看/monitor_core/modules/review.py"),
@@ -25,6 +26,7 @@ TARGETS = {
     "review_action.py": ("project", "integrations/review-center/review_action.py"),
     "server.py": ("project", "integrations/review-center/server.py"),
     "xiaoba-monitor.html": ("assistant", "工具/小八监看/xiaoba-monitor.html"),
+    "xiaoba_monitor.py": ("assistant", "工具/小八监看/xiaoba_monitor.py"),
     "monitor-keypool.js": ("assistant", "工具/小八监看/monitor-keypool.js"),
     "monitor-review-center.js": ("assistant", "工具/小八监看/monitor-review-center.js"),
 }
@@ -32,6 +34,7 @@ TARGETS = {
 # review_ui_assets/ automatically during release packaging).
 MONITOR_ASSET_SOURCES = {
     "agentos_config.py": "monitor_core/agentos_config.py",
+    "monitor_atlas.py": "monitor_core/modules/atlas.py",
     "monitor_config.py": "monitor_core/config.py",
     "monitor_overview.py": "monitor_core/modules/overview.py",
     "monitor_review.py": "monitor_core/modules/review.py",
@@ -41,6 +44,7 @@ MONITOR_ASSET_SOURCES = {
     "monitor_taskcards_routes.py": "monitor_core/modules/taskcards.py",
     "monitor_web.py": "monitor_core/web.py",
     "xiaoba-monitor.html": "xiaoba-monitor.html",
+    "xiaoba_monitor.py": "xiaoba_monitor.py",
     "monitor-keypool.js": "monitor-keypool.js",
     "monitor-review-center.js": "monitor-review-center.js",
 }

@@ -3,7 +3,7 @@
    裁决逻辑沿用本机裁决中心：这里只负责展示、起草与提交确认。
    ========================================================= */
 const Tabs = (() => {
-  const views = {overview:$("viewOverview"), review:$("viewReview"), director:$("viewDirector"), stage:$("viewStage"), keypool:$("viewKeypool"), taskcards:$("viewTaskcards")};
+  const views = {overview:$("viewOverview"), review:$("viewReview"), director:$("viewDirector"), stage:$("viewStage"), atlas:$("viewAtlas"), keypool:$("viewKeypool"), taskcards:$("viewTaskcards")};
   const listeners = [];
   let current = "overview";
   function show(name, push=true){

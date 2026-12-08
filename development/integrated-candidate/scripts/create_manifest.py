@@ -67,6 +67,7 @@ def _resolve_monitor_source(repo_dir: Path) -> tuple[Path, tuple[Path, ...]]:
 # review_ui_assets/ automatically by create_manifest & build_release.
 _MONITOR_UI_PROJECTIONS: tuple[tuple[str, str], ...] = (
     ("monitor_core/agentos_config.py", "src/xiaoba_agentos/review_ui_assets/agentos_config.py"),
+    ("monitor_core/modules/atlas.py", "src/xiaoba_agentos/review_ui_assets/monitor_atlas.py"),
     ("monitor_core/config.py", "src/xiaoba_agentos/review_ui_assets/monitor_config.py"),
     ("monitor_core/modules/overview.py", "src/xiaoba_agentos/review_ui_assets/monitor_overview.py"),
     ("monitor_core/modules/review.py", "src/xiaoba_agentos/review_ui_assets/monitor_review.py"),
@@ -76,6 +77,7 @@ _MONITOR_UI_PROJECTIONS: tuple[tuple[str, str], ...] = (
     ("monitor_core/modules/taskcards.py", "src/xiaoba_agentos/review_ui_assets/monitor_taskcards_routes.py"),
     ("monitor_core/web.py", "src/xiaoba_agentos/review_ui_assets/monitor_web.py"),
     ("xiaoba-monitor.html", "src/xiaoba_agentos/review_ui_assets/xiaoba-monitor.html"),
+    ("xiaoba_monitor.py", "src/xiaoba_agentos/review_ui_assets/xiaoba_monitor.py"),
     ("monitor-keypool.js", "src/xiaoba_agentos/review_ui_assets/monitor-keypool.js"),
     ("monitor-review-center.js", "src/xiaoba_agentos/review_ui_assets/monitor-review-center.js"),
 )
