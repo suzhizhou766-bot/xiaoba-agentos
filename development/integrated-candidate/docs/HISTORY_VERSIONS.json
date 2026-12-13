@@ -515,6 +515,18 @@
       "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
       "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
       "file_disposition": "基于已上线v1.6.25；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.27",
+      "release_date": "2026-12-10",
+      "status": "candidate",
+      "summary": "三项日常链路与审查体验升级（基于已上线 v1.6.26 基线 64284ef）：① 建议命中账、执行者核对回执与中文否定词召回过滤（advice_ledger.py、pending_matching.py、bridge.py、cli.py、cli_groups/{daily_ops,memory_ops,parser_spec}.py、delivery.py、docs/EXPERIENCE_LOOP.md）：沿既有 events 事件链登记 memory.advice_hit_recorded 与 memory.advice_disposition_recorded，提供 memory-advice-record 与只读 memory-advice-view 并在 show、task-delivery-view、receipt-log 挂载 advice_dispositions；排除同一小句内明确中文偏好否定词并记入 negated_keywords；严格按命中路由/任务分域与审查隔离，恒标 counts_as_formal_reuse=false、normal_retrieval=false，绝不改写候选状态或替代人工裁决；② 监看中心总览今日运行台账真实字段与正式复用排名空态/异常态分离（monitor/monitor_core/modules/overview.py、monitor/xiaoba-monitor.html）：今日运行台账改为五列表格区分任务、真实结果、执行者（缺失写未记录执行者）、完成时间（缺完成证据写未记录，不用更新时间或作者补位）与尝试次数单列；正式复用排名显式输出 state（ok/empty/degraded/error）区分空态与读取/校验异常，断连清空 State.ops；包外受管 UI 清单保持 17 项，仅 monitor_overview.py 与 xiaoba-monitor.html 两项从 v1.6.26 升级（归档 review-ui-v1.6.26.json）；③ 双审材料按阶段「下一步由谁处理」、原卡操作授权与旧哈希阻断（development/review-ingress/xiaoba_review/review_store.py、native-center.js）：decision_materials() 同只读连接复用 trial_summary() 投影权威 validation 字段（异常 fail-closed 降级 available=false），前端精确区分待初审、待关联/待启动、验证中、已暂停、待用户确认依据、待补材料、待应用验收证据、验证受阻与可终审状态，以 candidate_action 为唯一原卡操作授权，旧版本材料阻断触发新版裁决。数据库结构版本保持 schema 7，不新增表、列、索引或切换步骤；前置源码清单哈希绑定已上线 v1.6.26。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.26；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
     }
   ]
 }

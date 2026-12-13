@@ -225,7 +225,8 @@ class Monitor:
                     "metrics": {}, "nodes": [], "links": [], "agents": [], "events": [], "eventsMode": "replace",
                     "reviewQueue": {"online": False, "pending": 0, "items": []},
                     "ops": {"available": False, "schema": OPS_SCHEMA_VERSION,
-                            **{key: dict(unavailable) for key in ("todayLedger", "weeklyScores", "permanentRanking", "b19")},
+                            **{key: dict(unavailable) for key in ("todayLedger", "weeklyScores", "b19")},
+                            "permanentRanking": {**unavailable, "state": "error"},
                             "poolNodes": {"available": False, "nodes": [], "enabled": 0, "healthy": 0,
                                           "problems": [self.config_error]}},
                     "nodeHealth": {"available": False, "source": "unavailable", "ready": None, "enabled": None}}
@@ -274,7 +275,7 @@ class Monitor:
         ops = {"available": False, "schema": OPS_SCHEMA_VERSION,
                "todayLedger": {"available": False, "items": [], "problems": ["数据库不可读"]},
                "weeklyScores": {"available": False, "week_start": None, "items": [], "problems": ["数据库不可读"]},
-               "permanentRanking": {"available": False, "items": [], "problems": ["数据库不可读"]},
+               "permanentRanking": {"available": False, "state": "error", "items": [], "problems": ["数据库不可读"]},
                "b19": {"available": False, "items": [], "problems": ["数据库不可读"]},
                "poolNodes": {"available": False, "nodes": [], "healthy": 0, "enabled": 0, "problems": ["数据库不可读"]}}
         try:
@@ -553,6 +554,23 @@ def fmt_dur(s):
 # ---------------------------------------------------------------------------
 SHANGHAI_ZONE = datetime.timezone(datetime.timedelta(hours=8))
 OPS_SCHEMA_VERSION = 1
+UNRECORDED_EXECUTOR = "未记录执行者"
+UNRECORDED_TIME = "未记录"
+LEDGER_RESULT_LABELS = {
+    "completed": "已完成",
+    "failed": "失败",
+    "abandoned": "已放弃",
+    "cancelled": "已取消",
+    "frozen_paused": "已冻结",
+    "resume_ready": "已冻结",
+    "frozen": "已冻结",
+    "constraint_hold": "暂挂待核对",
+    "running": "运行中",
+    "pending": "排队中",
+    "queued": "排队中",
+    "retry": "等待重试",
+    "retired": "已退役",
+}
 
 
 def _week_start(day):
@@ -566,8 +584,85 @@ def _op_available(items, problems, available=True):
     return {"available": available, "items": items, "problems": problems}
 
 
+def _ranking_result(items, problems, available=True, state=None):
+    """正式复用排名统一结构：显式区分空态（empty）、正常（ok）与异常（degraded / error）。"""
+    cleaned = [str(p) for p in (problems or []) if str(p).strip()]
+    if not available:
+        if not cleaned:
+            cleaned = ["正式复用分账本不可用"]
+        resolved_state = "error"
+    elif state in ("ok", "empty", "degraded", "error"):
+        resolved_state = state
+    elif cleaned:
+        resolved_state = "degraded" if items else "error"
+    else:
+        resolved_state = "ok" if items else "empty"
+    return {"available": available, "state": resolved_state, "items": items, "problems": cleaned}
+
+
+def _ts_shanghai(val):
+    """按 Asia/Shanghai 格式化 Unix 秒时间戳；非空文本原样保留，空值或无效数返回 None。"""
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and _finite_number(val):
+        try:
+            return datetime.datetime.fromtimestamp(val, SHANGHAI_ZONE).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(val, str):
+        text = val.strip()
+        return text or None
+    return None
+
+
+def _int_or_none(val):
+    if type(val) is int:
+        return val
+    if type(val) is float and _finite_number(val) and val.is_integer():
+        return int(val)
+    return None
+
+
+def _load_pool_node_names(con, problems):
+    """从 ri_sources 只读解析动态池节点 ID → 展示名称，便于台账展示真实执行者。"""
+    if not exists_table(con, "ri_sources"):
+        return {}
+    names = {}
+    try:
+        for row in con.execute("SELECT id, data FROM ri_sources"):
+            try:
+                source = json.loads(row[1])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(source, dict) and isinstance(source.get("node"), dict):
+                name = str(source["node"].get("name") or "").strip()
+                if name:
+                    names[str(row[0])] = name[:60]
+    except sqlite3.Error as exc:
+        problems.append("执行者节点名读取跳过：" + type(exc).__name__)
+    return names
+
+
+def _resolve_executor_name(raw, node_names):
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    return node_names.get(text) or AGENT_LABEL.get(text) or text
+
+
+def _unique_names(raw_list, node_names):
+    seen = set()
+    out = []
+    for raw in raw_list:
+        resolved = _resolve_executor_name(raw, node_names)
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
 def today_ledger(con, day=None, limit=200):
-    """今日台账：今天的任务、执行者、进度。只读 tasks + agent_runs。
+    """今日台账：真实结果、执行者（缺失写未记录执行者）、完成时间（缺完成证据写未记录）、尝试次数单列。只读。
 
     available=False 表示读不到（表/列缺失或查询失败），与“今天 0 个任务”严格区分。
     """
@@ -581,45 +676,230 @@ def today_ledger(con, day=None, limit=200):
         t_title = pick(tcols, "title", "summary", "prompt")
         t_status = pick(tcols, "status")
         t_created = pick(tcols, "created_at", "submitted_at")
-        t_attempts = pick(tcols, "attempts")
-        t_max = pick(tcols, "max_attempts")
+        t_attempts = "attempts" if "attempts" in tcols else None
+        t_max = "max_attempts" if "max_attempts" in tcols else None
+        t_completed = "completed_at" if "completed_at" in tcols else ("finished_at" if "finished_at" in tcols else None)
+        t_mode = "execution_mode" if "execution_mode" in tcols else None
+        t_snapshot = "execution_snapshot_json" if "execution_snapshot_json" in tcols else None
+        t_provenance = "provenance_json" if "provenance_json" in tcols else None
+        t_error = "last_error" if "last_error" in tcols else None
         if not (t_id and t_status and t_created):
             return _op_available([], ["tasks 缺少台账所需列"], available=False)
         day_start = datetime.datetime.combine(datetime.date.fromisoformat(day), datetime.time.min, tzinfo=SHANGHAI_ZONE).timestamp()
         day_end = day_start + 86400
+        selected_cols = list(dict.fromkeys(
+            c for c in (t_id, t_title, t_status, t_created, t_attempts, t_max,
+                        t_completed, t_mode, t_snapshot, t_provenance, t_error) if c
+        ))
         cursor = con.execute(
             "SELECT %s FROM tasks WHERE (typeof(%s) IN ('real','integer') AND %s>=? AND %s<?) "
             "OR %s LIKE ? ORDER BY %s DESC LIMIT ?" % (
-                ", ".join(c for c in {t_id, t_title, t_status, t_created, t_attempts, t_max} if c),
+                ", ".join(selected_cols),
                 t_created, t_created, t_created, t_created, t_created),
             (day_start, day_end, day + "%", limit))
         cols = [d[0] for d in cursor.description]
         rows = cursor.fetchall()
-        acols = [r[1] for r in con.execute("PRAGMA table_info(agent_runs)")]
-        a_name = pick(acols, "agent_name", "agent")
-        a_task = pick(acols, "task_id")
-        a_status = pick(acols, "status")
-        executors = {}
-        if a_name and a_task:
-            try:
-                where = "status='running'" if a_status else "1=0"
-                for r in con.execute("SELECT %s,%s FROM agent_runs WHERE %s" % (a_task, a_name, where)):
-                    executors.setdefault(str(r[0]), []).append(str(r[1]))
-            except sqlite3.Error as exc:
-                problems.append("执行者读取跳过：" + type(exc).__name__)
+        if not rows:
+            return _op_available([], problems)
+
+        task_dicts = [dict(zip(cols, r)) for r in rows]
+        task_ids = [str(d.get(t_id)) for d in task_dicts]
+        placeholders = ",".join("?" * len(task_ids))
+        node_names = _load_pool_node_names(con, problems)
+
+        run_executors = {}
+        if exists_table(con, "agent_runs"):
+            acols = [r[1] for r in con.execute("PRAGMA table_info(agent_runs)")]
+            a_name = pick(acols, "agent_name", "agent")
+            a_task = pick(acols, "task_id")
+            a_created = pick(acols, "created_at", "started_at")
+            if a_name and a_task:
+                try:
+                    order = ("%s ASC, rowid ASC" % a_created) if a_created else "rowid ASC"
+                    for r in con.execute(
+                        "SELECT %s,%s FROM agent_runs WHERE %s IN (%s) ORDER BY %s" % (
+                            a_task, a_name, a_task, placeholders, order),
+                        task_ids,
+                    ):
+                        run_executors.setdefault(str(r[0]), []).append(r[1])
+                except sqlite3.Error as exc:
+                    problems.append("执行者读取跳过：" + type(exc).__name__)
+
+        completed_event_at = {}
+        completed_result_sha = {}
+        terminal_event = {}
+        authored_events = {}
+        participant_executors = {}
+        event_executors = {}
+        if exists_table(con, "events"):
+            ecols = set(r[1] for r in con.execute("PRAGMA table_info(events)"))
+            if {"task_id", "event_type", "created_at", "payload_json"} <= ecols:
+                order = "sequence ASC" if "sequence" in ecols else "rowid ASC"
+                try:
+                    ev_types = (
+                        "task.completed", "task.failed", "task.abandoned", "task.cancelled",
+                        "task.participant_recorded", "memory.candidate_authored",
+                        "agent.started", "agent.finished",
+                    )
+                    ev_placeholders = ",".join("?" * len(ev_types))
+                    for r in con.execute(
+                        "SELECT task_id, event_type, created_at, payload_json FROM events "
+                        "WHERE task_id IN (%s) AND event_type IN (%s) ORDER BY %s" % (
+                            placeholders, ev_placeholders, order),
+                        (*task_ids, *ev_types),
+                    ):
+                        etid, etype, eat, eraw = str(r[0]), str(r[1]), r[2], r[3]
+                        payload = None
+                        if eraw is not None:
+                            try:
+                                parsed = json.loads(eraw)
+                                if isinstance(parsed, dict):
+                                    payload = parsed
+                            except (ValueError, TypeError):
+                                payload = None
+                        if etype == "task.completed":
+                            completed_event_at[etid] = eat
+                            terminal_event[etid] = etype
+                            if payload and isinstance(payload.get("result_sha256"), str) and payload["result_sha256"].strip():
+                                completed_result_sha[etid] = payload["result_sha256"].strip()
+                        elif etype in ("task.failed", "task.abandoned", "task.cancelled"):
+                            terminal_event[etid] = etype
+                        elif payload is not None:
+                            if etype == "task.participant_recorded":
+                                # 仅采纳明确 role='executor' 的参与事件，绝不把 author/collaborator 混成执行者
+                                if payload.get("role") == "executor" and isinstance(payload.get("actor_id"), str) and payload["actor_id"].strip():
+                                    participant_executors.setdefault(etid, []).append(payload["actor_id"].strip())
+                            elif etype == "memory.candidate_authored":
+                                authored_events[etid] = payload
+                            elif etype in ("agent.started", "agent.finished"):
+                                agent_val = payload.get("agent") or payload.get("agent_name")
+                                if isinstance(agent_val, str) and agent_val.strip():
+                                    event_executors.setdefault(etid, []).append(agent_val.strip())
+                except sqlite3.Error as exc:
+                    problems.append("事件台账读取跳过：" + type(exc).__name__)
+
+        pending_holds = set()
+        if exists_table(con, "constraint_holds"):
+            ccols = set(r[1] for r in con.execute("PRAGMA table_info(constraint_holds)"))
+            if {"task_id", "status"} <= ccols:
+                try:
+                    for r in con.execute(
+                        "SELECT task_id FROM constraint_holds WHERE status='pending' AND task_id IN (%s)" % placeholders,
+                        task_ids,
+                    ):
+                        pending_holds.add(str(r[0]))
+                except sqlite3.Error as exc:
+                    problems.append("暂挂状态读取跳过：" + type(exc).__name__)
+
         ledger = []
-        for r in rows:
-            d = dict(zip(cols, r))
+        for d in task_dicts:
             tid = str(d.get(t_id))
+            raw_status = str(d.get(t_status) or "").strip()
+            last_error = str(d.get(t_error) or "").strip() if t_error else ""
+            exec_mode = str(d.get(t_mode) or "").strip() if t_mode else ""
+            prov = None
+            if t_provenance and d.get(t_provenance):
+                try:
+                    parsed_prov = json.loads(d.get(t_provenance))
+                    if isinstance(parsed_prov, dict):
+                        prov = parsed_prov
+                except (ValueError, TypeError):
+                    pass
+            prov_status = prov.get("status") if prov else None
+            prov_kind = prov.get("kind") if prov else None
+
+            term_ev = terminal_event.get(tid)
+            if raw_status == "completed":
+                result_status = "constraint_hold" if (tid in pending_holds or prov_status == "constraint_hold") else "completed"
+            elif raw_status == "failed":
+                if term_ev == "task.abandoned" or (not term_ev and last_error.startswith("用户放弃")):
+                    result_status = "abandoned"
+                elif term_ev == "task.cancelled" or (not term_ev and last_error.startswith("用户取消")):
+                    result_status = "cancelled"
+                else:
+                    result_status = "failed"
+            elif raw_status in ("frozen_paused", "resume_ready", "frozen"):
+                result_status = "frozen_paused"
+            elif raw_status in ("pending", "queued"):
+                result_status = "pending"
+            elif raw_status:
+                result_status = raw_status
+            else:
+                result_status = "unknown"
+            result_label = LEDGER_RESULT_LABELS.get(result_status) or (raw_status if raw_status else "状态缺失")
+
+            # 执行者仅取真实执行证据：agent_runs -> role='executor' 参与事件 -> agent.started/finished 事件。
+            # 一般候选作者不等同于执行者；仅当 host_authored 直写任务同时具备 session_model_direct、
+            # task.completed 与 external_agents_called=False 的 memory.candidate_authored 业务事件且无冲突时，
+            # 才可证明作者即本次唯一直接执行者。
+            exec_list = _unique_names(run_executors.get(tid, []), node_names)
+            if not exec_list and tid in participant_executors:
+                exec_list = _unique_names(participant_executors[tid], node_names)
+            if not exec_list and tid in event_executors:
+                exec_list = _unique_names(event_executors[tid], node_names)
+            if (not exec_list and result_status == "completed"
+                    and exec_mode == "host_authored"
+                    and prov_kind == "session_model_direct"
+                    and tid in completed_event_at
+                    and tid in authored_events):
+                authored = authored_events[tid]
+                authored_actor = authored.get("author")
+                body_sha = authored.get("body_sha256")
+                result_sha = completed_result_sha.get(tid)
+                sha_bound = (body_sha is None) or (isinstance(body_sha, str) and bool(result_sha) and body_sha.strip() == result_sha)
+                snap_conflict = False
+                if t_snapshot and d.get(t_snapshot):
+                    try:
+                        snap = json.loads(d.get(t_snapshot))
+                        snap_author = snap.get("author") if isinstance(snap, dict) else None
+                        if isinstance(snap_author, str) and snap_author.strip() and isinstance(authored_actor, str):
+                            snap_conflict = snap_author.strip() != authored_actor.strip()
+                    except (ValueError, TypeError):
+                        snap_conflict = True
+                if (authored.get("external_agents_called") is False
+                        and isinstance(authored_actor, str) and authored_actor.strip()
+                        and sha_bound and not snap_conflict):
+                    exec_list = _unique_names([authored_actor], node_names)
+            executor_text = "、".join(exec_list) if exec_list else UNRECORDED_EXECUTOR
+
+            # 完成时间仅采信明确完成证据（显式 completed_at/finished_at 列或 task.completed 事件）；
+            # 绝不回退到通用 updated_at，避免后续裁决、弃用或改名更新把更新时间误报成完成时间。
+            completed_at = None
+            completed_at_text = "—"
+            if result_status == "completed":
+                raw_completed = None
+                if t_completed and d.get(t_completed) is not None:
+                    raw_completed = d.get(t_completed)
+                elif completed_event_at.get(tid) is not None:
+                    raw_completed = completed_event_at.get(tid)
+                completed_at = _ts_shanghai(raw_completed)
+                completed_at_text = completed_at if completed_at else UNRECORDED_TIME
+
+            attempts_val = _int_or_none(d.get(t_attempts)) if t_attempts else None
+            max_val = _int_or_none(d.get(t_max)) if t_max else None
+            if attempts_val is not None and max_val is not None:
+                attempts_text = "%d/%d" % (attempts_val, max_val)
+            elif attempts_val is not None:
+                attempts_text = str(attempts_val)
+            else:
+                attempts_text = "—"
+
             ledger.append({
                 "task_id": tid[:8],
                 "title": short(d.get(t_title)) if t_title else "",
-                "status": d.get(t_status),
-                "executor": executors.get(tid, []),
-                "attempts": d.get(t_attempts) if t_attempts else None,
-                "max_attempts": d.get(t_max) if t_max else None,
-                "progress": ("%s/%s" % (d.get(t_attempts), d.get(t_max))) if (t_attempts and t_max) else (d.get(t_status) or "—"),
-                "created": ts_text(d.get(t_created)),
+                "status": raw_status or d.get(t_status),
+                "result_status": result_status,
+                "result_label": result_label,
+                "executor": exec_list,
+                "executor_text": executor_text,
+                "completed_at": completed_at,
+                "completed_at_text": completed_at_text,
+                "attempts": attempts_val,
+                "max_attempts": max_val,
+                "attempts_text": attempts_text,
+                "progress": result_label,
+                "created": _ts_shanghai(d.get(t_created)),
+                "error": short(last_error, 80) if (last_error and result_status in ("failed", "frozen_paused", "retry")) else None,
             })
         return _op_available(ledger, problems)
     except sqlite3.Error as exc:
@@ -694,25 +974,30 @@ def weekly_agent_model_scores(con, day=None):
 
 
 def permanent_total_ranking(con):
-    """正式经验永久总分排名，复用发布账本的事件链与逐条绑定校验。只读。"""
+    """正式经验永久总分排名，复用发布账本的事件链与逐条绑定校验，显式区分空态与异常。只读。"""
     try:
         if not exists_table(con, "events"):
-            return _op_available([], ["events 表不可读"], available=False)
+            return _ranking_result([], ["events 表不可读"], available=False)
         from xiaoba_agentos.reuse_scores import snapshot_tx
 
         snapshot = snapshot_tx(con)
+        if (not isinstance(snapshot, dict)
+                or not isinstance(snapshot.get("problems"), list)
+                or not isinstance(snapshot.get("items"), list)):
+            return _ranking_result([], ["永久总分账本返回结构无效"], available=False)
         problems = snapshot["problems"]
-        if not snapshot["available"]:
-            return _op_available([], [p.get("reason", "复用分账本不可用") if isinstance(p, dict) else str(p)
-                                      for p in problems], available=False)
+        if not snapshot.get("available"):
+            reasons = [p.get("reason", "复用分账本不可用") if isinstance(p, dict) else str(p)
+                       for p in problems]
+            return _ranking_result([], reasons or ["复用分账本不可用"], available=False)
         ranking = [{"source_task_id": item["source_task_id"], "score": item["score"], "used": item["used"]}
                    for item in snapshot["items"]]
         ranking.sort(key=lambda x: (-x["score"], -x["used"], x["source_task_id"]))
-        return _op_available(ranking, [str(p) for p in problems])
+        return _ranking_result(ranking, [str(p) for p in problems], available=True)
     except sqlite3.Error as exc:
-        return _op_available([], ["永久总分读取失败：" + type(exc).__name__], available=False)
-    except (ImportError, KeyError, TypeError, ValueError) as exc:
-        return _op_available([], ["永久总分读取失败：" + type(exc).__name__], available=False)
+        return _ranking_result([], ["永久总分读取失败：" + type(exc).__name__], available=False)
+    except (ImportError, KeyError, TypeError, ValueError, AttributeError, RuntimeError) as exc:
+        return _ranking_result([], ["永久总分读取失败：" + type(exc).__name__], available=False)
 
 
 def b19_consecutive_failures(con):

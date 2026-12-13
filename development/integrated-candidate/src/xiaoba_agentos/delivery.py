@@ -187,7 +187,7 @@ def completed_task_tx(conn, task_id, real_task=None, artifact=None, verify_artif
             'completion_event_id': event['event_id'], 'completion_kind': 'direct'}
 
 
-def detail_tx(conn, task_id, artifact=None):
+def detail_tx(conn, task_id, artifact=None, *, include_advice=False):
     from .experience_loop import _events, _application_files, _chain, _file
     _chain(conn)
     applications = [v for v in _events(conn, 'memory.application_recorded') if v['real_task']['id'] == task_id]
@@ -246,6 +246,13 @@ def detail_tx(conn, task_id, artifact=None):
            'expected': expected, 'expected_sha256': digest(expected),
            'result': completion['result'], 'latest_delivery': latest,
            'allowed_decisions': allowed}
+    if include_advice:
+        # 普通任务的交付视图直接带上建议命中与执行者核对结论，不必另开内部查询。
+        from .advice_ledger import read_dispositions_tx
+        try:
+            out['advice_dispositions'] = read_dispositions_tx(conn, task_id=task_id)
+        except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            out['advice_dispositions'] = {'ok': False, 'error': str(exc)}
     if default_query and latest and latest['decision'] == 'accept' and latest.get('artifact') != artifact:
         try:
             out['accepted_version'] = detail_tx(conn, task_id, latest['artifact'])

@@ -59,6 +59,39 @@ class ReviewUIInstallTest(unittest.TestCase):
             asset_path = ui.resolve_asset_path(ui.ASSETS, entry["asset"])
             self.assertEqual(ui.sha(asset_path.read_bytes()), entry["after_sha256"], entry["asset"])
 
+    def test_shipped_manifest_accepts_existing_v1626_install_and_upgrades_only_changed(self):
+        published = json.loads((Path(__file__).with_name("fixtures") / "review-ui-v1.6.26.json").read_text())
+        current = json.loads((ui.ASSETS / "manifest.json").read_text())
+        pub_by_asset = {entry["asset"]: entry for entry in published["files"]}
+        changed_assets = set()
+        for entry in current["files"]:
+            v1626_after = pub_by_asset[entry["asset"]]["after_sha256"]
+            self.assertIn(v1626_after, (entry["before_sha256"], entry["after_sha256"]),
+                          f"existing v1.6.26 install would be rejected on {entry['asset']}")
+            if v1626_after != entry["after_sha256"]:
+                changed_assets.add(entry["asset"])
+        self.assertEqual({"monitor_overview.py", "xiaoba-monitor.html"}, changed_assets)
+
+        # 在隔离临时目录演练“既有 15 项已最新 + 2 项待从 before 升级”的完整幂等升级链路
+        for name in ui.TARGETS:
+            if name in changed_assets:
+                continue
+            base, relative = ui.TARGETS[name]
+            target = (self.project if base == "project" else self.assistant) / relative
+            target.write_bytes((self.assets / name).read_bytes())
+        dry = ui.run(self.config, apply=False, assets=self.assets)
+        self.assertFalse(dry["up_to_date"])
+        self.assertEqual(
+            sorted(ui.TARGETS[n][1] for n in changed_assets),
+            sorted(Path(f["path"]).relative_to(self.assistant).as_posix() for f in dry["files"] if f["changed"]),
+        )
+        applied = ui.run(self.config, apply=True, assets=self.assets)
+        self.assertTrue(applied["up_to_date"])
+        self.assertTrue(applied["restart_monitor_required"])
+        repeat = ui.run(self.config, apply=True, assets=self.assets)
+        self.assertTrue(repeat["up_to_date"])
+        self.assertFalse(repeat["restart_monitor_required"])
+
     def test_drift_is_refused_before_any_write(self):
         changed = self.assistant / ui.TARGETS["xiaoba-monitor.html"][1]
         changed.write_text("another editor's work")

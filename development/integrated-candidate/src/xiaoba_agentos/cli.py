@@ -1438,7 +1438,15 @@ def main(argv: Optional[list] = None) -> int:
                 if Path(args.task_id).name != args.task_id or args.task_id in {".", ".."}:
                     raise ValueError("unsafe task id")
                 paths = sorted((config.runtime_dir / "receipts" / args.task_id).glob("*.json"))
-                _print({"task_id": args.task_id, "receipts": [json.loads(p.read_text()) for p in paths]}, True)
+                payload = {"task_id": args.task_id, "receipts": [json.loads(p.read_text()) for p in paths]}
+                try:
+                    # 任务回执同一视图里带上建议命中与执行者核对结论，只读、不写审批。
+                    from .advice_ledger import read_dispositions
+                    payload["advice_dispositions"] = read_dispositions(
+                        EventStore(config.database_path), task_id=args.task_id)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+                    payload["advice_dispositions"] = {"ok": False, "error": str(exc)}
+                _print(payload, True)
             return 0
         except (RuntimeError, ValueError, OSError) as exc:
             _print({"ok": False, "error": str(exc)}, True)

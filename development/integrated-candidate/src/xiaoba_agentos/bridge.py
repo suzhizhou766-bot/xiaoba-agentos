@@ -113,7 +113,10 @@ def dispatch(request: Dict[str, Any], store: EventStore, config: Any) -> Dict[st
             )
         except (SkillRegistryError, ValueError) as exc:
             return _envelope(False, error=str(exc))
-        return _envelope(True, {**_submission_result(store, task_id), "route_id": route["id"]})
+        submission = _submission_result(store, task_id)
+        from .advice_ledger import record_suggestions
+        record_suggestions(store, submission, route_id=str(route["id"]), task_id=task_id)
+        return _envelope(True, {**submission, "route_id": route["id"]})
     if command == "intake":
         prompt = request.get("prompt")
         if not isinstance(prompt, str) or not prompt or len(prompt) > 100000:
@@ -179,6 +182,9 @@ def dispatch(request: Dict[str, Any], store: EventStore, config: Any) -> Dict[st
             except (SkillRegistryError, ValueError) as exc:
                 return _envelope(False, error=str(exc))
             response.update(_submission_result(store, response["task_id"]))
+        from .advice_ledger import record_suggestions
+        record_suggestions(store, response, route_id=str(route["id"]),
+                           task_id=response.get("task_id"), message_id=message_id)
         return _envelope(True, response)
     if command == "review_queue":
         try:

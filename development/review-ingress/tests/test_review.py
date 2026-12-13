@@ -515,6 +515,76 @@ class HttpTest(FixtureMixin, unittest.TestCase):
         self.assertEqual(code,400,out)
         self.assertEqual(self.native.get_memory_candidate(self.candidate['task_id'])['status'],'delivery_approved')
 
+    # 第三项：审查材料只读投影 → 前端渲染的权威验证状态契约
+    def _material_projection(self):
+        code, result = self.fetch('/api/open-review/materials')
+        self.assertEqual(200, code)
+        return result['materials']
+
+    def test_materials_validation_matches_authoritative_trial_summary(self):
+        candidate = self.make_method_candidate(approve=True)
+        [material] = self._material_projection()
+        with self.native.read_only() as db:
+            row = db.execute('SELECT * FROM memory_candidates WHERE task_id=?',
+                             (candidate['task_id'],)).fetchone()
+            expected = trial_summary(db, row)
+            basis = expected.get('validation_basis') or {}
+        view = material['validation']
+        self.assertTrue(view['available'])
+        self.assertEqual(expected['state'], view['state'])
+        self.assertEqual(bool(expected['ready']), view['ready'])
+        self.assertEqual(bool(expected['required']), view['required'])
+        self.assertEqual(expected['kind'], view['kind'])
+        self.assertEqual(basis.get('route'), view['route'])
+        self.assertEqual(list(basis.get('required_checks') or []), view['checks'])
+
+    def test_materials_validation_projects_ready_final_and_keeps_route(self):
+        candidate = self.make_method_candidate(approve=True)
+        self.native.apply_validation_extension()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'integrated-candidate' / 'tests'))
+        from fixtures_validation import native_trial
+        native_trial(self.native, candidate, True,
+                     card={'problem_key': 'TEST-review-ingress'}, runtime=self.root)
+        [material] = self._material_projection()
+        view = material['validation']
+        self.assertTrue(view['available'])
+        self.assertEqual('ready_for_final', view['state'])
+        self.assertTrue(view['ready'])
+        self.assertTrue(view['required'])
+        self.assertTrue(material['same_version'])
+        self.assertEqual('view', material['candidate_action'])
+
+    def test_materials_validation_reports_awaiting_trial_as_unlinked(self):
+        # Mirrors the reproduced card: awaiting_trial, rounds_used=0, trials=[].
+        candidate = self.make_method_candidate(approve=True)
+        [material] = self._material_projection()
+        with self.native.read_only() as db:
+            row = db.execute('SELECT * FROM memory_candidates WHERE task_id=?',
+                             (candidate['task_id'],)).fetchone()
+            expected = trial_summary(db, row)
+        self.assertEqual('awaiting_trial', expected['state'])
+        self.assertEqual(0, expected['rounds_used'])
+        self.assertEqual([], expected['trials'])
+        view = material['validation']
+        self.assertTrue(view['available'])
+        self.assertEqual('awaiting_trial', view['state'])
+        self.assertEqual(expected['rounds_used'], view['rounds_used'])
+        self.assertEqual(len(expected['trials']), view['trial_count'])
+        self.assertFalse(view['ready'])
+
+    def test_materials_validation_never_claims_ready_for_blocked_final(self):
+        candidate = self.make_method_candidate(approve=True)
+        # A blocked card can carry pending_final_review status while validation is unfinished.
+        with self.native.connect() as db:
+            db.execute("UPDATE memory_candidates SET status='pending_final_review' WHERE task_id=?",
+                       (candidate['task_id'],))
+        [material] = self._material_projection()
+        self.assertEqual('pending_final_review', material['candidate_status'])
+        view = material['validation']
+        self.assertTrue(view['available'])
+        self.assertFalse(view['ready'])
+        self.assertNotEqual('ready_for_final', view['state'])
+
 
 if __name__=='__main__':
     unittest.main()

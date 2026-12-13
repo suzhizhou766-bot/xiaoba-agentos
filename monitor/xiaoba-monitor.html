@@ -257,12 +257,19 @@ dialog.rc-dialog::backdrop{background:rgba(10,16,26,.55)}
 /* 卡07 C07-03：运行台账与评分的只读投影面板 */
 .ops-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;padding:14px}
 .ops-cell{border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0}
+.ops-cell.ops-wide{grid-column:1 / -1}
 .ops-cell h3{font-size:12.5px;margin:0 0 8px;color:var(--ink);font-weight:600}
 .ops-body{font-size:12px;color:var(--muted);line-height:1.6;max-height:230px;overflow:auto}
+.ops-body.ops-body-table{max-height:none;overflow:visible}
 .ops-body .op-row{display:flex;gap:8px;justify-content:space-between;border-top:1px solid var(--line);padding:4px 0}
 .ops-body .op-row:first-child{border-top:0}
 .ops-body .op-num{font-variant-numeric:tabular-nums;color:var(--ink)}
 .ops-body .op-crit{color:var(--crit)}
+.ops-body .op-warn{color:var(--warn)}
+.ops-body .op-muted{color:var(--muted)}
+.ops-body .op-state{margin-bottom:6px;font-weight:500}
+.ops-body .op-state:last-child{margin-bottom:0}
+.ops-table-wrap{overflow:auto;max-inline-size:100%;max-block-size:260px;container-type:inline-size}
 /* 卡07/C06：单条任务交付确认 */
 .delivery-list{list-style:none;margin:0;padding:0}
 .delivery-list li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 16px;align-items:start;padding:12px 14px;border-top:1px solid var(--line)}
@@ -554,6 +561,23 @@ h1{font-size:19px;font-weight:700}
 /* ---- 表格、事件流、详情 ---- */
 th{background:transparent;text-transform:none;letter-spacing:0;font-size:12.5px;font-weight:600;padding:12px 22px;border-bottom:1px solid var(--hair)}
 td{padding:13px 22px;border-bottom-color:var(--hair);transition:background-color .2s}
+.ops-body .ops-table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;color:var(--ink)}
+.ops-body .ops-table thead{position:sticky;inset-block-start:0;z-index:1}
+.ops-body .ops-table thead th{background:var(--panel);color:var(--muted);font-size:11.5px;font-weight:600;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:left}
+.ops-body .ops-table thead th.r,.ops-body .ops-table td.r{text-align:right}
+.ops-body .ops-table tbody th,.ops-body .ops-table tbody td{padding:7px 10px;border-bottom:1px solid var(--hair);vertical-align:middle;font-weight:400;background:transparent;text-align:left}
+.ops-body .ops-table tbody tr:last-child th,.ops-body .ops-table tbody tr:last-child td{border-bottom:0}
+.ops-body .ops-table .op-task{max-width:340px;overflow-wrap:anywhere;color:var(--ink);font-weight:500}
+.ops-body .ops-table .op-id{display:inline-block;margin-left:6px;font-size:11px;color:var(--muted);font-weight:400}
+.ops-body .ops-table .op-time{white-space:nowrap}
+@container (width < 560px){
+  .ops-body .ops-table,.ops-body .ops-table thead,.ops-body .ops-table tbody,.ops-body .ops-table tr,.ops-body .ops-table th,.ops-body .ops-table td{display:block}
+  .ops-body .ops-table thead{display:none}
+  .ops-body .ops-table tbody tr{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin-block-end:8px}
+  .ops-body .ops-table tbody th,.ops-body .ops-table tbody td{border-bottom:0;padding:3px 0;text-align:left}
+  .ops-body .ops-table tbody th{max-width:none;font-weight:600;padding-bottom:4px;border-bottom:1px solid var(--hair);margin-bottom:4px}
+  .ops-body .ops-table tbody td::before{content:attr(data-label) "：";color:var(--muted);font-weight:500;margin-right:4px}
+}
 .seg{border-radius:999px;border:0;background:var(--chip);padding:4px 12px}
 .seg[aria-pressed="true"]{background:var(--lens);color:var(--accent);box-shadow:inset 0 1px 0 var(--spec),0 4px 10px -6px var(--drop)}
 #log li{padding:6px 22px;transition:background-color .2s}#log li:hover{background:var(--chip)}
@@ -1189,7 +1213,7 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
     <div class="panel-head"><h2 id="opsTitle">运行台账与评分 · 只读投影</h2><div class="spacer"></div>
       <span class="foot" id="opsStatus"></span></div>
     <div class="ops-grid">
-      <div class="ops-cell"><h3>今日任务 · 执行者 · 进度</h3><div id="opsToday" class="ops-body"></div></div>
+      <div class="ops-cell ops-wide"><h3>今日运行台账 · 真实结果 / 执行者 / 完成时间 / 尝试次数</h3><div id="opsToday" class="ops-body ops-body-table"></div></div>
       <div class="ops-cell"><h3>Agent＋模型周评分</h3><div id="opsWeekly" class="ops-body"></div></div>
       <div class="ops-cell"><h3>正式经验永久总分排名</h3><div id="opsRanking" class="ops-body"></div></div>
       <div class="ops-cell"><h3>同一 Agent 连续不合格记录（B19）</h3><div id="opsB19" class="ops-body"></div></div>
@@ -1960,9 +1984,49 @@ function opsProblemsHtml(block){
   return (block&&block.problems||[]).slice(0,3).map(p=>`<div class="op-crit">${esc(p)}</div>`).join("");
 }
 function opsTodayHtml(block){
-  const bad=opsUnavailableText(block); if(bad) return `<div class="op-crit">${esc(bad)}</div>`;
-  const warning=opsProblemsHtml(block), items=(block&&block.items)||[]; if(!items.length) return warning+`<div class="op-none">今天暂无任务记录</div>`;
-  return warning+items.slice(0,30).map(it=>`<div class="op-row"><span>${esc(it.title||it.task_id||"—")}</span><span class="op-num">${esc((it.executor||[]).join("、")||"未占用")} · ${esc(it.progress||it.status||"—")}</span></div>`).join("");
+  const bad=opsUnavailableText(block); if(bad) return `<div class="op-crit" data-state="error">${esc(bad)}</div>`;
+  if(!Array.isArray(block.items)) return `<div class="op-crit" data-state="error">读取不可用：台账数据格式无效</div>`;
+  const warning=opsProblemsHtml(block), items=block.items;
+  if(!items.length) return warning+`<div class="op-none" data-state="empty">今天暂无任务记录</div>`;
+  const RESULT_MAP={
+    completed:["已完成","ok"], failed:["失败","down"], abandoned:["已放弃","idle"], cancelled:["已取消","idle"],
+    frozen_paused:["已冻结","warn"], resume_ready:["已冻结","warn"], frozen:["已冻结","warn"],
+    constraint_hold:["暂挂待核对","warn"], running:["运行中","busy"], pending:["排队中","warn"],
+    queued:["排队中","warn"], retry:["等待重试","warn"], retired:["已退役","idle"], unknown:["状态缺失","idle"]
+  };
+  const rows=items.slice(0,30).map(it=>{
+    const rawKey=String(it.result_status||it.status||"").trim();
+    const mapped=RESULT_MAP[rawKey];
+    const resultLabel=String(it.result_label||(mapped&&mapped[0])||rawKey||"状态缺失");
+    const tone=(mapped&&mapped[1])||"idle";
+    const errTip=it.error?` title="${esc(it.error)}"`:"";
+    const execList=Array.isArray(it.executor)?it.executor.map(v=>String(v??"").trim()).filter(Boolean)
+      :(typeof it.executor==="string"&&it.executor.trim()?[it.executor.trim()]:[]);
+    const execText=execList.length?execList.join("、")
+      :(typeof it.executor_text==="string"&&it.executor_text.trim()?it.executor_text.trim():"未记录执行者");
+    const execCls=execText==="未记录执行者"?"op-muted":"";
+    const completedText=(typeof it.completed_at==="string"&&it.completed_at.trim())?it.completed_at.trim()
+      :(typeof it.completed_at_text==="string"&&it.completed_at_text.trim())?it.completed_at_text.trim()
+      :(rawKey==="completed"?"未记录":"—");
+    const completedCls=(completedText==="未记录"||completedText==="—")?"op-num op-time op-muted":"op-num op-time";
+    let attemptsText="—";
+    if(typeof it.attempts_text==="string"&&it.attempts_text.trim()){
+      attemptsText=it.attempts_text.trim();
+    }else if(typeof it.attempts==="number"&&Number.isFinite(it.attempts)){
+      attemptsText=(typeof it.max_attempts==="number"&&Number.isFinite(it.max_attempts))?`${it.attempts}/${it.max_attempts}`:String(it.attempts);
+    }
+    const titleText=String(it.title||it.task_id||"—");
+    const idBadge=(it.title&&it.task_id)?`<span class="op-id num">${esc(it.task_id)}</span>`:"";
+    return `<tr><th scope="row" class="op-task" title="${esc(titleText)}">${esc(titleText)}${idBadge}</th>`
+      +`<td data-label="结果"><span class="pill ${tone}"${errTip}>${esc(resultLabel)}</span></td>`
+      +`<td data-label="执行者" class="${execCls}">${esc(execText)}</td>`
+      +`<td data-label="完成时间" class="${completedCls}">${esc(completedText)}</td>`
+      +`<td data-label="尝试次数" class="r op-num">${esc(attemptsText)}</td></tr>`;
+  }).join("");
+  return warning
+    +`<div class="ops-table-wrap" tabindex="0" role="region" aria-label="今日运行台账"><table class="ops-table">`
+    +`<thead><tr><th scope="col">任务</th><th scope="col">结果</th><th scope="col">执行者</th><th scope="col">完成时间</th><th scope="col" class="r">尝试次数</th></tr></thead>`
+    +`<tbody>${rows}</tbody></table></div>`;
 }
 function opsWeeklyHtml(block){
   const bad=opsUnavailableText(block); if(bad) return `<div class="op-crit">${esc(bad)}</div>`;
@@ -1970,9 +2034,30 @@ function opsWeeklyHtml(block){
   return warning+items.slice(0,20).map(g=>`<div class="op-row"><span>${esc(g.reviewer)} · ${esc(g.model||"未登记模型")}${g.role?" · "+esc(g.role):""}</span><span class="op-num">${g.points} 分 / ${g.tasks} 次 · ${Math.round((g.success_rate||0)*100)}%</span></div>`).join("");
 }
 function opsRankingHtml(block){
-  const bad=opsUnavailableText(block); if(bad) return `<div class="op-crit">${esc(bad)}</div>`;
-  const warning=opsProblemsHtml(block), items=(block&&block.items)||[]; if(!items.length) return warning+`<div class="op-none">暂无正式经验复用总分</div>`;
-  return warning+items.slice(0,20).map((g,i)=>`<div class="op-row"><span>#${i+1} ${esc(g.source_task_id)}</span><span class="op-num">${g.score} 分 · ${g.used} 次应用</span></div>`).join("");
+  const problems=Array.isArray(block&&block.problems)?block.problems.map(p=>String(p??"").trim()).filter(Boolean):[];
+  if(!block || block.available!==true){
+    const reason=problems[0]||"尚未取得数据";
+    const extra=problems.slice(1,3).map(p=>`<div class="op-crit">${esc(p)}</div>`).join("");
+    return `<div class="op-state op-crit" data-state="error">正式复用排名异常 · 读取不可用：${esc(reason)}</div>`+extra;
+  }
+  if(!Array.isArray(block.items)){
+    return `<div class="op-state op-crit" data-state="error">正式复用排名异常 · 返回结构无效</div>`;
+  }
+  const items=block.items;
+  const warning=opsProblemsHtml({problems});
+  if(!items.length){
+    if(problems.length || block.state==="error"){
+      const summary=problems.length?`存在 ${problems.length} 条异常记录且无可信排名（已隔离，非空态）`:"账本校验状态异常";
+      return `<div class="op-state op-crit" data-state="error">正式复用排名异常 · ${esc(summary)}</div>`+warning;
+    }
+    return `<div class="op-state op-none" data-state="empty">暂无正式经验复用记录（空态 · 账本正常）</div>`;
+  }
+  const state=(problems.length || block.state==="degraded")?"degraded":"ok";
+  const notice=state==="degraded"
+    ? `<div class="op-state op-warn" data-state="degraded">正式复用排名部分异常 · 已隔离 ${problems.length||1} 条异常记录，仅展示其余可信排名</div>`+warning
+    : "";
+  const rows=items.slice(0,20).map((g,i)=>`<div class="op-row"><span>#${i+1} ${esc(g.source_task_id)}</span><span class="op-num">${esc(g.score)} 分 · ${esc(g.used)} 次应用</span></div>`).join("");
+  return notice+`<div class="op-ranking" data-state="${state}">${rows}</div>`;
 }
 function opsB19Html(block){
   const bad=opsUnavailableText(block); if(bad) return `<div class="op-crit">${esc(bad)}</div>`;
@@ -1999,6 +2084,7 @@ function setConn(level,text){
   $("connDot").className = "dot "+(level==="live"?"ok live":level);
   $("connText").textContent=text;
   if(level==="down"){
+    State.ops=null;
     State.nodeHealth=null;
     State.metrics.poolReady=null;
     State.metrics.reviewQueueSize=null;

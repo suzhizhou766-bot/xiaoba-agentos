@@ -69,6 +69,8 @@ CLI_COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("memory-validation-basis-propose", "为真实任务提议版本化核验依据包"),
             ("memory-validation-basis-revoke", "用户撤回明确版本的核验依据"),
             ("memory-application-record", "登记经验在真实任务中的实际应用记录"),
+            ("memory-advice-record", "登记执行者对建议命中的适用/不适用/待核对结论"),
+            ("memory-advice-view", "只读回读建议命中、结论与对应验证任务或交付证据"),
             ("memory-delivery-record", "登记用户成品交付事件（需 --user-decision）"),
             ("memory-revision-submit", "提交正式经验修订稿"),
             ("memory-revision-resubmit", "重新提交退回后的正式经验修订稿"),
@@ -277,6 +279,16 @@ def build_parser() -> argparse.ArgumentParser:
     pending_read.add_argument("task_id")
     pending_read.add_argument("--candidate-sha256", required=True)
     pending_read.add_argument("--delivery-review-id", required=True)
+    advice_record = sub.add_parser("memory-advice-record",
+                                   help="登记执行者对建议命中的核对结论；不批准经验，也不计正式复用")
+    advice_record.add_argument("--receipt", required=True, help="含 hit_id、judgment 与证据绑定的 JSON 文件")
+    advice_view = sub.add_parser("memory-advice-view",
+                                 help="只读回读候选 ID、命中原因、核对结论与对应验证任务或交付证据")
+    advice_view.add_argument("--candidate-id")
+    advice_view.add_argument("--task-id")
+    advice_view.add_argument("--route-id")
+    advice_view.add_argument("--day")
+    advice_view.add_argument("--limit", type=int, default=200)
     delivery_view = sub.add_parser("task-delivery-view", help="只读任务交付版本与待处理列表")
     delivery_view.add_argument("--task-id")
     delivery_view.add_argument("--version", dest="artifact_version", help="可选：指定查询的成品版本号（如 v1）")
@@ -477,7 +489,7 @@ def build_parser() -> argparse.ArgumentParser:
         "show", "review-list", "review-packet", "repair-status",
         "memory-value-list", "memory-retrieve", "memory-retained-list",
         "memory-trial-status", "memory-trial-match", "memory-pending-index",
-        "memory-pending-read", "task-delivery-view",
+        "memory-pending-read", "task-delivery-view", "memory-advice-view",
         "skill-verify", "skill-list", "skill-match",
         "knowledge-verify", "knowledge-list", "knowledge-retrieve",
         "workday-read",

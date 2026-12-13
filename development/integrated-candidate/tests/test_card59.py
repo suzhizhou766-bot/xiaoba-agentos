@@ -321,42 +321,37 @@ class Card59PolicyTests(unittest.TestCase):
 
     def test_v1626_asset_upgrade_starts_from_published_v1625(self):
         previous = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.25.json').read_text())
-        current_path = REPO / 'development/integrated-candidate/src/xiaoba_agentos/review_ui_assets/manifest.json'
-        current = json.loads(current_path.read_text())
+        v1626 = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.26.json').read_text())
+        old_entries = {entry['asset']: entry for entry in previous['files']}
+        new_entries = {entry['asset']: entry for entry in v1626['files']}
+        self.assertEqual(set(old_entries) | {'monitor_atlas.py', 'xiaoba_monitor.py'}, set(new_entries))
+        for asset, old in old_entries.items():
+            if asset in {'monitor_config.py', 'monitor_system.py', 'xiaoba-monitor.html', 'monitor-review-center.js'}:
+                self.assertEqual(old['after_sha256'], new_entries[asset]['before_sha256'])
+            else:
+                self.assertEqual(old, new_entries[asset])
+        self.assertIsNone(new_entries['monitor_atlas.py']['before_sha256'])
+        self.assertEqual('93310442719a37533ad46dd2fbd368378cae062edd076675814863b546dc3879',
+                         new_entries['xiaoba_monitor.py']['before_sha256'])
+
+    def test_current_asset_upgrade_starts_from_published_v1626(self):
+        from xiaoba_agentos.review_ui_install import ASSETS as UI_ASSETS, resolve_asset_path
+        previous = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.26.json').read_text())
+        current = json.loads((UI_ASSETS / 'manifest.json').read_text())
         old_entries = {entry['asset']: entry for entry in previous['files']}
         new_entries = {entry['asset']: entry for entry in current['files']}
-        self.assertEqual(set(old_entries) | {'monitor_atlas.py', 'xiaoba_monitor.py'}, set(new_entries))
-        upgraded_sources = {
-            'monitor_config.py': REPO / 'monitor/monitor_core/config.py',
-            'monitor_system.py': REPO / 'monitor/monitor_core/modules/system.py',
-            'xiaoba-monitor.html': REPO / 'monitor/xiaoba-monitor.html',
-            'monitor-review-center.js': REPO / 'monitor/monitor-review-center.js',
-        }
+        self.assertEqual(old_entries.keys(), new_entries.keys())
+        upgraded_assets = {'monitor_overview.py', 'xiaoba-monitor.html'}
         for asset, old in old_entries.items():
-            if asset in upgraded_sources:
+            if asset in upgraded_assets:
+                src_path = resolve_asset_path(UI_ASSETS, asset)
                 self.assertEqual({
                     **old,
                     'before_sha256': old['after_sha256'],
-                    'after_sha256': hashlib.sha256(upgraded_sources[asset].read_bytes()).hexdigest(),
+                    'after_sha256': hashlib.sha256(src_path.read_bytes()).hexdigest(),
                 }, new_entries[asset])
             else:
                 self.assertEqual(old, new_entries[asset])
-        atlas_src = REPO / 'monitor/monitor_core/modules/atlas.py'
-        self.assertEqual({
-            'asset': 'monitor_atlas.py',
-            'base': 'assistant',
-            'relative': '工具/小八监看/monitor_core/modules/atlas.py',
-            'before_sha256': None,
-            'after_sha256': hashlib.sha256(atlas_src.read_bytes()).hexdigest(),
-        }, new_entries['monitor_atlas.py'])
-        monitor_entry_src = REPO / 'monitor/xiaoba_monitor.py'
-        self.assertEqual({
-            'asset': 'xiaoba_monitor.py',
-            'base': 'assistant',
-            'relative': '工具/小八监看/xiaoba_monitor.py',
-            'before_sha256': '93310442719a37533ad46dd2fbd368378cae062edd076675814863b546dc3879',
-            'after_sha256': hashlib.sha256(monitor_entry_src.read_bytes()).hexdigest(),
-        }, new_entries['xiaoba_monitor.py'])
 
     def test_B3_release_tool_declares_marker(self):
         import importlib.util

@@ -40,7 +40,8 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 from ..delivery import pending_tasks, detail_tx
                 if args.task_id:
                     with store.read_only() as conn:
-                        result = detail_tx(conn, args.task_id, getattr(args, "artifact_version", None))
+                        result = detail_tx(conn, args.task_id, getattr(args, "artifact_version", None),
+                                          include_advice=True)
                 else:
                     result = pending_tasks(store)
             elif args.command == "memory-pending-index":
@@ -91,6 +92,24 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             _print(result, True)
             return 0
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            _print({"status": "blocked", "error": str(exc)}, True)
+            return 1
+    if args.command in {"memory-advice-record", "memory-advice-view"}:
+        from ..advice_ledger import read_dispositions, record_disposition
+        try:
+            if not store.schema_status()["ok"]:
+                raise ValueError("database schema must be initialized and verified first")
+            if args.command == "memory-advice-view":
+                result = read_dispositions(store, candidate_id=args.candidate_id, task_id=args.task_id,
+                                           route_id=args.route_id, day=args.day, limit=args.limit)
+            else:
+                path = Path(args.receipt)
+                if path.stat().st_size > 65536:
+                    raise ValueError("receipt exceeds 64 KiB")
+                result = record_disposition(store, json.loads(path.read_text(encoding="utf-8")))
+            _print(result, True)
+            return 0
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
     if args.command == "memory-retrieve":

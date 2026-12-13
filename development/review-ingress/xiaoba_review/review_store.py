@@ -1443,6 +1443,46 @@ class ReviewStore:
             if any(row['review_type'] == 'reuse_change' for row in rows):
                 from xiaoba_agentos.formal_review import projection
                 formal = projection(db)
+            # Read the authoritative verdict while the read-only connection is still open.
+            # Reuses trial_summary from the original card; readiness is never derived from
+            # candidate_status alone (a pending_final_review card can still be blocked).
+            validation_cache = {}
+            for candidate_id in {row['candidate_id'] for row in rows}:
+                view = {"available": False, "state": None, "ready": False, "required": False,
+                        "kind": None, "route": None, "checks": [], "reasons": [],
+                        "disagreement": False, "rounds_used": 0, "trial_count": 0}
+                if candidate_id:
+                    cand = db.execute('SELECT * FROM memory_candidates WHERE task_id=?',
+                                      (candidate_id,)).fetchone()
+                    if cand is not None:
+                        try:
+                            from xiaoba_agentos.experience_workflow import trial_summary
+                            summary = trial_summary(db, dict(cand))
+                            basis = summary.get('validation_basis')
+                            basis = basis if isinstance(basis, dict) else {}
+                            checks = basis.get('required_checks')
+                            reasons = summary.get('reasons') or []
+                            view = {
+                                "available": True,
+                                "state": summary.get('state'),
+                                "ready": bool(summary.get('ready')),
+                                "required": bool(summary.get('required')),
+                                "kind": summary.get('kind'),
+                                "route": basis.get('route'),
+                                "checks": checks if isinstance(checks, list) else [],
+                                "reasons": [str(item) for item in reasons[:3]],
+                                "disagreement": bool(summary.get('disagreement')),
+                                "rounds_used": summary.get('rounds_used', 0),
+                                "trial_count": len(summary.get('trials') or []),
+                            }
+                        except Exception as exc:  # fail closed to 'unavailable'
+                            view["error"] = type(exc).__name__
+                validation_cache[candidate_id] = view
+        unavailable = {"available": False, "state": None, "ready": False, "required": False,
+                       "kind": None, "route": None, "checks": [], "reasons": [],
+                       "disagreement": False, "rounds_used": 0, "trial_count": 0}
+        validation_view = lambda candidate_id: validation_cache.get(candidate_id, unavailable)
+
         materials = []
         for row in rows:
             packet = json.loads(row['data'])
@@ -1494,6 +1534,7 @@ class ReviewStore:
                 'candidate_status': status, 'same_version': same_version,
                 'candidate_action': action, 'candidate_action_reason': reason,
                 'verdicts': verdicts, 'decisions': decisions,
+                'validation': validation_view(row['candidate_id']),
             })
         return materials
 

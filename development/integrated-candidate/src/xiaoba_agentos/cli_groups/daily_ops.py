@@ -235,6 +235,8 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
         response.update(suggest_trials(store, args.problem_key, args.prompt))
         blockers = execution_blockers(config, store) if args.submit and route["route"] == AGENTOS_MULTI else []
         if blockers and not args.queue_when_blocked:
+            from ..advice_ledger import record_suggestions
+            record_suggestions(store, response, route_id=str(route["id"]), message_id=args.message_id)
             response.update({
                 "status": "blocked_local_health",
                 "submission": "not_submitted_execution_blocked",
@@ -265,6 +267,9 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                 response.update({"execution_blocked": True, "blockers": blockers})
         elif args.submit:
             response["submission"] = "not_submitted_for_selected_route"
+        from ..advice_ledger import record_suggestions
+        record_suggestions(store, response, route_id=str(route["id"]),
+                           task_id=response.get("task_id"), message_id=args.message_id)
         _print(response, True)
         return 0
     if args.command in ("collaborate", "collaborate-review"):
@@ -339,8 +344,11 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
         except (SkillRegistryError, ValueError, OSError) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
+        submission = _submission_result(store, task_id)
+        from ..advice_ledger import record_suggestions
+        record_suggestions(store, submission, route_id=str(route["id"]), task_id=task_id)
         _print({
-            **_submission_result(store, task_id),
+            **submission,
             "route_id": route["id"],
             "answer_provenance": "agentos_multi_adjudicated",
         })
@@ -367,11 +375,17 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
         if not task:
             print("任务不存在", file=sys.stderr)
             return 1
+        from ..advice_ledger import read_dispositions
+        try:
+            advice = read_dispositions(store, task_id=args.task_id)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            advice = {"ok": False, "error": str(exc)}
         _print({
             "task": task,
             "runs": store.task_runs(args.task_id),
             "memory_candidate": store.get_memory_candidate(args.task_id),
             "constraint_hold": store.get_constraint_hold(args.task_id),
+            "advice_dispositions": advice,
         }, True)
         return 0
     return None

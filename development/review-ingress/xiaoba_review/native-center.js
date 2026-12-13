@@ -58,6 +58,116 @@
     }).join(' · ');
   }
 
+  // 后端 candidate_action 是能否在原卡操作的唯一授权依据；这里只说明下一步并导航，
+  // 不在此页批准、退回或发布任何经验，避免把查看入口误当成裁决入口。
+  const actionableStatuses = new Set([
+    'delivery_approved', 'revalidation_required', 'pending_final_review',
+    'publication_failed', 'stale',
+  ]);
+  const routeLabels = {
+    real_task_acceptance: '真实任务证据路线',
+    sandbox: '隔离沙箱路线',
+    combined: '真实任务证据 + 隔离沙箱路线',
+  };
+  function validationStep(validation) {
+    if (!validation || validation.available !== true || !validation.state) {
+      return {label: '核对原卡', actor: '你', actionable: false, button: '查看原卡与裁决结果',
+        text: '材料投影没有可靠的验证状态：请打开原卡核对当前阶段与可用操作，本页不作推断。'};
+    }
+    const route = routeLabels[validation.route]
+      || (validation.kind === 'legacy' ? '旧流程人工裁决' : validation.kind === 'rule' ? '偏好/规则人工裁决' : '');
+    const suffix = route ? `（${route}）` : '';
+    const reason = (validation.reasons || [])[0] ? ' 原因：' + validation.reasons[0] : '';
+    if (validation.ready === true && validation.state === 'ready_for_final') {
+      return {label: '具备终审条件', actor: '你', actionable: true, button: '查看原卡终审操作',
+        text: `验证已通过${suffix}：请在原卡完成终审，通过后才会发布经验。`};
+    }
+    if (validation.ready === true && ['not_required', 'legacy_manual'].includes(validation.state)) {
+      return {label: '可终审 · 人工裁决', actor: '你', actionable: true, button: '查看原卡终审操作',
+        text: `两次人工裁决${suffix}已具备条件：请在原卡完成终审，本页不替代你的决定。`};
+    }
+    if (validation.state === 'awaiting_trial') {
+      // experience_workflow: no records / no linked trial task, rounds_used=0, trials=[].
+      const used = Number.isFinite(validation.rounds_used) ? validation.rounds_used : 0;
+      const linked = Number.isFinite(validation.trial_count) ? validation.trial_count : 0;
+      return {label: '待关联 / 待启动', actor: '审查节点', actionable: true, button: '查看原卡验证入口',
+        text: `尚未关联或启动隔离验证任务${suffix}：已用 ${used} 轮、关联任务 ${linked} 项；请到原卡核对验证任务，本页不视为验证中。`};
+    }
+    if (validation.state === 'trial_running') {
+      return {label: '验证中', actor: '审查节点', actionable: true, button: '查看原卡验证进度',
+        text: `隔离验证正在执行${suffix}：请到原卡查看验证任务与回执；本页不视为可终审。`};
+    }
+    if (validation.state === 'validation_paused') {
+      return {label: '已暂停', actor: '审查节点 / 你', actionable: true, button: '查看原卡暂停原因',
+        text: `验证已暂停${suffix}：${reason || '请到原卡查看暂停原因'}；恢复前不能当作验证通过或验证中。`};
+    }
+    if (validation.state === 'validation_basis_confirmation_required') {
+      return {label: '待用户确认依据', actor: '你', actionable: true, button: '查看原卡确认入口',
+        text: `验证证据已就绪，但方法主张分类、核验路线与真实任务证据适用范围待你确认${suffix}；请到原卡确认，本页不视为可终审或待关联。`};
+    }
+    if (validation.state === 'awaiting_evidence') {
+      return {label: '待补材料', actor: '作者 / 你', actionable: true, button: '查看原卡补材料要求',
+        text: `结构化方法主张或核验类别尚未齐备${suffix}：请到原卡查看补材料要求。${reason}`};
+    }
+    if (validation.state === 'application_delivery_required') {
+      return {label: '待应用验收证据', actor: '你', actionable: true, button: '查看原卡证据要求',
+        text: `实际应用或成品验收证据待补齐${suffix}：请到原卡查看要求。${reason}`};
+    }
+    if (['trial_failed', 'validation_route_conflict', 'content_drift', 'validation_basis_revoked',
+         'invalid_event_chain', 'invalid_validation_basis', 'invalid_schema'].includes(validation.state)) {
+      return {label: '验证受阻', actor: '你', actionable: true, button: '查看原卡阻塞原因',
+        text: `当前验证状态为「${validation.state}」${suffix}：请先到原卡核对原因，不能在本页当作可终审。${reason}`};
+    }
+    return {label: '核对原卡', actor: '你', actionable: false, button: '查看原卡与裁决结果',
+      text: `验证状态「${validation.state}」${suffix}本页未定义处理文案：请打开原卡核对当前阶段与可用操作。`};
+  }
+  function nextStep(packet) {
+    const status = packet.candidate_status;
+    const needsInfo = (packet.verdicts || []).some(vote => vote.verdict === 'NEEDS_INFO');
+    const bindable = !!packet.candidate_id && !!status && packet.same_version
+      && ['review', 'view'].includes(packet.candidate_action)
+      && /^[0-9a-f]{64}$/.test(packet.candidate_sha256 || '');
+    if (!bindable) {
+      if (!packet.candidate_id || !status) {
+        return {label: '缺材料', actor: '你', actionable: false, button: null, text: needsInfo
+          ? '独立审查给出「需补材料」：请打开任务卡查看缺口，补齐后重新送审。'
+          : '没有可定位的原经验卡：请打开任务卡查看审查意见。'};
+      }
+      if (!packet.same_version) {
+        return {label: '旧版材料', actor: '你', actionable: false, button: null,
+          text: '这份材料对应旧版正文，原卡已改版：仅查看当时的回执，不能据此裁决当前正文。'};
+      }
+      return {label: '缺材料', actor: '你', actionable: false, button: null,
+        text: '缺少可核对的正文版本：请从任务卡查看审查意见。'};
+    }
+    if (packet.candidate_action === 'review') {
+      return {review: true, actionable: true, label: '待初审', actor: '你', button: '进入原卡裁决',
+        text: '请到原卡核对正文，再作初审（通过／需要修改／不予采用）。'};
+    }
+    if (status === 'delivery_approved' || status === 'pending_final_review') {
+      return Object.assign({review: false}, validationStep(packet.validation));
+    }
+    const step = {review: false, actionable: actionableStatuses.has(status)};
+    if (status === 'revalidation_required') {
+      Object.assign(step, {label: '待重新验证', actor: '审查节点', button: '查看原卡可用操作',
+        text: '原卡要求重新验证：查看要求与当前操作，不要在本页把它当作已通过。'});
+    } else if (status === 'stale') {
+      Object.assign(step, {label: '已过期 · 版本变化', actor: '你', button: '查看原卡可用操作',
+        text: '复用改动原卡版本已变化：查看版本差异与当前操作，旧材料仅作证据。'});
+    } else if (status === 'publication_failed') {
+      Object.assign(step, {label: '发布待处理', actor: '你', button: '查看原卡可用操作',
+        text: '终审已通过但发布未完成：请在原卡查看发布进度与当前操作。'});
+    } else if (status === 'revision_requested') {
+      Object.assign(step, {label: '待修改', actor: '作者', button: '查看原卡与裁决结果',
+        text: '已退回作者修改：可在原卡查看退回意见，修改版重新送审后再裁决。'});
+    } else {
+      Object.assign(step, {label: '已办结', actor: '—', button: '查看原卡与裁决结果',
+        text: '该候选已有结论：请在原卡查看完整裁决记录；本页不提供操作入口。'});
+    }
+    if (needsInfo) step.text += ' 本次双审含「需补材料」结论，完整证据见下方材料记录。';
+    return step;
+  }
+
   function groupBy(items, identify) {
     const groups = new Map();
     for (const item of items) {
@@ -89,13 +199,11 @@
   function originalCardLink(packet, focusId, primary = false) {
     if (!packet.candidate_id || !packet.candidate_status || !packet.same_version ||
         !['review', 'view'].includes(packet.candidate_action) || !/^[0-9a-f]{64}$/.test(packet.candidate_sha256)) return null;
-    const review = packet.candidate_action === 'review';
-    const actions = review || packet.candidate_status === 'delivery_approved';
-    const label = review ? '进入原卡裁决' : actions ? '查看原卡可用操作' : '查看原卡与裁决结果';
+    const step = nextStep(packet);
     const url = '/?candidate=' + encodeURIComponent(packet.candidate_id) + '&sha=' + packet.candidate_sha256
-      + '&focus=' + (actions ? 'decisions' : 'candidate') + '#review';
-    const anchor = link(label, url, focusId);
-    if (primary && actions) {
+      + '&focus=' + (step.actionable ? 'decisions' : 'candidate') + '#review';
+    const anchor = link(step.button || '查看原卡与裁决结果', url, focusId);
+    if (primary && step.actionable) {
       anchor.className = 'btn primary';
       anchor.style.color = '';
       anchor.style.textDecoration = 'none';
@@ -104,8 +212,12 @@
   }
 
   function renderGroup(packets, groupId) {
+    // 同一候选多哈希时，主按钮、下一步文案和回执只认当前同版材料；
+    // 旧哈希材料仍完整保留在下方历史里，绝不混用回执或正文。
     const latest = packets.find(packet => packet.same_version) || packets[0];
     const candidate = packets.find(packet => packet.candidate_status);
+    const subject = latest;
+    const step = nextStep(subject);
     const decisions = decisionsIn(packets.filter(packet => packet.candidate_sha256 === latest.candidate_sha256));
     const row = element('article');
     row.dataset.materialRow = groupId;
@@ -121,6 +233,12 @@
       if (!latest.same_version) first.append(element('span', '旧版材料', 'pill idle'));
     }
     row.append(first);
+    const next = element('div');
+    next.dataset.materialNext = groupId;
+    next.style.cssText = 'padding:6px 10px;border-left:3px solid var(--accent);background:rgba(0,0,0,.04)';
+    next.append(element('strong', `下一步 · ${step.label} · ${step.actor}`));
+    next.append(document.createTextNode(`：${step.text}`));
+    row.append(next);
     row.append(element('div', ['双审回执', formatTime(latest.ack_at), verdictText(latest)].filter(Boolean).join(' · '), 'foot'));
     if (decisions.length) {
       const decision = decisions[0];
@@ -129,12 +247,12 @@
 
     const links = element('div');
     links.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px 14px';
-    const original = originalCardLink(latest, 'candidate:' + groupId, true);
+    const original = originalCardLink(subject, 'candidate:' + groupId, true);
     if (original) links.append(original);
     links.append(requestLink(latest, 'latest:' + groupId));
     row.append(links);
-    if (latest.candidate_action_reason) {
-      row.append(element('div', latest.candidate_action_reason, 'foot'));
+    if (subject.candidate_action_reason) {
+      row.append(element('div', '原卡提示：' + subject.candidate_action_reason, 'foot'));
     } else if (!candidate) {
       row.append(element('div', '没有关联的原经验卡。可打开任务卡查看审查意见。', 'foot'));
     } else if (!latest.same_version) {
