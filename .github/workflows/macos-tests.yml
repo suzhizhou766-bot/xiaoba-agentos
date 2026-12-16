@@ -1,0 +1,78 @@
+name: macOS 测试
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    name: ${{ matrix.suite }}
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, ingress, architecture, monitor]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: 环境信息
+        run: |
+          sw_vers
+          python -VV
+          command -v sandbox-exec lsof zsh || true
+
+      - name: 运行 ${{ matrix.suite }} 套件
+        id: run
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          python -B development/integrated-candidate/scripts/run_parallel_suites.py . \
+            --suite "${{ matrix.suite }}" --log-dir ci-logs | tee ci-logs/report.json
+
+      - name: 写入摘要
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib, re
+          p = pathlib.Path("ci-logs/report.json")
+          if not p.exists() or not p.read_text().strip():
+              print("### ${{ matrix.suite }}：没有生成报告"); raise SystemExit
+          r = json.loads(p.read_text())
+          s = r["suites"][0]
+          m = s["metrics"]
+          mark = "✅" if r["ok"] else "❌"
+          print(f"### {mark} {s['suite']}")
+          print(f"测试 {m.get('tests',0)}，失败 {m.get('failures',0)}，错误 {m.get('errors',0)}，跳过 {m.get('skipped',0)}，耗时 {s['elapsed_seconds']} 秒")
+          log = pathlib.Path(f"ci-logs/{s['suite']}-baseline.log")
+          if log.exists():
+              heads = re.findall(r"^(?:FAIL|ERROR): (.+)$", log.read_text(errors="replace"), re.M)
+              if heads:
+                  print("\n<details><summary>失败与错误（前 50 条）</summary>\n")
+                  for h in heads[:50]:
+                      print(f"- `{h}`")
+                  print("\n</details>")
+          PY
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.suite }}
+          path: ci-logs/
+          retention-days: 14
