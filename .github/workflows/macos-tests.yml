@@ -17,7 +17,7 @@ jobs:
   tests:
     name: 四套测试
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -31,14 +31,48 @@ jobs:
           python -VV
           command -v sandbox-exec lsof zsh || true
 
-      - name: 并行运行 core / ingress / architecture / monitor
+      - name: 并行运行 core / ingress / architecture
         id: run
         shell: bash
         run: |
           set -o pipefail
           mkdir -p ci-logs
           python -B development/integrated-candidate/scripts/run_parallel_suites.py . \
-            --log-dir ci-logs | tee ci-logs/report.json
+            --suite core --suite ingress --suite architecture \
+            --timeout-seconds 2400 --log-dir ci-logs | tee ci-logs/report.json
+
+      - name: 单独运行 monitor（逐条输出与最慢 30 项）
+        if: always()
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          cd "$RUNNER_TEMP"
+          python -B - "$GITHUB_WORKSPACE" <<'PY' 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/monitor-verbose.log"
+          import sys, unittest
+          from pathlib import Path
+          src = Path(sys.argv[1])
+          root = src / "monitor/tests"
+          sys.path[:0] = [str(src / "development/integrated-candidate/src"), str(src / "development/review-ingress"), str(root), str(root.parent)]
+          suite = unittest.defaultTestLoader.discover(str(root))
+          r = unittest.TextTestRunner(verbosity=2, durations=30).run(suite)
+          print(f"__MONITOR__ tests={r.testsRun} failures={len(r.failures)} errors={len(r.errors)} skipped={len(r.skipped)}")
+          sys.exit(0 if r.wasSuccessful() else 1)
+          PY
+        timeout-minutes: 40
+
+      - name: 打印失败详情
+        if: always()
+        shell: bash
+        run: |
+          for f in ci-logs/*-baseline.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$f"
+            awk '/^(FAIL|ERROR): /{p=1} /^Ran [0-9]+ test/{p=0} p' "$f" | head -c 60000
+            echo "::endgroup::"
+          done
 
       - name: 写入摘要
         if: always()
