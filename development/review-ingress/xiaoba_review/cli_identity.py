@@ -110,24 +110,48 @@ def _last_bytes(text, limit):
     return (text or '').encode('utf-8', 'replace')[-limit:].decode('utf-8', 'replace')
 
 
-def non_event_lines(text, limit=DIAGNOSTIC_SCOPE_BYTES):
-    """text 末尾 limit 字节里不是结构化事件（不能解析成 JSON 的行）的文字。
+def _complete_stdout_lines(text, limit):
+    """Keep only complete lines. A byte window can start inside a tool result."""
+    if not text or limit <= 0:
+        return []
+    tail = text[-limit-1:].encode('utf-8', 'replace')
+    if len(tail) > limit:
+        tail = tail[-limit-1:].partition(b'\n')[2]
+    # JSON strings may contain Unicode line separators. Only LF frames events.
+    return tail.decode('utf-8', 'replace').split('\n')
 
-    流式 CLI 把读过的源码和工具结果都装在 JSON 事件里，这些内容整体丢弃，不参与
-    匹配；只有 CLI 自己打的普通文字（横幅、报错）算诊断材料。被截断的 JSON 行解析
-    不了，也按普通文字留下。
-    """
+
+def non_event_lines(text, limit=DIAGNOSTIC_SCOPE_BYTES):
+    """Only plain diagnostics may reach the classifier or the saved error tail."""
     kept = []
-    for line in _last_bytes(text, limit).splitlines():
+    for line in _complete_stdout_lines(text, limit):
         if not line.strip():
             continue
-        try:
-            if isinstance(json.loads(line.strip()), dict):
-                continue
-        except ValueError:
-            pass
-        kept.append(line)
+        # Fail closed on malformed object events, including a truncated final write.
+        if line.lstrip().startswith('{'):
+            continue
+        kept.append(line.rstrip('\r'))
     return '\n'.join(kept)
+
+
+def _dsh_terminal_500(stdout):
+    """Inspect the final protocol envelope, never tool content or answer text."""
+    lines = _complete_stdout_lines(stdout, DIAGNOSTIC_SCOPE_BYTES)
+    last = next((line for line in reversed(lines) if line.strip()), '')
+    try:
+        event = json.loads(last)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(event, dict) or event.get('type') != 'final' or not event.get('sessionId'):
+        return False
+    reason = event.get('reason')
+    if not isinstance(reason, dict) or reason.get('kind') != 'error':
+        return False
+    error = reason.get('error')
+    if not isinstance(error, dict) or error.get('code') != 'SERVER':
+        return False
+    message = error.get('message')
+    return isinstance(message, str) and re.match(r'^500(?:\s|:|$)', message) is not None
 
 
 def diagnostic_text(stdout, stderr):
@@ -208,7 +232,17 @@ def cli_failure(kind, label, model, returncode, stdout, stderr):
     failure = InteractiveError('cli_failed', label+'调用异常退出，未完成任务卡回执；不自动重试、不换模型、不换后台。')
     # 卡 43：瞬态/永久判定也只看诊断文字；stdout 里的结构化事件（读过的源码、工具
     # 结果）不参与匹配。
-    failure.failure_class = 'transient' if _is_transient_cli_error(
-        _redact_error(diagnostic_text(stdout, stderr))) else 'permanent'
+    from xiaoba_agentos.pool_faults import STOP, diagnostic_code
+    diagnostic = diagnostic_text(stdout, stderr)
+    code = diagnostic_code(diagnostic)
+    if code not in STOP and kind == 'dsh' and _dsh_terminal_500(stdout):
+        code = 'external_upstream'
+    failure.pool_failure_code = code
+    if code == 'external_upstream':
+        failure.failure_class = 'permanent'  # never add an outer retry for a 500
+    else:
+        failure.failure_class = 'transient' if _is_transient_cli_error(
+            _redact_error(diagnostic)) else 'permanent'
+    failure.exit_code = returncode
     failure.error_tail = error_tail(stdout, stderr) or None
     return failure

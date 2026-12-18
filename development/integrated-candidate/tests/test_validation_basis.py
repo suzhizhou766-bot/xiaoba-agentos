@@ -249,7 +249,7 @@ class ValidationBasisTests(unittest.TestCase):
         self.assertEqual(0, self.final_review_event_count(candidate["task_id"]))
 
         with patch("xiaoba_agentos.review_flow.MemoryBridge") as bridge_class:
-            bridge_class.return_value.publish_candidate.return_value = {
+            bridge_class.return_value._publish_candidate_unlocked.return_value = {
                 "path": str(self.root / "vault" / "AgentOS" / f"{candidate['task_id']}.md")
             }
             code, payload = execute_review(

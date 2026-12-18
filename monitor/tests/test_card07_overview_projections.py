@@ -148,7 +148,9 @@ class OverviewProjectionTests(unittest.TestCase):
             raw['node']['test']={'status':'failed'}
             db.execute("UPDATE ri_sources SET data=? WHERE id='B'",(json.dumps(raw),))
             db.execute("INSERT INTO ri_sources VALUES ('TEST-bad','[]')")
-        result=self.view(ov.dynamic_pool_nodes)
+        result=self.view(ov.dynamic_pool_nodes, readiness=lambda _, source: {
+            "ready": source["node"].get("test",{}).get("status") == "passed", "reason":"tested"})
+        self.assertFalse(result["available"])  # Damaged record prevents a confident total.
         self.assertEqual((3,2),(result['enabled'],result['healthy']))
         item=next(v for v in result['nodes'] if v['node_id']=='TEST-new')
         self.assertTrue(item['removed']);self.assertFalse(item['enabled'])

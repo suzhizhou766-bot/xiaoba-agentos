@@ -2,6 +2,11 @@
 """Release tooling entry: submit frozen acceptance context explicitly.
 
 Usage: submit_release_acceptance.py --config CONFIG PROMPT [submit options]
+  --preflight-round N --preflight-deferred-ledger LEDGER
+  From round 2 add --preflight-previous-root AGENTOS --preflight-previous-db DB
+  --preflight-previous-task ID --material DIFF --material CHECKLIST
+  Round 4 stops for the owner. Only the owner may request a terminal decision
+  with --preflight-confirm-continuation. A flag alone never grants permission.
   --preflight-expected-version VERSION
   --preflight-predecessor-sha256 SHA256
   --preflight-project-root PATH --preflight-assistant-root PATH
@@ -20,6 +25,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import sqlite3
 
 
 def _extract_preflight(parser, argv):
@@ -33,6 +39,12 @@ def _extract_preflight(parser, argv):
     rest = []
     index = 0
     simple = {
+        '--preflight-round': ('round', True),
+        '--preflight-confirm-continuation': ('confirm_continuation', False),
+        '--preflight-deferred-ledger': ('ledger', True),
+        '--preflight-previous-root': ('previous_root', True),
+        '--preflight-previous-db': ('previous_db', True),
+        '--preflight-previous-task': ('previous_task', True),
         '--preflight-expected-version': ('expected_version', True),
         '--preflight-predecessor-sha256': ('predecessor_sha256', True),
         '--preflight-project-root': ('project_root', True),
@@ -51,6 +63,8 @@ def _extract_preflight(parser, argv):
         option, sep, inline = item.partition('=')
         if option in simple:
             key, takes_value = simple[option]
+            if takes_value and pf.get(key) is not None:
+                parser.error(f'{option} repeated')
             if takes_value:
                 value = inline if sep else (argv[index + 1] if index + 1 < len(argv) else None)
                 if not value or (not sep and value.startswith('--')):
@@ -151,6 +165,8 @@ def run_preflight(pf, *, require_dispatch_context=True):
         reviewers=pf['reviewer'],
         authors=pf['author'],
         executors=pf['executor'],
+        deferred_ledger=Path(pf['ledger']) if pf.get('ledger') else None,
+        require_ui_lineage=require_dispatch_context,
     )
     missing = _dispatch_context_gaps(pf)
     report['checks']['dispatch_context'] = {
@@ -176,13 +192,44 @@ def main(argv=None):
     parser = argparse.ArgumentParser(add_help=False)
     rest, pf = _extract_preflight(parser, raw)
     report = run_preflight(pf, require_dispatch_context=not pf['preflight_only'])
+    # Preserve the no-context offline report. It is never a dispatch permit.
+    plan = None
+    checks = report['checks']
+    checks['release_review'] = {'checked': False}
+    if report['ok'] and (not pf['preflight_only'] or pf.get('round') or pf.get('confirm_continuation')):
+        from review_round import DecisionRequired
+        try:
+            if not pf.get('round') or _dispatch_context_gaps(pf):
+                raise ValueError('需要审查轮次及完整预检身份和目录')
+            if not checks['ui_lineage']['verified'] or checks['ui_manifest']['reverse'] != 'ok':
+                raise ValueError('未完成双向界面检查')
+            from xiaoba_agentos.cli import build_parser
+            from review_round import prepare
+            from xiaoba_agentos.review_binding import digest
+            parsed = build_parser().parse_args(arguments(raw))
+            plan, prompt = prepare(pf, parsed, report)
+            checks['pool_nodes'] = {'checked': True, 'reviewers': sorted(plan['pool']),
+                                    'host': bool(plan['host']), 'independent': 2}
+            checks['release_review'] = {'checked': True, 'plan_sha256': digest(plan),
+                'round': plan['round'], 'mode': plan['mode'], 'changed': plan['changed']}
+        except DecisionRequired as exc:
+            report['ok'] = False
+            report['issues'].append(dict(code='review_decision_required',message=str(exc)))
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error) as exc:
+            report['ok'] = False
+            report['issues'].append(dict(code='release_review_blocked', message=str(exc)))
+    report.pop('report_sha256', None)
+    report['report_sha256'] = hashlib.sha256(
+        json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     print(json.dumps(report, ensure_ascii=False, indent=2), file=sys.stderr)
     if not report['ok'] or pf['preflight_only']:
         # Fail closed: no task submitted, no model dispatched, no retrieval event.
+        if any(item['code']=='review_decision_required' for item in report['issues']):
+            return 2
         return 0 if report['ok'] else 1
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
     from xiaoba_agentos.cli import main as cli_main
-    return cli_main(arguments(raw))
+    return cli_main(arguments(raw), review_packet=(plan, prompt))
 
 
 if __name__ == '__main__':

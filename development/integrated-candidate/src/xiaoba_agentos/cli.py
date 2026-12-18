@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import signal
 import sqlite3
@@ -14,7 +15,10 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from xml.parsers import expat
+from xml.sax.saxutils import escape
 
+from . import install_safety
 from . import retained as retained_objects
 from .config import AgentConfig, AppConfig, ConfigError
 from .bridge import UnixBridge, dispatch, _submission_result
@@ -41,8 +45,9 @@ from .routing import AGENTOS_MULTI, DIRECT, REVIEW, ASK_USER, decide_route, adju
 from .recovery import start_session_health
 from .release import is_prose_doc_path
 from .skills import SkillRegistry, SkillRegistryError
-from .task_context import freeze_context, freeze_materials, read_context_file
+from .task_context import freeze_context, freeze_materials, read_context_file, validate_task_input
 from .store import EventStore, MEMORY_TERMINAL_STATES, terminal_reregistration_error
+from .store_events import DatabaseInitializationError
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
@@ -375,7 +380,7 @@ def _load(path: str, initialize: bool = True) -> tuple:
     config = AppConfig.load(Path(path))
     store = EventStore(config.database_path)
     if initialize:
-        store.initialize()
+        store.initialize(allow_migration=False)
     try:
         from .workday_ledger import configure
         configure(store,config)
@@ -404,11 +409,13 @@ def _submit_task(
     work_task_id: Optional[str] = None,
     no_work_task: bool = False,
     release_acceptance: bool = False,
+    review_plan: Optional[dict] = None,
     host: Optional[dict] = None,
     needs_review: bool = True,
     memory_bridge_cls: Any = None,
     skill_registry_cls: Any = None,
 ) -> str:
+    validate_task_input(prompt, context=task_context)
     if release_acceptance and experience_trial is not None:
         raise ValueError("release acceptance cannot also be an experience trial")
     if task_purpose == "release_acceptance" and not release_acceptance:
@@ -542,6 +549,15 @@ def _submit_task(
         snapshot["knowlp_context_hash"] = hashlib.sha256(b"").hexdigest()
         snapshot.update(skills=[], skill_context="", skill_context_hash=hashlib.sha256(b"").hexdigest())
         hits = []
+    if review_plan is not None:
+        from .review_binding import require, verify_snapshot
+        require(release_acceptance and review_plan['config'] == config.config_sha256,
+                '审查身份或配置绑定不符')
+        verify_snapshot(review_plan, snapshot, prompt)
+        snapshot['release_review'] = review_plan
+        snapshot['author_ids'] = review_plan['authors']
+        snapshot['executor_ids'] = review_plan['executors']
+        idempotency_key = 'release-review:' + review_plan['version'] + ':' + str(review_plan['round'])
     task_id = store.submit(
         prompt,
         int(config.worker["max_attempts"]),
@@ -681,17 +697,31 @@ def _demo_config(config: AppConfig) -> AppConfig:
     return AppConfig(config.path, raw)
 
 
-def _render_launchagent(config: AppConfig) -> Path:
+def _launchagent_text(config: AppConfig) -> str:
+    """Render and validate the plist without creating a file or launching a subprocess."""
     template = config.project_dir / "launchd" / "com.xiaoba.agentos.plist.template"
+    values = {
+        "PROJECT_DIR": config.project_dir,
+        "CONFIG": config.path,
+        "NODE_DIR": Path(config.integrations["node_command"]).parent,
+        "RUNNER_EXECUTABLE": _runner_app_path() / "Contents" / "MacOS" / RUNNER_EXECUTABLE_NAME,
+    }
+    rendered = template.read_text(encoding="utf-8")
+    for key, value in values.items():
+        rendered = rendered.replace(f"@@{key}@@", escape(str(value)))
+    try:
+        parsed = plistlib.loads(rendered.encode("utf-8"))
+    except (ValueError, OSError, expat.ExpatError) as exc:
+        raise ValueError("LaunchAgent 模板不是有效的 plist") from exc
+    if not isinstance(parsed, dict) or parsed.get("Label") != "com.xiaoba.agentos":
+        raise ValueError("LaunchAgent 模板的服务标识不正确")
+    return rendered
+
+
+def _render_launchagent(config: AppConfig) -> Path:
+    rendered = _launchagent_text(config)
     target = config.project_dir / "artifacts" / "com.xiaoba.agentos.plist"
     target.parent.mkdir(parents=True, exist_ok=True)
-    rendered = (
-        template.read_text(encoding="utf-8")
-        .replace("@@PROJECT_DIR@@", str(config.project_dir))
-        .replace("@@CONFIG@@", str(config.path))
-        .replace("@@NODE_DIR@@", str(Path(config.integrations["node_command"]).parent))
-        .replace("@@RUNNER_EXECUTABLE@@", str(_runner_app_path() / "Contents" / "MacOS" / RUNNER_EXECUTABLE_NAME))
-    )
     target.write_text(rendered, encoding="utf-8")
     return target
 
@@ -856,76 +886,148 @@ def _set_agents(config: AppConfig, names: list, enabled: bool) -> Dict[str, Any]
     return {"updated": names, "enabled": enabled}
 
 
+_INSTALL_START_TIMEOUT = 120.0
+
+
+def _runner_executable() -> Path:
+    return _runner_app_path() / "Contents" / "MacOS" / RUNNER_EXECUTABLE_NAME
+
+
+def _launchctl(command: str, *arguments: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            ["/bin/launchctl", command, *arguments], text=True,
+            capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise install_safety.ServiceStateError(f"无法完成 launchctl {command}（{type(exc).__name__}）") from exc
+
+
 def _launchctl_print(domain: str, label: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["/bin/launchctl", "print", f"{domain}/{label}"],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    return _launchctl("print", f"{domain}/{label}")
 
 
-def _wait_service_unloaded(domain: str, label: str, timeout_seconds: float = 10.0) -> bool:
+def _install_service_scene(config: AppConfig, destination: Path, domain: str, label: str) -> Tuple[bool, set[int]]:
+    current = _launchctl_print(domain, label)
+    loaded = install_safety.launchd_loaded(current)
+    runner = install_safety.verify_launchd_job(current, destination, _runner_executable()) if loaded else None
+    workers = install_safety.bound_workers(config.path)
+    if workers and (runner is None or len(workers) != 1 or workers[0][1] != runner):
+        raise install_safety.ServiceStateError("存在不属于该 Runner 的 Worker 或重复实例；不启停、不替换")
+    return loaded, {pid for pid, _ in workers}
+
+
+def _check_plist_binding(snapshot: install_safety.PlistSnapshot, config: AppConfig, label: str) -> None:
+    try:
+        data = plistlib.loads(snapshot.data)
+        matched = (data["Label"] == label and data["ProgramArguments"] == [str(_runner_executable())]
+                   and data["EnvironmentVariables"]["XIAOBA_CONFIG"] == str(config.path)
+                   and data["EnvironmentVariables"]["XIAOBA_PROJECT_DIR"] == str(config.project_dir / "launchd/worker"))
+    except (KeyError, OSError, ValueError, TypeError, expat.ExpatError):
+        matched = False
+    if not matched:
+        raise install_safety.ServiceStateError("原服务 plist 与当前配置或 Runner 不符；请人工核对，不覆盖")
+
+
+def _wait_service_unloaded(config: AppConfig, domain: str, label: str, timeout_seconds: float = 10.0) -> bool:
     deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        if _launchctl_print(domain, label).returncode != 0:
+    while True:
+        if (not install_safety.launchd_loaded(_launchctl_print(domain, label))
+                and not install_safety.bound_workers(config.path)):
             return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.25)
-    return False
+
+
+def _require_service_quiescent(config: AppConfig, domain: str, label: str) -> None:
+    if (install_safety.launchd_loaded(_launchctl_print(domain, label))
+            or install_safety.bound_workers(config.path)):
+        raise install_safety.ServiceStateError("当前服务或 Worker 未证实已停止；不替换任何状态")
+
+
+def _stop_install_service(config: AppConfig, destination: Path, domain: str, label: str) -> set[int]:
+    exists, pids = _install_service_scene(config, destination, domain, label)
+    if exists:
+        stopped = _launchctl("bootout", f"{domain}/{label}")
+        if stopped.returncode != 0:
+            raise install_safety.ServiceStateError(f"LaunchAgent 停止失败（launchctl={stopped.returncode}）；未覆盖")
+        if not _wait_service_unloaded(config, domain, label):
+            raise install_safety.ServiceStateError("LaunchAgent 或 Worker 在等待期内未退出；未覆盖")
+    return pids
+
+
+def _wait_install_worker(config: AppConfig, destination: Path, domain: str, label: str,
+                         started_after: float, previous_pids: set[int]) -> Tuple[Optional[dict], str]:
+    deadline = time.monotonic() + _INSTALL_START_TIMEOUT
+    diagnostic = "Worker 尚未就绪"
+    while True:
+        current = _launchctl_print(domain, label)
+        if install_safety.launchd_loaded(current):
+            runner = install_safety.verify_launchd_job(current, destination, _runner_executable())
+            workers = install_safety.bound_workers(config.path)
+            if workers and (runner is None or len(workers) != 1 or workers[0][1] != runner):
+                raise install_safety.ServiceStateError("检测到重复或脱离 Runner 的 Worker")
+            if install_safety.launchd_field(current, "state") == "running" and runner is not None:
+                status = _worker_runtime_status(config)
+                if install_safety.fresh_worker(config, runner_pid=runner, runtime=status,
+                                               started_after=started_after, previous_pids=previous_pids,
+                                               workers=workers):
+                    return status, ""
+                diagnostic = "Worker 进程、启动代际、配置、数据库或源码身份尚未对齐"
+            else:
+                last_exit = install_safety.launchd_field(current, "last exit code")
+                state = install_safety.launchd_field(current, "state")
+                diagnostic = f"LaunchAgent 状态：{state or '未知'}，最近退出：{last_exit or '未记录'}"
+        if time.monotonic() >= deadline:
+            return None, diagnostic
+        time.sleep(0.5)
 
 
 def _rollback_service(
     config: AppConfig,
     destination: Path,
-    backup: Optional[bytes],
+    previous: Optional[install_safety.PlistSnapshot],
+    installed: Optional[install_safety.PlistSnapshot],
     domain: str,
     label: str,
     was_loaded: bool,
+    previous_pids: set[int],
 ) -> Optional[str]:
-    """Take the failed new plist out of place and put the original back.
-
-    Both callers run only after the new plist replaced `destination`, so what
-    is moved aside is the failed new configuration, never the original. The
-    original is staged from memory first, so no failure in between leaves
-    `destination` empty. Returns the failed copy's path, or None when there
-    was nothing to move (then no backups directory is created either).
-    """
-    current = _launchctl_print(domain, label)
-    if current.returncode == 0:
-        subprocess.run(
-            ["/bin/launchctl", "bootout", f"{domain}/{label}"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        _wait_service_unloaded(domain, label)
-    staged = None
-    if backup is not None:
-        staged = destination.with_suffix(".plist.agentos-restore")
-        staged.write_bytes(backup)
+    """Restore only this install's plist, and never claim a restart without readback."""
+    install_safety.require_plist(destination, installed)
+    stopped_pids = _stop_install_service(config, destination, domain, label)
+    _require_service_quiescent(config, domain, label)
+    install_safety.require_plist(destination, installed)
+    staged = install_safety.staged_plist(destination, previous.data, previous.mode, "restore") if previous else None
     failed_copy: Optional[Path] = None
-    if destination.exists():
-        failed_copy = config.runtime_dir / "backups" / "launchd" / f"failed-install-{time.time_ns()}.plist"
-        failed_copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(destination), str(failed_copy))
-    if staged is not None:
-        try:
-            os.replace(str(staged), str(destination))
-        except OSError as exc:
-            # The failed plist is already moved aside; the original bytes are
-            # still in `staged`, which is left in place so it can be put back by
-            # hand (round 31: the error used to leave no trace of it).
-            raise RuntimeError(
-                f"原服务配置未能放回原处：{exc}；原配置内容保存在 {staged}，"
-                f"失败的新配置在 {failed_copy}，请用户处理"
-            ) from exc
-        if was_loaded:
-            subprocess.run(
-                ["/bin/launchctl", "bootstrap", domain, str(destination)],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
+    try:
+        _require_service_quiescent(config, domain, label)
+        install_safety.require_plist(destination, installed)
+        if installed is not None:
+            failed_copy = config.runtime_dir / "backups" / "launchd" / f"failed-install-{time.time_ns()}.plist"
+            _secure_directory(failed_copy.parent)
+            # Rename only the failed new object; do not copy any original object or cross filesystems.
+            if failed_copy.exists() or failed_copy.is_symlink():
+                raise install_safety.ServiceStateError("保留位置已被占用，未移动失败配置")
+            os.rename(destination, failed_copy)
+        if staged is not None:
+            install_safety.require_plist(destination, None)
+            os.replace(staged, destination)
+    except (OSError, install_safety.ServiceStateError) as exc:
+        retained = [str(p) for p in (staged, failed_copy) if p is not None and p.exists()]
+        note = "；保留位置：" + "、".join(retained) if retained else ""
+        raise install_safety.ServiceStateError(f"原服务配置未能放回原处：{exc}{note}") from exc
+    restored = install_safety.plist_snapshot(destination)
+    if ((restored is None) != (previous is None)
+            or (restored and previous and (restored.data, restored.mode) != (previous.data, previous.mode))):
+        raise install_safety.ServiceStateError("原服务配置回验不一致；请人工核对")
+    if was_loaded:
+        if not _restart_existing_service(config, domain, label, destination, True, previous_pids | stopped_pids):
+            kept = f"；已移走的失败配置：{failed_copy}" if failed_copy else ""
+            raise install_safety.ServiceStateError(f"原 plist 已写回，但原服务重启失败或未证实就绪{kept}")
+    else:
+        _require_service_quiescent(config, domain, label)
     return str(failed_copy) if failed_copy is not None else None
 
 
@@ -1031,7 +1133,10 @@ def _database_needs_migration(store: EventStore) -> bool:
     if not store.path.is_file():
         return False
     status = store.schema_status()
-    return not (status.get("ok") and status.get("current_version") == status.get("expected_version"))
+    current, expected = status.get("current_version"), status.get("expected_version")
+    if type(current) is not int or type(expected) is not int or current > expected:
+        raise DatabaseInitializationError("拒绝迁移：数据库结构版本较新或无法确认，请先核对部署版本")
+    return not (status.get("ok") and current == expected)
 
 
 def _prepare_database_for_install(
@@ -1076,24 +1181,30 @@ def _restore_database(store: EventStore, backup: Path) -> None:
     os.replace(staged, store.path)
 
 
-def _restart_existing_service(domain: str, destination: Path, was_loaded: bool) -> Optional[bool]:
-    """Bring the old service back; None when there was nothing to restart.
-
-    The result is returned, not swallowed: an error message must not say the
-    old service is running again when launchctl refused it (round-37 review).
-    """
-    if not (was_loaded and destination.is_file()):
+def _restart_existing_service(config: AppConfig, domain: str, label: str, destination: Path,
+                              was_loaded: bool, previous_pids: set[int]) -> Optional[bool]:
+    """True means both bootstrap and fresh Worker readback passed, never just rc=0."""
+    if not was_loaded:
         return None
-    started = subprocess.run(
-        ["/bin/launchctl", "bootstrap", domain, str(destination)],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    return started.returncode == 0
+    try:
+        prior = install_safety.plist_snapshot(destination)
+        if prior is None:
+            return False
+        _check_plist_binding(prior, config, label)
+        _require_service_quiescent(config, domain, label)
+        install_safety.require_config(config)
+        boundary = time.time()
+        started = _launchctl("bootstrap", domain, str(destination))
+        if started.returncode != 0:
+            return False
+        runtime, _ = _wait_install_worker(config, destination, domain, label, boundary, previous_pids)
+        install_safety.require_plist(destination, prior)
+        return runtime is not None
+    except (OSError, ValueError, subprocess.TimeoutExpired, install_safety.ServiceStateError):
+        return False
 
 
-_RESTART_FAILED = "，但原服务重启失败（launchctl bootstrap 未成功），请用 launchctl print 检查并手动启动"
+_RESTART_FAILED = "，但原服务重启失败或未证实就绪；请核对 launchctl 和 Worker 状态，勿连续重试"
 
 
 def _doctor_failure_reason(result: Dict[str, Any]) -> str:
@@ -1149,172 +1260,142 @@ def _install_service(config: AppConfig, store: EventStore, backup_database: bool
         detail = "；".join(problems) if problems else "安装前基础检查未通过"
         raise RuntimeError(f"安装前检查未通过：{detail}")
     _secure_directory(config.runtime_dir)
+    with install_safety.install_lock(config.runtime_dir):
+        return _install_service_locked(config, store, backup_database)
+
+
+def _install_service_locked(config: AppConfig, store: EventStore, backup_database: bool) -> Dict[str, Any]:
+    domain = f"gui/{os.getuid()}"
+    label = "com.xiaoba.agentos"
+    destination = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+    previous = install_safety.plist_snapshot(destination)
+    loaded, previous_pids = _install_service_scene(config, destination, domain, label)
+    if loaded:
+        if previous is None:
+            raise install_safety.ServiceStateError("已注册服务的原 plist 不在现场；不停止或重装")
+        _check_plist_binding(previous, config, label)
     _secure_directory(config.runtime_dir / "logs")
     runner = _verify_runner_app(_runner_app_path())
     if not runner["ok"]:
-        # Keep service installation self-contained.  A stale plist pointing
-        # at a missing Runner app makes the worker look installed while it can
-        # never start; build and verify the signed helper before bootstrapping
-        # launchd instead.  `runner` is kept: a rebuilt Runner may have had to
-        # leave the replaced bundle outside the Trash, and that notice has to
-        # reach the user through this command's own result.
+        if loaded:
+            raise install_safety.ServiceStateError("原服务已注册但 Runner 校验失败；不覆盖运行中的 Runner，请人工核对")
         runner = _build_runner_app(config)
-    # A rebuilt Runner may have had to leave the replaced bundle in the runtime
-    # directory when the Trash was unavailable, and says so only through
-    # ``previous_runner``.  That notice used to travel with the success result
-    # alone, so every later failure dropped it and the user never learned that an
-    # old Runner is still sitting in the runtime directory.  Take it once here
-    # and append it to every error raised from this point on.
     runner_notice = runner.get("previous_runner")
     notice_suffix = f"；旧 Runner 提示：{runner_notice}" if runner_notice else ""
     try:
         rendered = _render_launchagent(config)
-        lint = subprocess.run(["/usr/bin/plutil", "-lint", str(rendered)], text=True, capture_output=True, check=False)
+        lint = subprocess.run(["/usr/bin/plutil", "-lint", str(rendered)], text=True,
+                              capture_output=True, timeout=10, check=False)
         if lint.returncode != 0:
-            raise RuntimeError(f"{lint.stderr or lint.stdout}{notice_suffix}")
-        destination = Path.home() / "Library" / "LaunchAgents" / rendered.name
+            raise RuntimeError(lint.stderr or lint.stdout)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        # The previous LaunchAgent is kept in memory only, for rolling back this
-        # invocation; no backup file is written (user rule, B03).
-        backup: Optional[bytes] = destination.read_bytes() if destination.exists() else None
-    except Exception as exc:
-        # The Runner notice must survive these early failures too: a rerun finds
-        # the rebuilt Runner valid and never reports it again (round 33).
-        if not notice_suffix or notice_suffix in str(exc):
-            raise
+        install_safety.require_plist(destination, previous)
+        rendered_snapshot = install_safety.plist_snapshot(rendered)
+        if rendered_snapshot is None:
+            raise RuntimeError("生成的 plist 已不存在")
+        _check_plist_binding(rendered_snapshot, config, label)
+        install_safety.require_config(config)
+        if loaded:
+            previous_pids |= _stop_install_service(config, destination, domain, label)
+        _require_service_quiescent(config, domain, label)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"准备服务配置失败：{exc}{notice_suffix}") from exc
-    domain = f"gui/{os.getuid()}"
-    label = "com.xiaoba.agentos"
-    loaded = _launchctl_print(domain, label).returncode == 0
-    if loaded:
-        stopped = subprocess.run(
-            ["/bin/launchctl", "bootout", f"{domain}/{label}"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if stopped.returncode != 0:
-            raise RuntimeError(f"旧 LaunchAgent 无法停止，未覆盖：{stopped.stderr or stopped.stdout}{notice_suffix}")
-        if not _wait_service_unloaded(domain, label):
-            raise RuntimeError(f"旧 LaunchAgent 在 10 秒内未完全退出，未覆盖；请稍后重试{notice_suffix}")
+
+    def restart_prior() -> Optional[bool]:
+        try:
+            install_safety.require_plist(destination, previous)
+        except (OSError, install_safety.ServiceStateError):
+            return False
+        return _restart_existing_service(config, domain, label, destination, loaded, previous_pids)
+
     try:
+        install_safety.require_config(config)
+        _require_service_quiescent(config, domain, label)
         database_backup = _prepare_database_for_install(config, store, backup_database)
     except Exception as exc:
-        restart_note = _RESTART_FAILED if _restart_existing_service(domain, destination, loaded) is False else ""
-        # Re-raise the original exception, type and text intact, with the Runner
-        # notice appended: this path is a refusal or an OSError from the database
-        # step, and rewriting it into a RuntimeError would hide what went wrong.
-        if not notice_suffix and not restart_note:
-            raise
-        if len(exc.args) == 1 and isinstance(exc.args[0], str):
-            exc.args = (exc.args[0] + restart_note + notice_suffix,)
-            raise
-        # An OSError carries (errno, strerror): keep it as the cause and say both
-        # what failed and where the old Runner is (round-23 review).
+        restart_note = _RESTART_FAILED if restart_prior() is False else ""
         raise RuntimeError(f"数据库准备失败：{exc}{restart_note}{notice_suffix}") from exc
     try:
-        store.initialize()
+        store.initialize(allow_migration=database_backup is not None)
         migrated = doctor(config, store)
         if not _service_ready(config, migrated):
-            # Only an authorized migration (it always leaves a backup) may be
-            # called one; a current database was just initialized (round-42 review).
             stage = "迁移后" if database_backup else "初始化后（数据库无需迁移）"
             raise RuntimeError(f"{stage} doctor 未通过：{_doctor_failure_reason(migrated)}")
     except Exception as exc:
         if database_backup:
-            _restore_database(store, database_backup)
-        restart_note = _RESTART_FAILED if _restart_existing_service(domain, destination, loaded) is False else ""
+            try:
+                _require_service_quiescent(config, domain, label)
+                _restore_database(store, database_backup)
+            except Exception as restore_error:
+                raise RuntimeError(f"数据库初始化或校验失败：{exc}；数据库恢复未完成：{restore_error}；未启动服务{notice_suffix}") from exc
+        restart_note = _RESTART_FAILED if restart_prior() is False else ""
         recovery = "已恢复数据库备份" if database_backup else "本次未创建数据库备份"
-        raise RuntimeError(
-            f"数据库初始化或校验失败，{recovery}；已执行原服务恢复步骤{restart_note}：{exc}{notice_suffix}"
-        ) from exc
-    staged = destination.with_suffix(".plist.agentos-new")
+        raise RuntimeError(f"数据库初始化或校验失败，{recovery}；已执行原服务恢复步骤{restart_note}：{exc}{notice_suffix}") from exc
+
+    database_note = "；服务回滚不回退已迁移的数据库，保留授权备份" if database_backup else ""
+    staged = None
+    expected = None
     try:
+        install_safety.require_config(config)
+        _require_service_quiescent(config, domain, label)
         rotated_logs = _rotate_worker_logs(config)
-        shutil.copy2(rendered, staged)
-        os.replace(str(staged), str(destination))
+        staged = install_safety.staged_plist(destination, rendered_snapshot.data, rendered_snapshot.mode, "new")
+        expected = install_safety.plist_snapshot(staged)
+        if expected is None:
+            raise install_safety.ServiceStateError("待安装配置已不存在")
+        _require_service_quiescent(config, domain, label)
+        install_safety.require_config(config)
+        install_safety.require_plist(destination, previous)
+        os.replace(staged, destination)
     except Exception as exc:
-        # The old service is already stopped here: put its plist back from
-        # memory, bring it up again, then report (round-23 review).
-        # The staged file is a half-written temporary copy of `rendered` (which
-        # stays where it is), never an installed configuration: it is cleared,
-        # not moved to .runtime/backups. Only an installed new plist that then
-        # fails to start is moved aside, by _rollback_service (round-43 review).
-        if staged.exists():
-            staged.unlink()
-        if backup is not None and (not destination.exists() or destination.read_bytes() != backup):
-            restored = destination.with_suffix(".plist.agentos-restore")
-            restored.write_bytes(backup)
-            os.replace(str(restored), str(destination))
-        restarted = _restart_existing_service(domain, destination, loaded)
+        retained_stage = ""
+        if staged is not None:
+            try:
+                candidate = install_safety.plist_snapshot(staged)
+                if candidate is not None:
+                    install_safety.require_plist(staged, expected)
+                    staged.unlink()
+            except (OSError, install_safety.ServiceStateError):
+                retained_stage = f"；无法确认临时配置归属，保留：{staged}"
+        restarted = restart_prior()
         if restarted is False:
-            restart_text = "已写回原服务配置" + _RESTART_FAILED
+            restart_text = "未证实原服务恢复" + _RESTART_FAILED
         elif restarted is None:
-            restart_text = "已写回原服务配置（原服务此前未加载，未重启）"
+            restart_text = "原服务此前未加载，未重启"
         else:
-            restart_text = "已写回原服务配置并重启原服务"
-        raise RuntimeError(f"写入新的服务配置前失败，{restart_text}：{exc}{notice_suffix}") from exc
-    started = subprocess.run(["/bin/launchctl", "bootstrap", domain, str(destination)], text=True, capture_output=True, check=False)
-    if started.returncode != 0:
-        failed_copy = _rollback_service(config, destination, backup, domain, label, loaded)
-        # The rollback leaves the new plist aside for diagnosis; that path is the
-        # user's only way back to it.  The 8-second branch below already reports
-        # it, and this branch used to drop it, so say the same thing here.
+            restart_text = "原服务配置仍在，并已回验原服务重启"
+        raise RuntimeError(f"写入新的服务配置前失败，{restart_text}：{exc}{retained_stage}{notice_suffix}{database_note}") from exc
+
+    failure = "LaunchAgent 启动失败"
+    try:
+        install_safety.require_plist(destination, expected)
+        _require_service_quiescent(config, domain, label)
+        install_safety.require_config(config)
+        boundary = time.time()
+        started = _launchctl("bootstrap", domain, str(destination))
+        if started.returncode != 0:
+            raise install_safety.ServiceStateError(f"launchctl bootstrap={started.returncode}")
+        failure = "LaunchAgent 未保持运行"
+        runtime, diagnostic = _wait_install_worker(config, destination, domain, label, boundary, previous_pids)
+        if runtime is None:
+            raise install_safety.ServiceStateError(diagnostic)
+        install_safety.require_plist(destination, expected)
+        return {
+            "status": "installed_and_running",
+            "path": str(destination),
+            "previous_launchagent_kept_in_memory": previous is not None,
+            "previous_runner": runner_notice,
+            "database_backup": str(database_backup) if database_backup else None,
+            "runtime": runtime,
+            "rotated_logs": rotated_logs,
+        }
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        try:
+            failed_copy = _rollback_service(config, destination, previous, expected, domain, label, loaded, previous_pids)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as restore_error:
+            raise RuntimeError(f"{failure}，回滚未完成（rollback_incomplete）：{exc}；{restore_error}{notice_suffix}{database_note}") from exc
         kept = f"失败副本：{failed_copy}" if failed_copy else "没有留下失败副本"
-        raise RuntimeError(
-            f"LaunchAgent 启动失败，已回滚：{started.stderr or started.stdout}；{kept}{notice_suffix}"
-        )
-    deadline = time.monotonic() + 8
-    snapshot = ""
-    while time.monotonic() < deadline:
-        current = _launchctl_print(domain, label)
-        snapshot = current.stdout
-        if current.returncode == 0 and "state = running" in snapshot and "pid =" in snapshot:
-            runtime = _worker_runtime_status(config)
-            if runtime.get("ok"):
-                return {
-                    "status": "installed_and_running",
-                    "path": str(destination),
-                    "previous_launchagent_kept_in_memory": backup is not None,
-                    # A replaced Runner that could not be trashed is kept in the
-                    # runtime directory; the notice from the rebuild travels with
-                    # the install result instead of being dropped here.
-                    "previous_runner": runner_notice,
-                    "database_backup": str(database_backup) if database_backup else None,
-                    "runtime": runtime,
-                    "rotated_logs": rotated_logs,
-                }
-        time.sleep(0.5)
-    # Sample before rolling back: _rollback_service boots the job out, after
-    # which launchctl has nothing left to report.  Take one line per key rather
-    # than the first line matching either key, otherwise `state = spawn
-    # scheduled` shadows `last exit code = 78: EX_CONFIG` and the only clue
-    # that distinguishes a launchd-level spawn failure from a Runner-level one
-    # is silently dropped.
-    final = _launchctl_print(domain, label).stdout or snapshot
-    final_lines = [line.strip() for line in final.splitlines()]
-
-    def _first(key: str) -> Optional[str]:
-        return next((line for line in final_lines if line.startswith(key)), None)
-
-    state = "；".join(
-        fact for fact in (_first("state ="), _first("pid ="), _first("last exit code =")) if fact
-    ) or "no launchd state"
-    failed_copy = _rollback_service(config, destination, backup, domain, label, loaded)
-    error_log = config.runtime_dir / "logs" / "worker.err.log"
-    diagnostic = (
-        error_log.read_text(encoding="utf-8", errors="replace")[-4000:] if error_log.is_file() else ""
-    )
-    hint = ""
-    if ("can't open input file" in diagnostic or "Operation not permitted" in diagnostic) and "/Documents/" in diagnostic:
-        hint = "；macOS 隐私控制拒绝 Runner 读取 Documents，请在完全磁盘访问权限中启用“小八 AgentOS Runner”"
-    elif "ModuleNotFoundError" in diagnostic:
-        hint = "；后台 Python 未找到 AgentOS 模块，请检查服务入口与安装目录"
-    elif not diagnostic.strip() and _first("last exit code ="):
-        hint = "；worker.err.log 为空说明进程在写下任何日志前就退出了，该退出码来自 launchd/xpcproxy 而非 Runner 自身"
-    kept = f"失败副本：{failed_copy}" if failed_copy else "没有留下失败副本"
-    raise RuntimeError(f"LaunchAgent 未保持运行，已回滚（{state}{hint}；{kept}）{notice_suffix}")
-
+        raise RuntimeError(f"{failure}，服务已回滚：{exc}；{kept}{notice_suffix}{database_note}") from exc
 
 
 from .cli_groups.parser_spec import (
@@ -1332,93 +1413,34 @@ from .cli_groups.memory_ops import dispatch_memory_and_review
 
 
 
+# Keep the historical command bindings; dispatch implementations live with
+# the other command groups. Imports are lazy to avoid a facade load cycle.
 def _content_index_command(config: AppConfig, args: Any) -> int:
-    """内容的发布动作。价值文件直接重建索引；技能走草稿、审查、发布三步，正式位置的技能不就地改。"""
-    from . import content_index
-
-    try:
-        if args.command == "knowledge-index-rebuild":
-            index = content_index.build_knowledge_index(config.knowledge_index.parent)
-            content_index.write_index(config.knowledge_index, index)
-            _print({"ok": True, "index": str(config.knowledge_index), "entries": len(index["entries"])}, True)
-            return _content_notes_sync(config, False)
-        override = None
-        if args.entry is not None:
-            try:
-                override = json.loads(args.entry.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise content_index.ContentIndexError(f"技能条目文件不可读：{exc}") from exc
-            if not isinstance(override, dict):
-                raise content_index.ContentIndexError("技能条目文件必须是一个 JSON 对象")
-        entry = content_index.draft_entry(config.skills_root, args.skill_id, args.draft, override)
-        prompt = content_index.review_prompt(entry, args.draft)
-        if args.command == "skill-review-prompt":
-            print(prompt, end="")
-            return 0
-        from .pool_dispatch import skill_publish_review_roster
-        reviewers, independence_map = skill_publish_review_roster(config)
-        problems = content_index.review_problems(
-            config.database_path, args.review_task, prompt, reviewers, independence_map=independence_map,
-        )
-        result = {"ok": not problems, "skill": args.skill_id, "review_task": args.review_task, "index": str(config.skills_index)}
-        if problems:
-            result.update(status="blocked", problems=problems)
-            _print(result, True)
-            return 1
-        result["changes"] = content_index.publish_skill(config.skills_root, config.skills_index, entry, args.draft, args.review_task)
-        _print(result, True)
-        return _content_notes_sync(config, False)
-    except (content_index.ContentIndexError, SkillRegistryError, OSError) as exc:
-        _print({"ok": False, "status": "blocked", "error": str(exc)}, True)
-        return 1
+    from .cli_groups.content_ops import content_index_command
+    return content_index_command(config, args)
 
 
 def _content_notes_sync(config: AppConfig, verify_only: bool) -> int:
-    """索引是事实，笔记是它的派生：两份索引各自自检通过后才生成笔记。"""
-    from . import content_notes
-
-    skills = SkillRegistry(config).verify()
-    knowledge = KnowledgeCatalog(config).verify()
-    if not skills["ok"] or not knowledge["ok"]:
-        _print({"ok": False, "status": "blocked", "error": "技能索引或价值文件索引自检未通过，不生成笔记",
-                "problems": list(skills["problems"]) + list(knowledge["problems"])}, True)
-        return 1
-    vault = Path(str(config.memory["obsidian_vault"])).expanduser().resolve()
-    try:
-        notes = content_notes.derived_notes(config.skills_index, config.skills_root, config.knowledge_index)
-        planned = content_notes.plan(vault, notes)
-    except content_notes.ContentNotesError as exc:
-        _print({"ok": False, "status": "blocked", "error": str(exc)}, True)
-        return 1
-    result = {"ok": planned["ok"], "in_sync": planned["in_sync"], "notes": len(notes),
-              "pending": [item["path"] for item in planned["writes"]], "problems": planned["problems"], "written": []}
-    if verify_only or not planned["ok"] or planned["in_sync"]:
-        _print(result, True)
-        return 0 if planned["in_sync"] else 1
-    previous = {item["path"]: (vault / item["path"]).read_bytes() if (vault / item["path"]).is_file() else None
-                for item in planned["writes"]}
-    try:
-        result["written"] = content_notes.apply(vault, planned)
-        MemoryBridge(config)._rebuild_and_verify_index(vault)
-    except (RuntimeError, OSError) as exc:
-        # 写到一半出错或索引重建不过，就把笔记放回原样（原内容只在本进程内存里，不落盘）。
-        for path, data in previous.items():
-            target = vault / path
-            if data is None:
-                target.unlink(missing_ok=True)
-            elif not target.is_file() or target.read_bytes() != data:
-                target.write_bytes(data)
-        result.update(ok=False, written=[], error=f"笔记写入或索引重建失败，已恢复笔记原样：{exc}")
-        _print(result, True)
-        return 1
-    result.update(in_sync=True, pending=[])
-    _print(result, True)
-    return 0
+    from .cli_groups.content_ops import content_notes_sync
+    return content_notes_sync(config, verify_only)
 
 
+def _content_notes_sync_result(config: AppConfig, verify_only: bool) -> tuple[int, dict]:
+    from .cli_groups.content_ops import content_notes_sync_result
+    return content_notes_sync_result(config, verify_only)
 
-def main(argv: Optional[list] = None) -> int:
+
+def main(argv: Optional[list] = None, *, review_packet=None) -> int:
     args = build_parser().parse_args(argv)
+    if review_packet is not None:
+        if args.command != "submit" or not args.release_acceptance:
+            raise ValueError("审查材料只用于发版验收")
+        args.review_plan, args.prompt = review_packet
+    elif args.command == "submit" and args.release_acceptance:
+        error = ("请经 scripts/submit_release_acceptance.py 完成轮次和独立选席预检"
+                 if args.work_task or args.no_work_task else "发布验收必须声明来源工作任务或 --no-work-task")
+        _print({"status": "blocked", "error": error}, True)
+        return 1
     if args.command in RETIRED_COMMANDS:
         # Before any config load or database open: a retired command must not
         # touch state on its way to saying no.
@@ -1453,18 +1475,22 @@ def main(argv: Optional[list] = None) -> int:
             return 1
     try:
         read_only_or_managed = args.command in {
-            "doctor", "status", "show", "install-service",
+            "doctor", "status", "show", "task-frozen-list", "install-plan", "install-runner", "install-service", "demo",
             "skill-verify", "skill-list", "skill-match",
             "knowledge-verify", "knowledge-list", "knowledge-retrieve", "content-notes-sync",
             "skill-review-prompt", "skill-publish", "knowledge-index-rebuild",
-            "memory-retrieve", "memory-retained-list", "memory-retained-resolve",
+            "memory-retrieve", "memory-retained-list", "memory-retained-resolve", "memory-rejected-archive",
+            "memory-fast-preview", "memory-fast-review", "memory-fast-undo", "memory-fast-resume", "memory-fast-status",
             "memory-value-list", "memory-value-dispatch", "repair-status", "workday-read",
-            "review-list", "review-packet", "memory-trial-status", "memory-trial-match", "review-ui-install",
+            "review-list", "review-packet", "memory-trial-status", "memory-trial-match", "review-ui-install", "memory-advice-view",
             "memory-pending-index", "memory-pending-read", "memory-application-record", "memory-delivery-record", "task-result-register", "task-delivery", "task-delivery-view", "memory-validation-basis-propose", "memory-validation-basis-revoke", "memory-revision-submit", "memory-revision-resubmit", "memory-formal-call",
         }
         read_only_or_managed = read_only_or_managed or (args.command == "intake" and bool(args.delivery_receipt))
         config, store = _load(args.config, initialize=not read_only_or_managed)
-    except ConfigError as exc:
+        if args.command == "install-service":
+            # Refuse before the installer builds a Runner, writes artifacts or stops a service.
+            store.validate_initialization(allow_migration=args.backup_database)
+    except (ConfigError, DatabaseInitializationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

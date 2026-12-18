@@ -112,8 +112,8 @@ def review_plan(config, store, work_task_id, context, artifacts, *, frozen_revie
     if plan.get("phase") != "work":
         raise ValueError("review requires a collaboration work task, not a prior review")
     workers = list(plan["agents"] or [])
-    from .pool_dispatch import load_nodes, select_reviewers
-    nodes = load_nodes(store)
+    from .pool_dispatch import load_nodes, select_reviewers, worker_nodes
+    nodes = worker_nodes(load_nodes(store))
     if nodes:
         eligible = [n for n in nodes if n['node_id'] in frozen_reviewers] if frozen_reviewers is not None else nodes
         decision = select_reviewers(eligible, exclude_ids=workers)

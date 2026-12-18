@@ -14,8 +14,14 @@ import time
 import unittest
 import urllib.request
 
-CORE = Path('/Users/suzhizhou/Documents/小八AgentOS/xiaoba-agentos/development/integrated-candidate')
-ENTRY = Path(__file__).resolve().parents[1] / 'run.py'
+# Test the core paired with this candidate, never a different local checkout.
+HERE = Path(__file__).resolve()
+if HERE.parent.parts[-3:] == ('tests', '_external_suites', 'review_ingress'):
+    CORE = HERE.parents[3]
+    ENTRY = CORE / 'src/xiaoba_review_entrypoints/run.py'
+else:
+    CORE = HERE.parents[2] / 'integrated-candidate'
+    ENTRY = HERE.parents[1] / 'run.py'
 
 
 def free_port():

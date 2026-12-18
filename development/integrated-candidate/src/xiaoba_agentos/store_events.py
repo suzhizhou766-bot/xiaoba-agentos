@@ -40,11 +40,16 @@ from .store_common import (
 )
 
 
+class DatabaseInitializationError(RuntimeError):
+    """Refuse to initialize an incompatible or unreadable existing database."""
+
+
 class EventChainStoreMixin:
     DATABASE_SCHEMA_VERSION = 7
 
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, path: Path | str):
+        # CLI integrations may forward a filesystem path as a string.
+        self.path = Path(path)
         self.workday_root = None
 
     def _secure_permissions(self) -> None:
@@ -109,11 +114,19 @@ class EventChainStoreMixin:
 
     @contextmanager
     def read_only(self) -> Iterator[sqlite3.Connection]:
-        uri = f"file:{self.path}?mode=ro"
+        """Read committed state without loading a writer or migrating the database.
+
+        On WAL databases SQLite may create or update coordination sidecars even in
+        mode=ro. Keep the normal locking protocol: immutable=1 is not safe for
+        this mutable database, and inspecting the main-file header alone can miss
+        a committed schema change that is still only in WAL.
+        """
+        uri = self.path.resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA foreign_keys=ON")
             yield conn
         finally:
             conn.close()
@@ -200,10 +213,52 @@ class EventChainStoreMixin:
             "problems": problems,
         }
 
-    def initialize(self) -> None:
-        # A filesystem lock serializes schema changes across independent CLI and
-        # Worker processes. The schema is re-read only after acquiring the lock.
-        with self._migration_lock(), self.connect() as conn:
+    def _validate_initialization_version(self, current: int, allow_migration: bool) -> None:
+        expected = self.DATABASE_SCHEMA_VERSION
+        if current > expected:
+            raise DatabaseInitializationError(
+                f"数据库结构版本 {current} 高于本版支持的 {expected}，拒绝写入；请用匹配的 AgentOS 版本"
+            )
+        if current < expected and not allow_migration:
+            raise DatabaseInitializationError(
+                f"数据库需要迁移（当前结构版本 {current}，需要 {expected}）；"
+                "明确授权备份后，在本人终端运行 install-service --backup-database"
+            )
+
+    def validate_initialization(self, *, allow_migration: bool) -> bool:
+        """Check the version before opening a writer; return whether the DB exists."""
+        try:
+            self.path.stat()
+        except FileNotFoundError:
+            if not self.path.is_symlink():
+                return False
+            raise DatabaseInitializationError("数据库位置是悬空符号链接，拒绝初始化") from None
+        except OSError:
+            raise DatabaseInitializationError("无法确认数据库位置，拒绝初始化") from None
+        try:
+            with self.read_only() as conn:
+                current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            raise DatabaseInitializationError("无法读取数据库结构版本，拒绝初始化") from None
+        self._validate_initialization_version(current, allow_migration)
+        return True
+
+    @contextmanager
+    def _initializing_connection(self, allow_migration: bool) -> Iterator[sqlite3.Connection]:
+        # Recheck after the filesystem migration lock, then again on the actual
+        # connection before any DDL. A new empty DB may be initialized without a backup.
+        existed = self.validate_initialization(allow_migration=allow_migration)
+        with self.connect() as conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if existed or current != 0:
+                self._validate_initialization_version(current, allow_migration)
+            yield conn
+
+    def initialize(self, *, allow_migration: bool = True) -> None:
+        # Keep explicit library migration calls compatible; CLI writes pass False
+        # unless an explicitly authorized install produced a usable backup.
+        self.validate_initialization(allow_migration=allow_migration)
+        with self._migration_lock(), self._initializing_connection(allow_migration) as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -957,14 +1012,37 @@ class EventChainStoreMixin:
 
     @staticmethod
     def verify_event_chain_tx(conn) -> Dict[str, Any]:
-        rows = conn.execute("SELECT * FROM events ORDER BY sequence").fetchall()
+        # One ordered SQLite statement pins one snapshot. Do not page or
+        # count with another query: a concurrent append must not change it.
+        cursor = conn.execute("SELECT * FROM events ORDER BY sequence")
         expected_prev = "0" * 64
-        for row in rows:
-            if row["prev_hash"] != expected_prev:
-                return {"ok": False, "sequence": row["sequence"], "reason": "prev_hash mismatch"}
-            material = f"{row['prev_hash']}|{row['event_id']}|{row['task_id'] or ''}|{row['event_type']}|{row['payload_json']}|{row['created_at']:.6f}"
-            actual = hashlib.sha256(material.encode("utf-8")).hexdigest()
-            if actual != row["event_hash"]:
-                return {"ok": False, "sequence": row["sequence"], "reason": "event_hash mismatch"}
-            expected_prev = actual
-        return {"ok": True, "events": len(rows), "head": expected_prev}
+        count = 0
+        failure = None
+        validation_error = None
+        try:
+            for row in cursor:
+                # fetchall used to read the entire result before validating.
+                # Preserve later read/decode errors rather than hiding them
+                # behind the first hash failure; no more hashes are computed.
+                if failure is not None or validation_error is not None:
+                    continue
+                try:
+                    if row["prev_hash"] != expected_prev:
+                        failure = {"ok": False, "sequence": row["sequence"], "reason": "prev_hash mismatch"}
+                        continue
+                    material = f"{row['prev_hash']}|{row['event_id']}|{row['task_id'] or ''}|{row['event_type']}|{row['payload_json']}|{row['created_at']:.6f}"
+                    actual = hashlib.sha256(material.encode("utf-8")).hexdigest()
+                    if actual != row["event_hash"]:
+                        failure = {"ok": False, "sequence": row["sequence"], "reason": "event_hash mismatch"}
+                        continue
+                    expected_prev = actual
+                    count += 1
+                except Exception as exc:
+                    validation_error = exc
+        finally:
+            cursor.close()
+        if validation_error is not None:
+            raise validation_error
+        if failure is not None:
+            return failure
+        return {"ok": True, "events": count, "head": expected_prev}

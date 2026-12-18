@@ -11,7 +11,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const SCRIPT = path.join(__dirname, '..', 'xiaoba_review', 'native-center.js');
+const {review} = require('./_source_layout.cjs').sourceLayout(__dirname);
+const SCRIPT = path.join(review, 'native-center.js');
 const SRC = fs.readFileSync(SCRIPT, 'utf8');
 const SHA = 'a'.repeat(64);
 

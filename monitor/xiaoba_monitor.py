@@ -30,11 +30,11 @@ from monitor_core import lifecycle
 from monitor_core.modules.atlas import AtlasModule
 from monitor_core.modules.backends import BackendsModule
 from monitor_core.modules.director import DirectorModule
-from monitor_core.modules.frozen import FrozenModule
 from monitor_core.modules.keypool import KeyPoolModule
 from monitor_core.modules.localtools import LocalToolsModule
 from monitor_core.modules.overview import OverviewModule
-from monitor_core.modules.review import ReviewModule
+from monitor_core.modules.review import FrozenModule, ReviewModule
+from monitor_core.modules.sfx import SfxModule
 from monitor_core.modules.stage import StageModule
 from monitor_core.modules.system import SystemModule
 from monitor_core.modules.taskcards import TaskCardsModule
@@ -48,7 +48,8 @@ SUPERVISOR_UNKNOWN = lifecycle.KIND_UNKNOWN
 SUPERVISOR_STALE = lifecycle.KIND_STALE
 
 # 模块注册表：顺序即启动顺序。
-MODULES = [SystemModule, ReviewModule, FrozenModule, OverviewModule, DirectorModule, LocalToolsModule, StageModule, AtlasModule, KeyPoolModule, BackendsModule, TaskCardsModule]
+# SfxModule 排在最后：跟随模式要拉起本机音效匹配服务，等中心自身先起来再拉起，启动阶段不阻塞。
+MODULES = [SystemModule, ReviewModule, FrozenModule, OverviewModule, DirectorModule, LocalToolsModule, StageModule, AtlasModule, KeyPoolModule, BackendsModule, TaskCardsModule, SfxModule]
 
 ROOT = Path(__file__).resolve().parent
 RUN_DIR = ROOT / "run"

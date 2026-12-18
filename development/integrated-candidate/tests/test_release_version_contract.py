@@ -1,4 +1,4 @@
-import importlib.util,json,pathlib,re,subprocess,sys,unittest
+import hashlib,importlib.util,json,pathlib,re,subprocess,sys,unittest
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 FROZEN_COMPAT=['第二大脑','00_小八AgentOS.md','knowlp']
 def load(name, file):
@@ -27,11 +27,22 @@ class CurrentReleaseTest(unittest.TestCase):
   versions=[r['version'] for r in records]
   self.assertEqual(len(versions),len(set(versions)),'历史版本记录不得重复')
   self.assertIn(version,versions,'当前软件版本必须已在历史版本记录中')
+  self.assertEqual(version,versions[-1],'当前候选必须是追加到历史记录末尾的独立版本')
   dates=[r['release_date'] for r in records]
   self.assertEqual(sorted(dates),dates,'历史版本记录必须按发布日期升序追加，不得重排')
   for record in records:
    note=ROOT/('docs/RELEASE_'+record['version'].replace('v','V')+'.md')
    self.assertTrue(note.is_file(),f'每个历史版本都需要对应版本方案文件：{note.name}')
+ def test_frozen_v1631_record_and_v1632_candidate_are_separate(self):
+  records=json.loads((ROOT/'docs/HISTORY_VERSIONS.json').read_text())['records']
+  by_version={entry['version']:entry for entry in records}
+  frozen=json.dumps(by_version['v1.6.31'],sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()
+  self.assertEqual('2e07553583312e90faf04dd02527ab71437678bd5b1d62a5c2b1be5b8cb99f78',
+                   hashlib.sha256(frozen).hexdigest(),'历史 v1.6.31 的不可变包内记录不能被新版重写')
+  candidate=by_version['v1.6.32']
+  self.assertEqual('candidate',candidate['status'],'源码候选记录不能把未上线版本标为已发布')
+  self.assertIn('前驱 v1.6.31',candidate['file_disposition'])
+  self.assertNotIn('result',candidate['tests'],'候选的真实验收结论以同稿外部回执为准，不预写通过')
  def test_current_documents_declare_same_software_version(self):
   version=load('agentos_version',ROOT/'scripts/agentos_version.py').software_version(ROOT)
   config=json.loads((ROOT/'config/agentos.json').read_text())

@@ -169,7 +169,9 @@ class DerivedNotesTest(ContentNotesCase):
 class ContentNotesCommandTest(ContentNotesCase):
     def setUp(self):
         super().setUp()
-        self.config = SimpleNamespace(skills_index=self.skills_index, skills_root=self.root / "skills",
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        self.config = SimpleNamespace(runtime_dir=runtime, skills_index=self.skills_index, skills_root=self.root / "skills",
                                       knowledge_index=self.knowledge_index, memory={"obsidian_vault": str(self.vault)})
         self.rebuilds = []
 
@@ -182,7 +184,11 @@ class ContentNotesCommandTest(ContentNotesCase):
 
             def _rebuild_and_verify_index(self, vault):
                 owner.rebuilds.append(Path(vault))
-                if rebuild_error:
+                if callable(rebuild_error):
+                    rebuild_error()
+                elif isinstance(rebuild_error, Exception):
+                    raise rebuild_error
+                elif rebuild_error:
                     raise RuntimeError(rebuild_error)
                 return {"ok": True}
 
@@ -221,6 +227,17 @@ class ContentNotesCommandTest(ContentNotesCase):
         self.assertIn("已恢复笔记原样", result["error"])
         self.assertEqual({name: self.read(name) for name in before}, before)
         self.assertFalse((self.vault / "20_能力与技能/extra.md").exists())
+        # This failure exercises real recovery journaling. Verify that the
+        # fixture's rollback never relies on the relative checkout fallback.
+        ledger = self.root / "runtime" / "memory-retained" / "retained-objects.jsonl"
+        records = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(result["retained"]), len(records))
+        self.assertGreater(len(records), 0)
+        for record in records:
+            self.assertEqual("content_notes.sync", record["operation"])
+            self.assertTrue(Path(record["original_path"]).is_relative_to(self.vault))
+            self.assertTrue(Path(record["retained_path"]).is_relative_to(self.vault))
+            self.assertFalse(record["content_copied"])
 
     def test_failure_while_writing_puts_already_written_notes_back(self):
         self.indexes([skill("demo", SHA_C), skill("extra", SHA_B)], [value("method", SHA_B)])
@@ -236,6 +253,34 @@ class ContentNotesCommandTest(ContentNotesCase):
         self.assertEqual((code, result["ok"]), (1, False))
         self.assertEqual({name: self.read(name) for name in before}, before)
         self.assertEqual(self.rebuilds, [])
+
+    def assert_index_failure_undoes_installed_notes(self, exc):
+        self.indexes([skill("demo", SHA_C)], [value("method", SHA_B)])
+        before = self.read("20_能力与技能/demo.md")
+        code, result = self.run_command(rebuild_error=exc)
+        self.assertEqual((code, result["status"], result["stage"]), (1, "sync_failed", "index_rebuild"))
+        self.assertEqual(self.read("20_能力与技能/demo.md"), before)
+
+    def test_timeout_undoes_only_installed_notes(self):
+        import subprocess
+        self.assert_index_failure_undoes_installed_notes(subprocess.TimeoutExpired(["fixture"], 1))
+
+    def test_bad_json_undoes_only_installed_notes(self):
+        self.assert_index_failure_undoes_installed_notes(json.JSONDecodeError("bad", "", 0))
+
+    def test_concurrent_user_save_survives_failed_rebuild(self):
+        self.indexes([skill("demo", SHA_C)], [value("method", SHA_B)])
+        path = self.vault / "20_能力与技能/demo.md"
+
+        def save_then_fail():
+            with path.open("a", encoding="utf-8") as output:
+                output.write("用户在同步等待时保存的合法文本。\n")
+            raise RuntimeError("fixture index failure")
+
+        code, result = self.run_command(rebuild_error=save_then_fail)
+        self.assertEqual((code, result["status"]), (1, "manual_check"))
+        self.assertIn("用户在同步等待时保存的合法文本。", self.read("20_能力与技能/demo.md"))
+        self.assertEqual(result["written"], ["20_能力与技能/demo.md"])
 
     def test_failing_index_self_check_blocks_note_generation(self):
         self.indexes([skill("demo", SHA_C)], [value("method", SHA_B)])

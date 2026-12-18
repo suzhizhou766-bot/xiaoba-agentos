@@ -86,20 +86,106 @@ def source_family(kind: str) -> str:
 
 
 def entry_program(node: Dict[str, Any]) -> str:
-    if node.get("entry_program"):
-        return str(node["entry_program"])
-    interface = node.get("interface")
+    """Canonical review-source identity for one node.
+
+    Identity only. The configured launcher stays untouched: this never rewrites
+    ``entry``/``entry_program`` on disk, launch arguments, the real readiness
+    gate (``_entry_present``/``node_readiness``) or the ticket threshold. An
+    absolute CLI program or entry is verified *before* any family shortcut, so
+    a cached pool row and the executable it really points at are one source:
+    a plain alias of ``codex``/``dsh``/``workbuddy``/``codebuddy`` reports the
+    same ``cli:<family>`` token as the family file itself.
+
+    Three link outcomes stay different on purpose. A verified file resolves to
+    its real path. An absent path (virtual or offline fixture) keeps its
+    lexical path: absence is a readiness question, not a licence to mint a
+    second identity. A dangling symlink keeps the *link's own* path, so it
+    never adopts the identity of a target nobody can read, and the readiness
+    gate still refuses it. A symlink loop cannot be verified at all and is
+    refused with ``ValueError`` even when the link is named like a family;
+    the caller treats that refusal as "no seat", never as "independent".
+    """
+    program = str(node.get("entry_program") or "")
     entry = str(node.get("entry") or "")
-    kind = infer_agent_type(node)
-    if interface == "cli" and kind and kind != "other":
-        return "cli:" + source_family(kind)
-    if interface == "cli" and entry:
-        path = Path(entry)
+    if program and not Path(program).is_absolute():
+        return program  # registered family token or fixture label, not a path alias
+    if node.get("interface") != "cli":
+        return program or entry  # non-CLI routes keep their configured identity
+    raw = program or entry
+    path = Path(raw)
+    if not path.is_absolute():
+        kind = infer_agent_type(node)
+        return "cli:" + source_family(kind) if kind and kind != "other" else raw
+    try:
         try:
-            return str(path.resolve()) if path.is_absolute() else entry
-        except (OSError, RuntimeError):
-            return entry
-    return entry
+            canonical = path.resolve(strict=True)
+        except FileNotFoundError:
+            if path.is_symlink():
+                # Unreadable target: keep the link's own configured path.
+                return os.path.abspath(raw)
+            canonical = path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("无法核实审查入口的真实路径，拒绝计算来源身份") from exc
+    probe = dict(node, entry=str(canonical))
+    if probe.get("agent_type") in (None, "", "other"):
+        probe.pop("agent_type", None)  # learn the family from the verified file
+    kind = infer_agent_type(probe)
+    if kind == "other":
+        kind = infer_agent_type(node)  # configured launcher name, verified above
+    if kind and kind != "other":
+        return "cli:" + source_family(kind)
+    return str(canonical)
+
+
+def program_identity(node: Dict[str, Any]) -> Optional[Tuple[str, Optional[str]]]:
+    """Verified real CLI program plus model, for duplicate-seat cross-checks.
+
+    Only an absolute entry counts, and only when it resolves to an existing
+    regular file: the file is never read or hashed. ``None`` therefore means
+    "no verifiable program" (relative token, virtual fixture, missing or
+    dangling entry, unverifiable link) and such a node keeps exactly its old
+    behaviour. A ``None`` model means the comparison ignores the model: DSH by
+    policy, or a blank model, as in ``independence_key``.
+    """
+    entry = str(node.get("entry") or node.get("entry_program") or "")
+    path = Path(entry)
+    if not path.is_absolute():
+        return None
+    try:
+        program = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not program.is_file():
+        return None
+    from .validation_evidence import _is_dsh_identity
+
+    kind = infer_agent_type(node)
+    model = node.get("model")
+    if (_is_dsh_identity(str(program), kind) or _is_dsh_identity(entry, kind)
+            or not isinstance(model, str) or not model.strip()):
+        return (str(program), None)
+    return (str(program), " ".join(model.split()).casefold())
+
+
+def program_conflict(one: Dict[str, Any], two: Dict[str, Any]) -> bool:
+    """Same verified program and same model (DSH, or a blank model, ignores it).
+
+    A family token and a bare file path can describe one executable, so the
+    independence key alone cannot rule out a duplicate seat. This compares the
+    resolved programs only; it never changes a stored key, a threshold or the
+    readiness gate.
+    """
+    # Only restored Worker seats carry event-bound historical identity here.
+    def identity(node):
+        frozen = node.get("_receipt_program_identity")
+        if isinstance(frozen, (tuple, list)) and len(frozen) == 2 and isinstance(frozen[0], str):
+            return tuple(frozen)
+        return program_identity(node)
+
+    left, right = identity(one), identity(two)
+    if not left or not right or left[0] != right[0]:
+        return False
+    return left[1] is None or right[1] is None or left[1] == right[1]
 
 
 def independence_pair(node: Dict[str, Any]) -> Tuple[str, str]:
@@ -169,8 +255,19 @@ def node_readiness(source: Dict[str, Any], store: Any) -> Dict[str, Any]:
         from xiaoba_review.node_runtime import readiness
         from xiaoba_review.resource_stdio import json_stdio_factory
         root = bound_workspace_root(store)
+        selected = []
+
+        def adapter_for(src):
+            adapter = json_stdio_factory(src, root)
+            selected.append(adapter)
+            return adapter
+
         with store.read_only() as db:
-            return readiness(db, source, lambda src: json_stdio_factory(src, root))
+            qualified = readiness(db, source, adapter_for)
+        if qualified.get("ready"):
+            adapter = selected[0] if selected else None
+            qualified = {**qualified, "worker_capable": callable(getattr(adapter, "run_task", None))}
+        return qualified
     except (ImportError, OSError, ValueError, AttributeError, TypeError):
         return {"ready": False, "reason": "test_required"}
 
@@ -210,6 +307,9 @@ def node_view(source: Dict[str, Any], store: Any = None) -> Dict[str, Any]:
         "test_passed": tested,
         "readiness": qualification,
         "ready_review": ready_review,
+        # Resource-only JSON reviews and attended tmux work are still available
+        # through their existing interfaces, never through the queue Worker.
+        "worker_capable": interface == "cli" and bool(qualification.get("worker_capable", bound)),
         "ready_collab": bool(enabled and bound and collab_role and interface != "tmux") or bool(
             enabled and collab_role and interface == "tmux"
         ),
@@ -259,14 +359,16 @@ def retested_nodes(store: Any) -> Dict[str, float]:
 
 
 
+def seat_conflict(one: Dict[str, Any], two: Dict[str, Any]) -> bool:
+    left, right = tuple(one.get("independence") or ()), tuple(two.get("independence") or ())
+    return bool(left and left == right) or program_conflict(one, two)
+
+
 def _distinct(nodes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     chosen: List[Dict[str, Any]] = []
-    seen = set()
     for node in sorted(nodes, key=lambda item: str(item.get("node_id"))):
-        key = tuple(node.get("independence") or ())
-        if key in seen:
+        if any(seat_conflict(node, other) for other in chosen):
             continue
-        seen.add(key)
         chosen.append(node)
     return chosen
 
@@ -301,13 +403,21 @@ def select_reviewers(
     ]
     from .task_scores import choose_pair
     distinct = choose_pair(eligible)
+    if len(distinct) == 2 and seat_conflict(distinct[0], distinct[1]):
+        # Keep the first seat. Drop only the rows backed by the same real
+        # program, then hand the list *including the first seat* back to the
+        # original rule once, so same-key exclusion and the low-sample
+        # preference are the ones the product already uses.
+        first = distinct[0]
+        remaining = [node for node in eligible
+                     if str(node.get("node_id")) == str(first.get("node_id"))
+                     or not seat_conflict(first, node)]
+        distinct = choose_pair(remaining)
     host_ok = bool(host) and not host.get("worked") and not host.get("author") and str(host.get("id") or "") not in excluded
-    host_key = host.get("independence") if host else None
-    distinct_keys = {tuple(node["independence"]) for node in distinct}
     # One distinct pool reviewer + an independent host that neither worked nor
     # authored is a valid pair. Same-source duplicates collapse into that one
     # distinct reviewer, so they must not consume the host's second seat.
-    host_can_fill = len(distinct) == 1 and host_ok and host_key not in distinct_keys
+    host_can_fill = (len(distinct) == 1 and host_ok and not seat_conflict(distinct[0], host))
     # Two registered nodes that share an entry and a model are not a pair. Only
     # block on that when no independent host can take the second vote; otherwise
     # the SAME_ENTRY guard would turn a working backfill into a premature block.
@@ -331,6 +441,15 @@ def select_reviewers(
         return {"route": "blocked", "reviewers": [], "host": False, "label": None, "message": SHORTAGE}
     return {"route": "ask_user", "reviewers": distinct, "host": False,
             "label": None, "message": ASK_HOST}
+
+
+def worker_nodes(nodes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    # Keep identities available for exclusions; only change Worker eligibility.
+    return [
+        dict(node, ready_review=False, ready_collab=False)
+        if node.get("worker_capable") is False or node.get("interface") == "tmux" else node
+        for node in nodes
+    ]
 
 
 def collab_nodes(nodes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -363,6 +482,7 @@ def active_names(config: Any, store: Any = None, purpose: str = "review") -> Lis
         getattr(config, "database_path", None)
     )
     if nodes:
+        nodes = worker_nodes(nodes)
         if purpose == "collab":
             return sorted(str(node["node_id"]) for node in collab_nodes(nodes))
         decision = select_reviewers(nodes)
@@ -402,6 +522,11 @@ def skill_publish_review_roster(
 
 
 def review_report(nodes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    # Status/doctor reports usable automated seats, without changing node data.
+    manual_or_resource = sorted(str(node["node_id"]) for node in nodes
+                                if node.get("worker_capable") is False
+                                and (node.get("ready_review") or node.get("ready_collab")))
+    nodes = worker_nodes(nodes)
     decision = select_reviewers(nodes)
     selected_pool_vote_count = len(decision["reviewers"])
     pool_ready_nodes = sorted(
@@ -422,6 +547,9 @@ def review_report(nodes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "selected_pool_vote_count": selected_pool_vote_count,
         "pool_ready_node_count": len(pool_ready_nodes),
         "pool_ready_nodes": pool_ready_nodes,
+        **({"not_worker_nodes": manual_or_resource,
+            "not_worker_hint": "这些节点仅支持独立资源审查或人工接力，不用于后台队列；节点配置未修改"}
+           if manual_or_resource else {}),
         "route": decision["route"],
     }
 
@@ -446,6 +574,32 @@ def workspace_root(config: Any, store: Any = None) -> Path:
     # No new configuration field: run.py's existing host argument is bound in
     # the shared audit log, and all processes read that same binding.
     return bound_workspace_root(store) or Path(config.runtime_dir) / "agent-workspaces"
+
+
+def pool_source_fingerprint(source: Dict[str, Any]) -> str:
+    # Bind execution fields and its attested test, not display names or ranking.
+    import hashlib
+    from .store_common import _canonical
+
+    node = source.get("node") or {}
+    test = node.get("test") or {}
+    entry = node.get("entry")
+    executable = None
+    if isinstance(entry, str) and Path(entry).is_absolute():
+        path = Path(entry).resolve(strict=True)
+        info = path.stat()
+        executable = [str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    stable = {
+        "source": [source.get(key) for key in ("reviewer_id", "source_ref", "kind")],
+        "node": {key: node.get(key) for key in (
+            "agent", "interface", "entry", "entry_program", "model", "agent_type", "provider",
+            "reasoning_effort", "enabled", "removed", "no_progress_seconds", "test_running"
+        )},
+        "test": {key: test.get(key) for key in ("status", "test_id", "spec_digest", "runner_digest",
+                                               "evidence_digest", "event_id")},
+        "executable": executable,
+    }
+    return hashlib.sha256(_canonical(stable).encode()).hexdigest()
 
 
 def _agent_from_node(config: Any, node: Dict[str, Any], store: Any = None) -> AgentConfig:
@@ -473,7 +627,12 @@ def _agent_from_node(config: Any, node: Dict[str, Any], store: Any = None) -> Ag
         "pool_node": True,
         "pool_source": source,
         "workspace_root": str(workspace_root(config, store)),
+        "pool_source_sha256": None,
     }
+    try:
+        raw["pool_source_sha256"] = pool_source_fingerprint(source)
+    except (OSError, TypeError, ValueError, RuntimeError):
+        pass  # A now-stale seat cannot start; valid historic receipts may remain evidence.
     if node.get("_preserved_frozen"):
         raw["preserved_frozen"] = True
         if node.get("_frozen_run_id"):
@@ -575,7 +734,6 @@ def select_resume_reviewers(
 
     chosen: List[Dict[str, Any]] = []
     chosen_ids: set[str] = set()
-    chosen_ind_keys: set[Tuple[str, str]] = set()
     preserved_ids: List[str] = []
     seat_reasons: List[Dict[str, Any]] = []
 
@@ -636,17 +794,19 @@ def select_resume_reviewers(
         if frozen_source_ref:
             frozen_view["source_ref"] = frozen_source_ref
         frozen_ind = independence_pair(frozen_view)
-        if frozen_ind in chosen_ind_keys:
+        frozen_view["independence"] = frozen_ind
+        binding = execution.get("seat_binding")
+        if isinstance(binding, dict) and binding.get("version") == 1:
+            frozen_view["_receipt_program_identity"] = binding.get("program_identity")
+        if any(seat_conflict(frozen_view, other) for other in chosen):
             seat_reasons.append({"node_id": nid, "action": "dropped", "reason": "duplicate_independence_key", "run_id": run_id})
             continue
-        frozen_view["independence"] = frozen_ind
         frozen_view["_preserved_frozen"] = True
         frozen_view["_frozen_run_id"] = run_id
         live_model = live.get("model") if live else None
         model_changed = bool(live is not None and frozen_model is not None and live_model != frozen_model)
         chosen.append(frozen_view)
         chosen_ids.add(nid)
-        chosen_ind_keys.add(frozen_ind)
         preserved_ids.append(nid)
         seat_reasons.append({
             "node_id": nid,
@@ -672,7 +832,7 @@ def select_resume_reviewers(
     target_seats = 2
 
     def _same_entry_collision(node: Dict[str, Any]) -> bool:
-        return tuple(node.get("independence") or ()) in chosen_ind_keys
+        return any(seat_conflict(node, other) for other in chosen)
 
     collision_seen = False
     rejected_substitutes: List[Dict[str, Any]] = []
@@ -693,7 +853,6 @@ def select_resume_reviewers(
             continue
         chosen.append(node)
         chosen_ids.add(sub_id)
-        chosen_ind_keys.add(tuple(node["independence"]))
         seat_reasons.append({
             "node_id": sub_id,
             "action": "selected",
@@ -755,7 +914,6 @@ def select_resume_reviewers(
         model_changed = bool(prior_model is not None and node.get("model") != prior_model)
         chosen.append(node)
         chosen_ids.add(fid)
-        chosen_ind_keys.add(tuple(node["independence"]))
         seat_reasons.append({
             "node_id": fid,
             "action": "selected",
@@ -779,7 +937,6 @@ def select_resume_reviewers(
         pid = str(picked["node_id"])
         chosen.append(picked)
         chosen_ids.add(pid)
-        chosen_ind_keys.add(tuple(picked["independence"]))
         seat_reasons.append({
             "node_id": pid,
             "action": "selected",
@@ -788,8 +945,7 @@ def select_resume_reviewers(
         })
 
     host_ok = bool(host) and not host.get("worked") and not host.get("author") and str(host.get("id") or "") not in excluded
-    host_key = host.get("independence") if host else None
-    host_can_fill = len(chosen) == 1 and host_ok and host_key not in chosen_ind_keys
+    host_can_fill = len(chosen) == 1 and host_ok and not seat_conflict(chosen[0], host)
 
     resume_meta: Dict[str, Any] = {
         "resume_generation": resume_gen,
@@ -847,9 +1003,24 @@ def task_host(task: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 def worker_roster(config: Any, store: Any, task: Any = None) -> Dict[str, Any]:
     """Who the worker may call on this poll. Historical config agents are not it."""
-    nodes = load_nodes(store)
-    report = review_report(nodes)
+    all_nodes = load_nodes(store)
+    report = review_report(all_nodes)
+    nodes = worker_nodes(all_nodes)
     snapshot = snapshot_of(task) if task else {}
+    plan = snapshot.get('release_review')
+    if plan is not None:
+        from .review_binding import check_pair, verify_dispatch, require, expand_exclusions
+        try:
+            verify_dispatch(plan, snapshot, task, config)
+            from .task_participants import execution_context
+            live = execution_context(store, task)
+            excluded = set(live['excluded_ids']) | set(plan['excluded']) | set(task_exclude_ids(task))
+            excluded = expand_exclusions(nodes, excluded, live.get('host'))
+            keys = check_pair(nodes, list(plan['pool']), excluded, live.get('host'))
+            require(keys == plan['pool'], '审查席位入口或模型变更，请重新预检')
+            nodes = [n for n in nodes if n['node_id'] in keys]
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            return {'mode':'blocked', 'agents':[], 'message':str(exc), 'nodes':nodes, 'report':report}
     if snapshot.get("workflow", {}).get("phase") == "work":
         if nodes:
             collabs = collab_nodes(nodes)
@@ -874,6 +1045,8 @@ def worker_roster(config: Any, store: Any, task: Any = None) -> Dict[str, Any]:
         from .task_participants import execution_context
         execution = execution_context(store, task) if task else {}
         exclude = list(set(task_exclude_ids(task)) | set(execution.get("excluded_ids", [])))
+        if plan is not None:
+            exclude = sorted(set(exclude) | set(plan['excluded']))
         host = execution.get("host") or task_host(task)
         user_chose_host = bool(snapshot.get("user_chose_host"))
         # Ranking changes after dispatch cannot rewrite a frozen review plan.
@@ -897,6 +1070,11 @@ def worker_roster(config: Any, store: Any, task: Any = None) -> Dict[str, Any]:
         else:
             selection_nodes = [n for n in nodes if n['node_id'] in (frozen_workflow_agents or [])] if frozen_workflow_agents is not None else nodes
             decision = select_reviewers(selection_nodes, exclude_ids=exclude, host=host, user_chose_host=user_chose_host)
+        if plan is not None and (decision["route"] != "run" or
+                {n['node_id'] for n in decision['reviewers']} != set(plan['pool']) or
+                bool(decision.get('host')) != bool(plan['host'])):
+            return {'mode':'blocked', 'agents':[], 'nodes':nodes, 'report':report,
+                    'message':'验收实际席位与本轮预检不一致，请重新核对'}
         if decision["route"] == "run" and decision["reviewers"]:
             return {
                 "mode": "pool",
@@ -930,7 +1108,7 @@ def worker_roster(config: Any, store: Any, task: Any = None) -> Dict[str, Any]:
 def intake_blockers(store: Any, *, needs_review: bool = True, needs_collab: bool = False) -> List[str]:
     nodes = load_nodes(store)
     blockers: List[str] = []
-    if needs_collab and not collab_nodes(nodes):
+    if needs_collab and not collab_nodes(worker_nodes(nodes)):
         blockers.append(NO_COLLAB)
     if needs_review:
         report = review_report(nodes)
@@ -1053,7 +1231,21 @@ def peek_runnable(store: Any) -> Optional[Dict[str, Any]]:
 
 
 def gate_node(node: Dict[str, Any]) -> Dict[str, Any]:
-    return {key: node[key] for key in ("node_id", "enabled", "test_passed", "independence") if key in node}
+    """The pool row the acceptance gate receives, with its real entry kept.
+
+    Four keys alone (``node_id``/``enabled``/``test_passed``/``independence``)
+    dropped the entry on the way to ``release_acceptance``, so a verified
+    program could only be compared inside the pool and never against the host
+    vote. The extra keys are exactly what ``entry_program`` and
+    ``program_identity`` read; they are copied verbatim, never recomputed or
+    written back. The original four keep their old meaning, and a stored row
+    that has no entry stays four keys, so old receipts and payloads keep their
+    previous (key-only) behaviour instead of failing.
+    """
+    return {key: node[key] for key in (
+        "node_id", "enabled", "test_passed", "independence",
+        "entry", "entry_program", "model", "agent_type", "interface",
+    ) if key in node}
 
 
 def snapshot_of(task: Dict[str, Any]) -> Dict[str, Any]:
@@ -1096,6 +1288,74 @@ def declared_work_tasks(snapshot: Dict[str, Any]) -> Tuple[List[str], bool]:
     return sorted(set(declared)), explicit_none
 
 
+FROZEN_HOST_FIELDS = ("id", "entry", "model")
+
+
+def frozen_host_identity(evidence: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Host id/entry/model as frozen in ``task.execution_snapshot_json``.
+
+    ``host_vote_conclusion`` already read the model out of this record and
+    checked that the host receipt is bound to the same frozen snapshot; it
+    leaves only ``host_id``/``model`` on the conclusion, so the entry has to be
+    read back from the record the upstream validator checked — never from a new
+    field on the evidence or the conclusion.
+
+    ``None`` means the evidence carries no frozen host record at all (old
+    evidence, or conclusions built by hand in a fixture): that vote keeps its
+    previous ``host:<id>`` + model key and is neither refused nor given a
+    program check. When the record does claim a host, the three fields are
+    returned as text (blank included) so an incomplete claim can never be
+    mistaken for a matching vote.
+    """
+    if not isinstance(evidence, dict):
+        return None
+    task = evidence.get("task")
+    if not isinstance(task, dict):
+        return None
+    context = snapshot_of(task).get("review_context")
+    if not isinstance(context, dict):
+        return None
+    host = context.get("host")
+    if not isinstance(host, dict):
+        return None
+
+    def text(field: str) -> str:
+        value = host.get(field)
+        return value.strip() if isinstance(value, str) else ""
+
+    return {field: text(field) for field in FROZEN_HOST_FIELDS}
+
+
+def host_vote_program_node(identity: Dict[str, str]) -> Dict[str, Any]:
+    """One frozen host identity in the shape the program helpers already read.
+
+    The host route is a CLI entry (``review_binding`` freezes exactly
+    ``{id, entry, model}``), so it is marked ``cli``: without that flag an
+    absolute entry would be kept as raw text instead of being verified and
+    collapsed onto its family token, and a host could hide behind its own
+    alias. Nothing is written back to the record.
+    """
+    host_id = str(identity.get("id") or "")
+    return {"id": host_id, "node_id": "host:" + host_id, "interface": "cli",
+            "entry": str(identity.get("entry") or ""),
+            "model": identity.get("model") or None}
+
+
+def _same_recorded_source(one: Sequence[Any], two: Sequence[Any]) -> bool:
+    """Same recorded source identity, model ignored where the key ignores it.
+
+    ``independence_pair`` returns ``(identity, model label)`` and blanks the
+    label for DSH or a blank model. A host vote's own key is ``host:<id>``, so
+    it can never collide with a pool key; comparing the identity parts closes
+    the family-token-versus-real-path alias that ``program_conflict`` cannot
+    see (a token is not an absolute path).
+    """
+    left, right = tuple(one or ()), tuple(two or ())
+    if len(left) < 2 or len(right) < 2 or not left[0] or left[0] != right[0]:
+        return False
+    return not left[1] or not right[1] or left[1] == right[1]
+
+
 def _bound(item: Dict[str, Any], evidence: Dict[str, Any]) -> bool:
     prompt = evidence.get("frozen_prompt_sha256")
     manifest = evidence.get("source_manifest_sha256")
@@ -1111,6 +1371,15 @@ def release_acceptance(evidence: Dict[str, Any], pool_nodes: Sequence[Dict[str, 
     not write or run this release. Two host votes, a single vote, an old
     fixed-name pair, and a standby substitution are refused. Conclusions must
     share one frozen prompt and one source manifest.
+
+    A host vote is bound to the host the *frozen record* names: the record must
+    carry all three of id/entry/model, the id must be the id on the vote, the
+    vote's model must be the record's model, and that entry/model are then
+    compared against every pool vote by the same ``program_conflict`` used
+    inside the pool (plus the recorded source identity, which is what a family
+    token carries). An incomplete or disagreeing record is refused instead of
+    falling back to the old ``host:<id>`` key. Evidence without a frozen host
+    record at all keeps its previous behaviour.
     """
     if not isinstance(evidence, dict):
         return False, "验收证据不是对象"
@@ -1131,6 +1400,8 @@ def release_acceptance(evidence: Dict[str, Any], pool_nodes: Sequence[Dict[str, 
     keys = []
     pool_votes = 0
     host_votes = 0
+    voted: List[Tuple[Dict[str, Any], Tuple[str, str]]] = []
+    host_identity = frozen_host_identity(evidence)
     by_id = {str(node.get("node_id")): node for node in pool_nodes}
     raw_execution = evidence.get("execution")
     if not isinstance(raw_execution, dict):
@@ -1151,6 +1422,19 @@ def release_acceptance(evidence: Dict[str, Any], pool_nodes: Sequence[Dict[str, 
                 return False, "宿主是作者或执行者，不能计票"
             if host_id not in {str(v) for v in execution.get("checked_idle_ids") or []}:
                 return False, "宿主没干活必须对照任务执行记录，不能只靠自述"
+            if host_identity is not None:
+                missing = [field for field in FROZEN_HOST_FIELDS if not host_identity[field]]
+                if missing:
+                    # A frozen record that cannot name the entry is not a second
+                    # seat: falling back to host:<id>+model would silently pass
+                    # the bypass this check exists for.
+                    return False, ("冻结记录里的宿主身份不完整（缺 " + "、".join(missing)
+                                   + "），不能算独立一票")
+                if host_identity["id"] != host_id:
+                    return False, "宿主票的宿主身份和冻结记录不一致"
+                if str(item.get("model") or "").strip() != host_identity["model"]:
+                    # 结论的模型必须就是冻结记录里的那个模型；任一侧为空都不算。
+                    return False, "宿主的模型和冻结记录不一致，不能算独立一票"
             keys.append(("host:" + host_id, str(item.get("model") or "")))
             continue
         node_id = str(item.get("node_id") or "")
@@ -1162,9 +1446,25 @@ def release_acceptance(evidence: Dict[str, Any], pool_nodes: Sequence[Dict[str, 
         if node_id in authors or node_id in executors:
             return False, "干过这次发布的节点不能计票"
         pool_votes += 1
-        keys.append(tuple(node.get("independence") or independence_pair(node)))
+        key = tuple(node.get("independence") or independence_pair(node))
+        voted.append((node, key))
+        keys.append(key)
     if host_votes > 1 or pool_votes < 1:
         return False, "至少 1 份结论来自池节点，不能两票都是宿主"
     if len(set(keys)) < len(keys):
         return False, "结论的入口程序和模型不是彼此独立"
+    for index, (node, _key) in enumerate(voted):
+        for other, _other in voted[index + 1:]:
+            if program_conflict(node, other):
+                return False, "结论的入口程序和模型不是彼此独立"
+    if host_votes and host_identity is not None:
+        try:
+            host_node = host_vote_program_node(host_identity)
+            host_key = independence_pair(host_node)
+        except ValueError:
+            # An entry that cannot be verified at all is not a second seat.
+            return False, "宿主入口身份无法核实，不能算独立一票"
+        for node, key in voted:
+            if program_conflict(node, host_node) or _same_recorded_source(host_key, key):
+                return False, "结论的入口程序和模型不是彼此独立"
     return True, ""

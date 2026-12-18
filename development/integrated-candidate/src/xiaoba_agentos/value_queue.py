@@ -363,10 +363,15 @@ def assessment_from_review_request_tx(
         if (receipt is None or receipt["request_id"] != request_id or receipt["status"] != "valid"
                 or not isinstance(receipt["attestation"], str) or not receipt["attestation"].strip()):
             raise ValueError("两份有效且已核对来源的价值评分回执尚未齐备")
+        from .value_scoring import ConflictingValueReceipt, duplicate_fields, loads_value_json
         try:
-            data = json.loads(receipt["data"])
+            data = loads_value_json(receipt["data"])
+        except ConflictingValueReceipt:
+            raise
         except (TypeError, ValueError) as exc:
             raise ValueError("价值审查回执损坏") from exc
+        if not isinstance(data, dict):
+            raise ValueError("价值审查回执损坏")
         if hashlib.sha256(_canonical(data).encode("utf-8")).hexdigest() != receipt["digest"]:
             raise ValueError("价值审查回执摘要无效")
         for key in (
@@ -387,9 +392,10 @@ def assessment_from_review_request_tx(
         if any(contains_non_answer_markers(text) or detect_reasoning_leak(text)
                for text in (data['findings'], data['applicability'])):
             raise ValueError("价值审查回执违反 B19")
-        duplicate = data.get("duplicate_of")
-        if duplicate is not None and (not isinstance(duplicate, str) or len(duplicate) > 512):
-            raise ValueError("价值审查重复项标识无效")
+        try:
+            duplicate = duplicate_fields(data)
+        except ValueError as exc:
+            raise ValueError("价值审查重复项标识无效") from exc
         if not all(any(
                 (isinstance(item, str) and item == ref.get("ref"))
                 or (isinstance(item, dict) and item.get("ref") == ref.get("ref")

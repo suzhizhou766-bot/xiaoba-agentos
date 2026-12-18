@@ -17,7 +17,19 @@ from typing import Any, Dict, List, Optional
 
 from .config import AppConfig
 from . import retained as retained_objects
+from .index_generation import generation_pending, generation_write
 from .store import MEMORY_ACTIVE_RETRIEVAL_STATES, b19_write_boundary_reason
+
+
+class KnowLPLocatorError(RuntimeError):
+    """The locator could not provide a trustworthy search envelope."""
+
+
+_LOCATOR_FAILURES = {
+    "knowlp_module_unavailable": "KnowLP 模块无法加载，请检查已配置的 Python 与模块路径",
+    "knowlp_backend_error": "KnowLP 检索引擎报告故障，请检查图谱文件与检索依赖",
+    "knowlp_invalid_response": "KnowLP 返回了不符合约定的响应",
+}
 
 
 class MemoryRecoveryError(RuntimeError):
@@ -72,6 +84,18 @@ def _release_reserved_name(reserved: Path) -> None:
         pass
 
 
+def resolve_knowlp_graph_dir(memory: Dict[str, Any]) -> Optional[Path]:
+    """One graph directory for locator, health, and verified rebuild."""
+    configured = memory.get("knowlp_graph_dir")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    module = memory.get("knowlp_module")
+    if not module:
+        return None
+    location = Path(module).expanduser().resolve()
+    return location.parent.parent if len(location.parents) > 1 else location.parent
+
+
 class MemoryBridge:
     def __init__(self, config: AppConfig, store: Any = None):
         """Bind the Vault bridge to the task database for retrieval gating.
@@ -106,41 +130,120 @@ class MemoryBridge:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(path, 0o700)
 
+    @staticmethod
+    def _take_publication_lock(fd, deadline):
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BlockingIOError("另一个内容发布或版本切换仍在执行，请稍后重试") from exc
+                time.sleep(min(0.05, remaining))
+
     @contextmanager
     def _publication_lock(self):
         self._secure_runtime_dir(self.config.runtime_dir)
-        lock_path = self.config.runtime_dir / "memory-publication.lock"
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.chmod(lock_path, 0o600)
+        # Writers use runtime directory -> legacy publication file -> database.
+        # The directory lock also serializes against release/service switches.
+        directory = os.open(self.config.runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            deadline = time.monotonic() + 8
+            self._take_publication_lock(directory, deadline)
+            lock_path = self.config.runtime_dir / "memory-publication.lock"
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                self._take_publication_lock(descriptor, deadline)
+                os.fchmod(descriptor, 0o600)
+                yield
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(directory)
+
+    @contextmanager
+    def _publication_read_lock(self):
+        # The running install has a stable runtime directory. Never create a
+        # directory or a lock file on the read path; a standalone locator in a
+        # not-yet-initialized install has no managed publisher at this point.
+        try:
+            directory = os.open(self.config.runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            # An uninitialized standalone reader has no runtime writer yet.
+            # The graph token/marker checks still run without creating files.
+            yield
+            return
+        except OSError:
+            raise KnowLPLocatorError("KnowLP 运行目录不可读，无法核对索引代次") from None
+        try:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise KnowLPLocatorError("KnowLP 正在更新，索引暂不可检索，请稍后重试") from None
+            switch_journal = self.config.runtime_dir / "switch-recovery.json"
+            try:
+                if switch_journal.is_symlink():
+                    raise ValueError("unexpected recovery path")
+                with switch_journal.open("rb") as stream:
+                    payload = stream.read(4 * 1024 * 1024 + 1)
+                if len(payload) > 4 * 1024 * 1024:
+                    raise ValueError("recovery record too large")
+                status = json.loads(payload).get("status")
+                if status not in {"complete", "rolled_back", "pending", "abandoned", "rollback_incomplete", "failed"}:
+                    raise ValueError("unknown recovery status")
+                if status in {"pending", "rollback_incomplete", "failed", "abandoned"}:
+                    raise KnowLPLocatorError("版本切换尚未完成，索引暂不可检索，请先核对切换恢复状态")
+            except FileNotFoundError:
+                pass
+            except (AttributeError, OSError, ValueError, TypeError):
+                raise KnowLPLocatorError("无法确认版本切换的恢复状态，索引暂不可检索") from None
             yield
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
+            os.close(directory)
+
+    def _locator_hits(self, query: str, limit: int) -> tuple[List[Dict[str, Any]], bool, bool]:
+        try:
+            argv = self._query_command(query, limit)
+            result = subprocess.run(argv, text=True, capture_output=True, timeout=30, check=False)
+        except subprocess.TimeoutExpired:
+            raise KnowLPLocatorError("KnowLP 检索超时") from None
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+            raise KnowLPLocatorError("KnowLP 桥接进程无法执行或配置无效") from None
+        stderr = (result.stderr or "").strip()
+        if result.returncode != 0:
+            raise KnowLPLocatorError(
+                _LOCATOR_FAILURES.get(stderr, "KnowLP 桥接进程返回错误")
+            )
+        try:
+            payload = json.loads(result.stdout)
+        except (TypeError, ValueError):
+            raise KnowLPLocatorError("KnowLP 返回无效 JSON") from None
+        if not isinstance(payload, dict):
+            raise KnowLPLocatorError("KnowLP 响应必须是 JSON 对象")
+        if "error" in payload and payload["error"] is not None:
+            raise KnowLPLocatorError(_LOCATOR_FAILURES["knowlp_backend_error"])
+        hits = payload.get("hits")
+        if not isinstance(hits, list) or (hits and not any(isinstance(hit, dict) for hit in hits)):
+            raise KnowLPLocatorError("KnowLP 响应缺少有效的 hits 列表")
+        return hits, bool(stderr), stderr == "knowlp_partial_failure"
 
     def probe(self) -> Dict[str, Any]:
         if not self.config.memory.get("knowlp_enabled"):
             return {"ok": True, "enabled": False, "hit_count": 0}
-        argv = self._query_command("AgentOS health probe", 1)
+        graph = self.graph_dir()
+        if graph is not None and generation_pending(graph):
+            return {"ok": False, "enabled": True, "error": "KnowLP 索引上次更新未确认，请运行 content-notes-sync 重建"}
         try:
-            result = subprocess.run(argv, text=True, capture_output=True, timeout=30, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            hits, warned, partial = self._locator_hits("AgentOS health probe", 1)
+        except KnowLPLocatorError as exc:
             return {"ok": False, "enabled": True, "error": str(exc)}
-        if result.returncode != 0:
-            return {"ok": False, "enabled": True, "error": (result.stderr or result.stdout)[-1000:]}
-        try:
-            payload = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            return {"ok": False, "enabled": True, "error": f"KnowLP 返回无效 JSON：{exc}"}
-        hits = payload.get("hits", [])
-        if not isinstance(hits, list):
-            return {"ok": False, "enabled": True, "error": "KnowLP hits 不是列表"}
         return {
             "ok": True,
             "enabled": True,
             "hit_count": len(hits),
-            "warning": result.stderr.strip()[-1000:] or None,
+            **({"degraded": True} if partial else {}),
+            "warning": "KnowLP 检索桥报告了警告" if warned else None,
         }
 
     def audit_lifecycle(self, candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -181,7 +284,7 @@ class MemoryBridge:
             if status == "final_rejected":
                 # 被驳回的经验应当已经归档：活动目录里还留着笔记、或索引里还有链接，
                 # 都要报出来，否则用户以为驳回生效了，检索却还能碰到它。
-                if active_target.exists():
+                if active_target.exists() or (linked != active_target and linked.exists()):
                     problems.append(f"{task_id}:final_rejected_note_still_active")
                 if link_count:
                     problems.append(f"{task_id}:final_rejected_catalog_link_present")
@@ -231,8 +334,9 @@ class MemoryBridge:
     def _query_command(self, query: str, limit: int) -> List[str]:
         memory = self.config.memory
         bridge = self.config.project_dir / "scripts" / "knowlp_query.py"
-        module_path = Path(memory["knowlp_module"]).expanduser().resolve()
-        default_graph_dir = module_path.parent.parent if len(module_path.parents) > 1 else module_path.parent
+        graph = self.graph_dir()
+        if graph is None:
+            raise KnowLPLocatorError("未配置 KnowLP 索引位置")
         return [
             memory["knowlp_python"],
             str(bridge),
@@ -241,24 +345,43 @@ class MemoryBridge:
             "--vault",
             memory.get("knowlp_vault", memory["obsidian_vault"]),
             "--graph-dir",
-            memory.get("knowlp_graph_dir", str(default_graph_dir)),
+            str(graph),
             "--query",
             query[:500],
             "--limit",
             str(limit),
         ]
 
-    def index_sha256(self) -> Optional[str]:
+    def graph_dir(self) -> Optional[Path]:
+        return resolve_knowlp_graph_dir(self.config.memory)
+
+    def _graph_dir_for_write(self) -> Path:
+        graph = self.graph_dir()
+        if graph is None:
+            raise RuntimeError("未配置 KnowLP 索引位置，未写入")
         memory = self.config.memory
-        graph_dir_val = memory.get("knowlp_graph_dir")
-        if not graph_dir_val:
-            knowlp_mod = memory.get("knowlp_module")
-            if knowlp_mod:
-                mod_path = Path(knowlp_mod).expanduser().resolve()
-                graph_dir_val = mod_path.parent.parent if len(mod_path.parents) > 1 else mod_path.parent
-        if not graph_dir_val:
+        if not memory.get("knowlp_graph_dir"):
+            # Legacy lookup could fall back to the module's project root.
+            # Don't turn a relative/absent module or an overly broad inferred
+            # directory into permission to write graph files.
+            module = Path(memory["knowlp_module"]).expanduser()
+            location = module.resolve()
+            home = Path.home().resolve()
+            vault = Path(memory["obsidian_vault"]).expanduser().resolve()
+            if (not module.is_absolute() or not location.is_file()
+                    or graph == home or graph in home.parents
+                    or graph == vault or graph in vault.parents
+                    or graph == self.config.project_dir or graph == self.config.runtime_dir):
+                raise RuntimeError("旧配置无法推导安全的 KnowLP 索引目录；请显式配置 knowlp_graph_dir")
+            info = graph.stat()
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise RuntimeError("旧配置索引目录不归当前用户独占写入；请显式配置 knowlp_graph_dir")
+        return graph
+
+    def index_sha256(self) -> Optional[str]:
+        graph_dir = self.graph_dir()
+        if graph_dir is None:
             return None
-        graph_dir = Path(graph_dir_val).expanduser().resolve()
         if not graph_dir.is_dir():
             return None
         try:
@@ -281,12 +404,34 @@ class MemoryBridge:
             digest.update(file_path.read_bytes())
         return digest.hexdigest()
 
+    @staticmethod
+    def _index_revision(graph: Optional[Path]) -> tuple:
+        if graph is None:
+            return ()
+        try:
+            files = []
+            for file in sorted(graph.iterdir()):
+                if file.name.startswith(".") or file.is_symlink() or not file.is_file():
+                    continue
+                info = file.stat()
+                files.append((file.name, info.st_dev, info.st_ino, info.st_size,
+                              info.st_mtime_ns, info.st_ctime_ns))
+            return tuple(files)
+        except FileNotFoundError:
+            if not graph.exists():
+                return ()
+            raise KnowLPLocatorError("KnowLP 索引文件在读取时已变化，请重试") from None
+        except OSError:
+            raise KnowLPLocatorError("KnowLP 索引文件不可读") from None
+
     def _sanitize_query(self, query: str) -> str:
         if self._sensitive_reason(query):
             return "[REDACTED_SENSITIVE_QUERY]"
         return query[:500]
 
-    def _verified_source(self, hit: Dict[str, Any], limit: int = 1200) -> Optional[Dict[str, Any]]:
+    def _verified_source(
+        self, hit: Dict[str, Any], limit: int = 1200, *, query: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         """Return an active KnowLP source read from the configured Vault.
 
         KnowLP is only a locator.  Its snippet/content fields are deliberately
@@ -342,9 +487,45 @@ class MemoryBridge:
         if source_task_id and not re.fullmatch(r"[0-9a-f-]{36}", source_task_id, re.IGNORECASE):
             source_task_id = None
         authority = str(frontmatter.get("authority", "")).lower() == "true"
+        # Evidence always comes from the reread Markdown, not locator snippet
+        # or content. Prefer a locally found literal match; a ripgrep line
+        # number is only a placement hint for matches we cannot confirm
+        # literally (e.g. regex). Splitting on LF preserves rg's line numbering.
+        limit = max(0, limit)
+        head = text.strip()
+        excerpt, excerpt_kind, excerpt_line, excerpt_truncated = head[:limit], "head", None, len(head) > limit
+        body_start = frontmatter_match.end()
+        literal = (query or "").strip()
+        anchor: Optional[tuple[int, int]] = None
+        if literal and literal != "[REDACTED_SENSITIVE_QUERY]":
+            local = re.search(re.escape(literal), text[body_start:], re.IGNORECASE)
+            if local is not None:
+                anchor = (body_start + local.start(), body_start + local.end())
+                excerpt_kind = "literal_match"
+            elif hit.get("source") == "ripgrep" and isinstance(hit.get("sub_source"), str):
+                line_ref = re.fullmatch(r"line ([1-9][0-9]{0,6})", hit["sub_source"])
+                if line_ref is not None:
+                    line_offset = int(line_ref.group(1)) - text.count("\n", 0, body_start) - 1
+                    if line_offset >= 0:
+                        lines = text[body_start:].split("\n", line_offset + 1)
+                        if line_offset < len(lines) and lines[line_offset].strip():
+                            start = body_start + sum(len(line) + 1 for line in lines[:line_offset])
+                            anchor = (start, start + len(lines[line_offset]))
+                            excerpt_kind = "locator_line"
+        if anchor is not None:
+            start, stop = anchor
+            excerpt_line = text.count("\n", 0, start) + 1
+            context_before = min(240, max(0, (limit - (stop - start)) // 2))
+            begin = max(body_start, min(start - context_before, len(text) - limit))
+            end = min(len(text), begin + limit)
+            excerpt = text[begin:end].strip()
+            excerpt_truncated = begin > body_start or end < len(text)
         return {
             "path": relative_path,
-            "excerpt": text.strip()[:limit],
+            "excerpt": excerpt,
+            "excerpt_kind": excerpt_kind,
+            "excerpt_line": excerpt_line,
+            "excerpt_truncated": excerpt_truncated,
             "source_task_id": source_task_id,
             "source_sha256": source_sha256,
             "is_active": True,
@@ -362,6 +543,10 @@ class MemoryBridge:
         retired, failed-publication or provisional candidates are dropped,
         as are lookups that cannot be completed (fail closed).
         """
+        from .creative_track import BASE, PREFIX, active_fast_source
+        location = Path(source.get("path") or "")
+        if location.parent == BASE and location.name.startswith(PREFIX):
+            return active_fast_source(self.store, source)
         source_task_id = source.get("source_task_id")
         if not source_task_id:
             # Vault-native note outside the memory_candidates lifecycle.
@@ -392,51 +577,28 @@ class MemoryBridge:
                 "verified_at": verified_at,
             }
 
-        index_sha = self.index_sha256()
+        index_sha = None
 
         main_limit = max(1, int(memory.get("knowlp_limit", 6)))
         # KnowLP does relevance filtering first. Re-rank only a bounded matching
         # pool; the extra exploration place never replaces a high-score place.
-        pool_limit = max(main_limit + 1, main_limit * 4)
-        argv = self._query_command(sanitized_query, pool_limit)
+        pool_limit = min(100, max(main_limit + 1, main_limit * 4))
         try:
-            result = subprocess.run(argv, text=True, capture_output=True, timeout=30, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            with self._publication_read_lock():
+                graph = self.graph_dir()
+                if graph is not None and generation_pending(graph):
+                    raise KnowLPLocatorError("KnowLP 索引上次更新未确认，请运行 content-notes-sync 重建")
+                before = self._index_revision(graph)
+                index_sha = self.index_sha256()
+                raw_hits, _, partial = self._locator_hits(sanitized_query, pool_limit)
+                if self._index_revision(graph) != before or (graph is not None and generation_pending(graph)):
+                    raise KnowLPLocatorError("KnowLP 索引在检索期间发生变化，请重试")
+        except KnowLPLocatorError as exc:
             return {
                 "retrieval_status": "degraded",
                 "query": sanitized_query,
                 "hits": [],
                 "problems": [str(exc)],
-                "index_sha256": index_sha,
-                "verified_at": verified_at,
-            }
-        if result.returncode != 0:
-            return {
-                "retrieval_status": "degraded",
-                "query": sanitized_query,
-                "hits": [],
-                "problems": [(result.stderr or result.stdout)[-1000:]],
-                "index_sha256": index_sha,
-                "verified_at": verified_at,
-            }
-        try:
-            payload = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            return {
-                "retrieval_status": "degraded",
-                "query": sanitized_query,
-                "hits": [],
-                "problems": [f"KnowLP 返回无效 JSON：{exc}"],
-                "index_sha256": index_sha,
-                "verified_at": verified_at,
-            }
-        raw_hits = payload.get("hits", [])
-        if not isinstance(raw_hits, list):
-            return {
-                "retrieval_status": "degraded",
-                "query": sanitized_query,
-                "hits": [],
-                "problems": ["KnowLP hits 不是列表"],
                 "index_sha256": index_sha,
                 "verified_at": verified_at,
             }
@@ -446,7 +608,7 @@ class MemoryBridge:
         for hit in raw_hits[:pool_limit]:
             if not isinstance(hit, dict):
                 continue
-            source = self._verified_source(hit)
+            source = self._verified_source(hit, query=sanitized_query)
             if not source:
                 continue
             if not self._database_active(source):
@@ -461,6 +623,9 @@ class MemoryBridge:
                     "title": str(title),
                     "path": source["path"],
                     "excerpt": source["excerpt"],
+                    "excerpt_kind": source["excerpt_kind"],
+                    "excerpt_line": source["excerpt_line"],
+                    "excerpt_truncated": source["excerpt_truncated"],
                     "source_task_id": source["source_task_id"],
                     "source_sha256": source["source_sha256"],
                     "is_active": source["is_active"],
@@ -505,8 +670,8 @@ class MemoryBridge:
                 record_hits(self.store, selected[:main_limit])
             except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
                 score_problems.append("formal retrieval clock unavailable: " + str(exc)[:240])
-        status = "canonical_match" if verified else "miss"
-        return {
+        status = "canonical_match" if verified else ("degraded" if partial else "miss")
+        receipt = {
             "retrieval_status": status,
             "query": sanitized_query,
             "hits": verified,
@@ -514,6 +679,9 @@ class MemoryBridge:
             "verified_at": verified_at,
             "score_problems": score_problems,
         }
+        if partial:
+            receipt["problems"] = ["KnowLP 有部分检索引擎未成功，仅返回已验证的匹配项"]
+        return receipt
 
     def retrieve_hits(self, query: str) -> List[Dict[str, Any]]:
         receipt = self.retrieve_with_receipt(query)
@@ -525,6 +693,51 @@ class MemoryBridge:
 
     def retrieve(self, query: str) -> str:
         return self.render_hits(self.retrieve_hits(query))
+
+    @staticmethod
+    def seat_hits(hits: List[Dict[str, Any]], index: int) -> tuple:
+        if not hits:
+            return [], ""
+        if index == 0:
+            return hits[:1], "优先复核最相关的历史案例，验证其适用边界："
+        if index == 1:
+            return hits, "对比全部历史案例，明确成功方式、错误方式、冲突与当前适用边界："
+        offset = index % len(hits)
+        return hits[offset:] + hits[:offset], "独立复核以下历史案例，不采信其他 Agent 的结论："
+
+    def verify_frozen_hits(self, hits) -> None:
+        """Recheck the frozen sources without querying/reranking or editing the snapshot."""
+        from .creative_track import BASE, PREFIX
+        from .task_context import validate_task_input
+
+        error = "冻结知识来源已变更、撤回或无法复核；请重新检索后提交新任务，旧任务回执保留"
+        if not isinstance(hits, list):
+            raise ValueError(error)
+        if not hits:
+            return
+        try:
+            with self._publication_read_lock():
+                vault = Path(self.config.memory.get("knowlp_vault", self.config.memory["obsidian_vault"])).expanduser().resolve()
+                for hit in hits:
+                    if (not isinstance(hit, dict) or not isinstance(hit.get("path"), str)
+                            or not isinstance(hit.get("title"), str) or not isinstance(hit.get("excerpt"), str)
+                            or not re.fullmatch(r"[a-f0-9]{64}", str(hit.get("source_sha256") or ""))):
+                        raise ValueError(error)
+                    current = self._verified_source({"path": hit["path"]}, limit=0)
+                    if (not current or current["path"] != hit["path"]
+                            or current["source_sha256"] != hit["source_sha256"]
+                            or current["source_task_id"] != hit.get("source_task_id")
+                            or not self._database_active(current)):
+                        raise ValueError(error)
+                    location = Path(current["path"])
+                    if (current["source_task_id"] and not (location.parent == BASE and location.name.startswith(PREFIX))):
+                        row = self.store.get_memory_candidate(current["source_task_id"])
+                        published = row.get("published_path") if row else None
+                        if not published or Path(published).expanduser().resolve() != vault / location:
+                            raise ValueError(error)
+                    validate_task_input("", context=hit["title"] + "\n" + hit["excerpt"])
+        except (KnowLPLocatorError, ValueError, OSError, RuntimeError, sqlite3.Error):
+            raise ValueError(error) from None
 
     def agent_contexts(self, query: str, agent_names: List[str]) -> Dict[str, Any]:
         """Return reproducible but independent memory assignments.
@@ -555,16 +768,7 @@ class MemoryBridge:
         if not hits:
             return {"hits": [], "contexts": contexts, "receipt": receipt}
         for index, name in enumerate(agent_names):
-            if index == 0:
-                selected = hits[:1]
-                prefix = "优先复核最相关的历史案例，验证其适用边界："
-            elif index == 1:
-                selected = hits
-                prefix = "对比全部历史案例，明确成功方式、错误方式、冲突与当前适用边界："
-            else:
-                offset = index % len(hits)
-                selected = hits[offset:] + hits[:offset]
-                prefix = "独立复核以下历史案例，不采信其他 Agent 的结论："
+            selected, prefix = self.seat_hits(hits, index)
             contexts[name] = prefix + "\n" + self.render_hits(selected)
         return {"hits": hits, "contexts": contexts, "receipt": receipt}
 
@@ -662,6 +866,15 @@ class MemoryBridge:
         for name, pattern in patterns.items():
             if re.search(pattern, text):
                 return name
+        # Additional prefix-bearing, high-entropy opaque values. Keep all
+        # existing detectors (even low entropy credentials can be real).
+        from collections import Counter
+        from math import log2
+        for item in re.finditer(r"(?i)\b(?:github_pat_|glpat-|xapp-|hf_)([a-z0-9_-]{24,255})", text):
+            value = item.group(1)
+            entropy = -sum((n/len(value))*log2(n/len(value)) for n in Counter(value).values())
+            if entropy >= 3.5:
+                return "known_token_prefix"
         return None
 
     _GENERIC_TITLES = {"AgentOS 经验候选", "已审核经验"}
@@ -841,7 +1054,7 @@ class MemoryBridge:
         return f"# {title}\n\n{body}"
 
     def _rebuild_and_verify_index(self, vault: Path) -> Dict[str, Any]:
-        graph_dir = Path(self.config.memory["knowlp_graph_dir"]).expanduser().resolve()
+        graph_dir = self._graph_dir_for_write()
         builder = self.config.project_dir / "scripts" / "build_knowlp_index.py"
         # The builder is told where the retained-object journal is, so the index
         # excludes retained objects by the journal itself and not only by guessing
@@ -868,35 +1081,40 @@ class MemoryBridge:
             )
             if verified.returncode != 0:
                 raise RuntimeError((verified.stderr or verified.stdout)[-2000:])
-            self._secure_runtime_dir(graph_dir)
+            # A legacy derived graph directory already exists alongside the
+            # configured module. Do not chmod that external containing tree;
+            # our staged graph files still install with private file modes.
+            if self.config.memory.get("knowlp_graph_dir"):
+                self._secure_runtime_dir(graph_dir)
             # Previous index bytes are held in memory for transaction rollback;
             # an ordinary publication never authorizes a disk backup.  The
             # replacement record is what proves a file is still ours to undo.
             self._index_installs = {}
             snapshot = self._index_output_snapshot(graph_dir)
-            try:
-                for source in sorted(staged_graph.iterdir()):
-                    if not source.is_file():
-                        continue
-                    self._install_index_output(graph_dir, source)
-                final = subprocess.run(
-                    [
-                        sys.executable, str(builder), "--vault", str(vault),
-                        "--graph-dir", str(graph_dir), "--verify", *ledger_args,
-                    ],
-                    text=True, capture_output=True, timeout=60, check=False,
-                )
-                if final.returncode != 0:
-                    raise RuntimeError((final.stderr or final.stdout)[-2000:])
-                return json.loads(final.stdout)
-            except Exception as exc:
-                problems = self._rollback_index_outputs(graph_dir, snapshot)
-                if problems:
-                    raise MemoryRecoveryError(
-                        "index installation failed and could not be fully rolled back; "
-                        "manual action is required for: " + "; ".join(problems)
-                    ) from exc
-                raise
+            with generation_write(graph_dir):
+                try:
+                    for source in sorted(staged_graph.iterdir()):
+                        if not source.is_file():
+                            continue
+                        self._install_index_output(graph_dir, source)
+                    final = subprocess.run(
+                        [
+                            sys.executable, str(builder), "--vault", str(vault),
+                            "--graph-dir", str(graph_dir), "--verify", *ledger_args,
+                        ],
+                        text=True, capture_output=True, timeout=60, check=False,
+                    )
+                    if final.returncode != 0:
+                        raise RuntimeError((final.stderr or final.stdout)[-2000:])
+                    return json.loads(final.stdout)
+                except Exception as exc:
+                    problems = self._rollback_index_outputs(graph_dir, snapshot)
+                    if problems:
+                        raise MemoryRecoveryError(
+                            "index installation failed and could not be fully rolled back; "
+                            "manual action is required for: " + "; ".join(problems)
+                        ) from exc
+                    raise
 
     def _claim_for_undo(self, path: Path) -> Path:
         """Move the object at ``path`` aside to a private name, atomically.
@@ -1576,7 +1794,7 @@ class MemoryBridge:
                 raise RuntimeError("conflicting published memory already exists")
             # Re-verification rebuilds the index too, so it carries the same
             # rollback boundary as a first publication.
-            graph_dir = Path(self.config.memory["knowlp_graph_dir"]).expanduser().resolve()
+            graph_dir = self._graph_dir_for_write()
             snapshot = self._index_output_snapshot(graph_dir)
             self._index_installs = {}
             try:
@@ -1606,7 +1824,7 @@ class MemoryBridge:
             raise RuntimeError("experience catalog already contains this task")
         evidence_sha256 = hashlib.sha256(published_text.encode("utf-8")).hexdigest()
 
-        graph_dir = Path(self.config.memory["knowlp_graph_dir"]).expanduser().resolve()
+        graph_dir = self._graph_dir_for_write()
         snapshot = self._index_output_snapshot(graph_dir)
         self._index_installs = {}
         catalog_text = original_catalog.rstrip() + f"\n- {link}\n"

@@ -143,6 +143,32 @@ pre{background:var(--panel-2);border:1px solid var(--line);border-radius:6px;pad
 .rc-hero .lede{margin:6px 0 0;color:var(--muted);font-size:13px}
 .rc-status{display:grid;gap:6px;justify-items:end;font-size:12.5px;color:var(--muted);margin-left:auto;text-align:right}
 .rc-status .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+#poolCooling:not([hidden]){display:grid;gap:8px;margin:0 0 14px;border-inline-start:4px solid var(--crit)}
+#poolCooling .cool-line{display:flex;gap:6px 15px;align-items:center;flex-wrap:wrap;overflow-wrap:anywhere}
+#poolCooling .cool-line span{flex:1 1 320px}
+#poolCooling .cool-line b{color:var(--crit)}
+#poolCooling .cool-foot{color:var(--muted)}
+.guard-card{padding:clamp(14px,2vw,24px);line-height:1.65;overflow-wrap:anywhere}
+.guard-card h2{margin:0;font-size:18px}
+.guard-card .guard-row,.guard-card summary{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.guard-card .guard-help,#guardStamp,#guardCount,.guard-card small{color:var(--muted);font-size:13px}
+.guard-card select,.guard-card input{font:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:7px 10px;color:inherit;max-width:100%}
+#guardClients{margin:14px 0;list-style:none;border-inline-start:3px solid var(--warn);padding:8px 14px;background:color-mix(in srgb,var(--warn) 6%,transparent)}
+#guardRows{margin-top:12px}
+#guardRows details{border-top:1px solid var(--line);padding:8px 0}
+#guardRows summary{cursor:pointer;padding:5px 2px}
+#guardRows summary::before{content:"＋";color:var(--muted)}
+#guardRows details[open]>summary::before{content:"−"}
+#guardRows summary span{flex:1 1 180px}
+#guardRows p,#guardRows ol{font-size:13px;margin:5px 0 5px 26px}
+#guardRows .guard-issue{color:var(--crit)}
+#guardRows .guard-proof{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+#guardRows code{white-space:normal;font-size:12px}
+#guardRows .guard-tests{margin:8px 0 0 26px}
+@media(max-width:580px){
+.wrap>.tabs:has(#tabGuardrails){overflow-x:auto;scrollbar-width:thin}
+.wrap>.tabs:has(#tabGuardrails) .tab{flex:0 0 auto;padding-inline:8px}
+}
 .rc-notice{margin:0;padding:10px 14px;border:1px solid var(--warn);border-radius:8px;background:color-mix(in srgb,var(--warn) 9%,var(--panel));font-size:12.5px}
 .rc-notice.crit{border-color:var(--crit);background:color-mix(in srgb,var(--crit) 9%,var(--panel))}
 .rc-kept-head .lede{margin:0;font-size:12.5px;color:var(--muted)}
@@ -1092,6 +1118,20 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
 @media (max-width:640px){.tc-facts{grid-template-columns:minmax(0,1fr)} .tc-facts dt{margin-top:6px}}
 </style>
 
+<style id="sfx-service-style">
+/* 音效匹配服务条：外壳沿用 .panel/.panel-head/.dot/.pill/.btn/.seg/.flow，颜色全部取现有变量，只新增 .sfx- 前缀类。 */
+.sfx-panel{display:grid;gap:0}
+.sfx-state{display:inline-flex;align-items:center;gap:7px;min-width:0}
+.sfx-facts{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;min-width:0}
+.sfx-facts b{font-weight:500;color:var(--ink);overflow-wrap:anywhere}
+.sfx-actions{display:flex;flex-wrap:wrap;gap:6px 8px;padding:0 14px 10px;margin-left:auto}
+.sfx-panel :is(.btn,.seg):disabled{opacity:.45;cursor:default}
+.sfx-panel .btn:disabled:hover,.sfx-panel .seg:disabled:hover{border-color:var(--line)}
+.sfx-proto{display:block;font-size:11.5px;opacity:.82;margin-top:3px;overflow-wrap:anywhere}
+.sfx-panel .flow{margin:0;overflow-wrap:anywhere}
+@media (max-width:480px){.sfx-panel .panel-head{padding:9px 12px}.sfx-actions{width:100%;padding:0 12px 10px}.sfx-actions .btn{flex:1 1 84px;min-width:0}.sfx-actions .seg{flex:1 1 100%}.sfx-panel .flow{padding:9px 12px 12px}}
+</style>
+
 <div class="wrap">
   <div class="workspace-bridge">
     <div class="workspace-identity"><svg viewBox="0 0 40 30" aria-hidden="true"><path d="M2 17c6 0 6-9 12-9s6 9 12 9 6-9 12-9M2 24c6 0 6-9 12-9s6 9 12 9 6-9 12-9"/></svg><strong>小八工作台</strong><i class="workspace-divider" aria-hidden="true"></i><span>本机监看中心</span></div>
@@ -1144,12 +1184,14 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
     <button class="tab" type="button" role="tab" id="tabStage" data-view="stage" aria-selected="false" aria-controls="viewStage">3D 导演台</button>
     <button class="tab" type="button" role="tab" id="tabAtlas" data-view="atlas" aria-selected="false" aria-controls="viewAtlas">动效图鉴</button>
     <button class="tab" type="button" role="tab" id="tabKeypool" data-view="keypool" aria-selected="false" aria-controls="viewKeypool">Key 池</button>
+    <button class="tab" type="button" role="tab" id="tabGuardrails" data-view="guardrails" aria-selected="false" aria-controls="viewGuardrails">底线监管</button>
     <button class="tab" type="button" role="tab" id="tabTaskcards" data-view="taskcards" aria-selected="false" aria-controls="viewTaskcards">任务卡 <span class="badge" id="tcBadge" hidden>0</span></button>
   </nav>
 
   <p class="rc-notice crit" id="pageWarn" role="alert" hidden></p>
 
   <div class="view" id="viewOverview" role="tabpanel" aria-labelledby="tabOverview">
+  <section id="poolCooling" role="alert" class="rc-notice crit" aria-label="本机节点冷却告警" hidden></section>
   <section class="kpis" id="kpis" aria-label="核心指标"></section>
 
   <section class="main">
@@ -1171,6 +1213,23 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
       <p class="flow">此图使用旧版固定双后台布局。当前由宿主直办日常任务，后台工作由 <b>Agent 池</b> 按任务分配。</p>
     </div>
     <aside class="panel detail" id="detail" aria-live="polite"></aside>
+  </section>
+
+  <!-- 音效匹配服务条（模块 sfx）：状态与启停只走本机监看中心的 /api/sfx/*，前端不直连 9878 -->
+  <section class="panel sfx-panel" id="sfxService" aria-labelledby="sfxTitle">
+    <div class="panel-head">
+      <h2 id="sfxTitle">音效匹配 · 9878</h2>
+      <span class="sfx-state" role="status" aria-live="polite"><span class="dot idle" id="sfxDot" aria-hidden="true"></span><span class="pill idle" id="sfxPill">未连接</span></span>
+      <span class="spacer"></span>
+      <span class="sfx-facts"><span>归属 <b id="sfxOwn">—</b></span><span>音效条数 <b class="num" id="sfxRows">—</b></span><span>运行方式 <b id="sfxMode">—</b></span></span>
+    </div>
+    <div class="sfx-actions">
+      <button class="btn" type="button" id="sfxStart" disabled>启动</button>
+      <button class="btn" type="button" id="sfxStop" disabled>停止</button>
+      <button class="btn" type="button" id="sfxRefresh">刷新</button>
+      <button class="seg" type="button" id="sfxAuto" aria-pressed="true" title="每 10 秒自动刷新一次，仅运行总览可见时执行">自动刷新</button>
+    </div>
+    <p class="flow sfx-note"><span id="sfxNote">正在读取音效匹配服务状态…</span><span class="sfx-proto">只读探测本机 9878 的 /readyz，不调用匹配与反馈接口；启停只作用于本监看中心自己拉起的进程。</span></p>
   </section>
 
   <section class="lower">
@@ -1273,10 +1332,16 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
     </section>
 
     <section class="panel" id="rcFrozen" aria-labelledby="rcFrozenTitle">
-      <div class="panel-head rc-frozen-head"><h2 id="rcFrozenTitle">冻结任务</h2><span class="pill idle num" id="rcFrozenCount">0</span>
+      <div class="panel-head rc-frozen-head"><h2 id="rcFrozenTitle" tabindex="-1">冻结任务</h2><span class="pill idle num" id="rcFrozenCount">—</span>
         <div class="spacer"></div><p class="lede" id="rcFrozenLede" hidden>一侧后台失败时任务会被冻结，成功那一侧的结果原样保留。冻结的任务不会自己恢复：确认后台已恢复正常后逐个恢复，只补跑失败的那一侧。</p></div>
       <ul class="rc-frozen" id="rcFrozenList"><li class="none">正在读取…</li></ul>
-      <p class="rc-notice crit" id="rcFrozenWarn" style="margin:0 14px 12px" hidden></p>
+      <p class="rc-notice crit" id="rcFrozenWarn" style="margin:0 14px 12px" role="status" hidden></p>
+      <nav class="panel-head rc-frozen-head" id="rcFrozenNav" aria-label="冻结任务分页" hidden>
+        <span id="rcFrozenPageStatus" role="status" tabindex="-1"></span><div class="spacer"></div>
+        <button class="btn" id="rcFrozenFirst" type="button" aria-controls="rcFrozenList">第一页</button>
+        <button class="btn" id="rcFrozenPrev" type="button" aria-controls="rcFrozenList">上一页</button>
+        <button class="btn" id="rcFrozenNext" type="button" aria-controls="rcFrozenList">下一页</button>
+      </nav>
     </section>
     <dialog class="rc-dialog" id="fzDialog" aria-labelledby="fzTitle">
       <form method="dialog" onsubmit="return false">
@@ -1431,6 +1496,29 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
     <section class="panel dir-frame stage-frame"><iframe id="atlasFrame" title="小八动效与视觉图鉴库" allow="clipboard-read; clipboard-write; fullscreen"></iframe></section>
   </div>
 
+  <div class="view" id="viewGuardrails" role="tabpanel" aria-labelledby="tabGuardrails" hidden>
+    <section class="panel guard-card">
+      <div class="guard-row">
+        <h2>底线与执行范围</h2><span class="spacer"></span>
+        <button type="button" class="btn" id="guardRefresh">重新核对</button>
+      </div>
+      <p id="guardStamp" role="status">等待核对活动发布和第二大脑</p>
+      <p class="guard-help">此页只核对治理原文位置、代码和测试引用，不执行测试或审批。映射不代表通过，函数存在也不代表每条路径都调用。最近通过时间、拦截次数、误报和维护成本尚未采集。下列客户端限制来自项目记录，非本次实测。</p>
+      <ul id="guardClients"></ul>
+      <div class="guard-row">
+        <input id="guardQuery" type="search" placeholder="查编号、名称、执行位置或测试" aria-label="查找底线">
+        <select id="guardScope" aria-label="按覆盖情况筛选">
+          <option value="all">所有底线</option>
+          <option value="partial">部分覆盖</option>
+          <option value="human_only">人工评价</option>
+          <option value="mapped">有测试映射</option>
+          <option value="broken">引用待核</option>
+        </select>
+        <span id="guardCount" aria-live="polite"></span>
+      </div>
+      <div id="guardRows"></div>
+    </section>
+  </div>
   <div class="view" id="viewTaskcards" role="tabpanel" aria-labelledby="tabTaskcards" hidden>
     <section class="panel tc-bar">
       <div class="tc-title"><b>任务卡</b><span>查看进度并登记发卡、回执和核对结果</span></div>
@@ -1575,7 +1663,7 @@ const TOPOLOGY = {
     {id:"worker", name:"Worker",     x:265, y:260, desc:"launchd 常驻（com.xiaoba.agentos），每 10 秒执行一次 Orchestrator.run_once。"},
     {id:"gate",   name:"健康门禁",   x:265, y:380, desc:"发布绑定 → 审计链 → 回收租约 → 路由就绪 → 后台健康 → 能力门禁，未过即降级。"},
     {id:"agy",    name:"AGY 审查",   x:437, y:150, desc:"agy_review：Antigravity 本地登录，只读独立审查员，沙箱 plan 模式，超时 300 秒。"},
-    {id:"dsh",    name:"DSH 审查",   x:437, y:300, desc:"dsh_review：DeepSeek Harness 本地配置，只读分工与审查员，超时 300 秒。"},
+    {id:"dsh",    name:"DSH 审查",   x:437, y:300, desc:"dsh_review 历史审查槽。当前节点以本机 Agent 池为准。"},
     {id:"judge",  name:"确定性裁判", x:609, y:150, desc:"两份不同 Agent 的合格结果才进入裁判；按覆盖度、相关密度、共识、结构、长度加权选胜者。"},
     {id:"audit",  name:"审计事件链", x:609, y:330, desc:"events 表，每条事件带 prev_hash / event_hash，构成哈希链。"},
     {id:"outbox", name:"经验候选",   x:814, y:95,  desc:"完成后经验先进 .runtime/memory-outbox，等待用户两次审核。"},
@@ -1910,14 +1998,49 @@ function renderDetail(){
   spark($("detailSpark"), State.nodeHist[sel]||[], css("--accent"), {min:0,grid:true});
 }
 
+// Local alerts subscribe to the existing same-origin pool. No test or resume is posted here.
+function watchPoolCooling(pool, root){
+  if(!pool||!root)return;
+  const stamp=t=>typeof t==="number"&&Number.isFinite(t)&&t>0&&t<8640000000000?
+    new Date(t*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false}):"时间未记录";
+  let last="", current=[];
+  pool.watch((state,writable)=>{
+    const online=Array.isArray(state?.nodes);
+    current=online?state.nodes.filter(n=>n.enabled&&!n.removed&&n.readiness?.reason==="cooldown"):[];
+    const signature=JSON.stringify([online,writable,current.map(n=>[n.node_id,n.name,n.readiness])]);
+    if(last===signature)return;
+    last=signature;
+    root.replaceChildren();
+    root.hidden=online&&!current.length;
+    if(!online){root.textContent="本机节点服务尚未连接，无法核对冷却状态。";return;}
+    if(!current.length)return;
+    for(const n of current){
+      const r=n.readiness, code=/^[a-z0-9_]{1,64}$/.test(r.failure_code||"")?r.failure_code:"unknown";
+      const row=document.createElement("div"), head=document.createElement("b"), text=document.createElement("span");
+      row.className="cool-line";
+      head.textContent=n.name+" · 暂停派工";
+      text.textContent=(Number.isSafeInteger(r.failures)?("连续失败 "+r.failures+" 次 · "):"")+
+        (typeof r.failure_label==="string"&&r.failure_label.trim()?r.failure_label:"原因待核实")+" ("+code+") · 最近失败 "+stamp(r.last_failure_at)+" · 冷却至 "+stamp(r.cooldown_until);
+      const open=document.createElement("button");
+      open.type="button";open.className="btn";open.disabled=!writable;
+      open.textContent="查看并重测";open.setAttribute("aria-label","查看并重测 "+n.name);
+      open.addEventListener("click",()=>{
+        const active=current.find(x=>x.node_id===n.node_id);
+        if(active && !open.disabled)pool.open(active);
+      });
+      row.append(head,text,open);root.append(row);
+    }
+    const foot=document.createElement("div");foot.className="cool-foot";
+    foot.textContent=writable?"时间为北京时间。打开节点后手动点击「测试运行」，可能消耗模型额度。通过后解除冷却，冻结任务仍须本人恢复。":"节点当前只读，请先核对事件链和连接状态。";
+    root.append(foot);
+  });
+}
+document.addEventListener("DOMContentLoaded",()=>watchPoolCooling(window.XiaobaAgentPool,document.getElementById("poolCooling")),{once:true});
+
 // Agent 表
-// 模型栏下面的小字：这一栏是桌面端现在选的，还是上次探针时记下的
+// The archive shows the last health result. Pool configuration and actual run receipts are separate.
 function modelNote(a){
-  const probed=a.model&&a.model!=="—"?a.model:"";
-  let note="";
-  if(a.modelNow) note="桌面端当前选择"+(probed&&probed!==a.modelNow?" · 上次探针时是 "+probed:"");
-  else if(probed) note="上次探针时的选择，现在可能已换";
-  return note?`<br><span class="step">${esc(note)}</span>`:"";
+  return a.model&&a.model!=="—" ? '<br><span class="step">历史探针记录，实际调用以任务回执为准</span>' : "";
 }
 function renderAgents(){
   const rows=$("agentRows"), sum=$("agentSummary");
@@ -1926,7 +2049,7 @@ function renderAgents(){
   rows.innerHTML = list.map(a=>`<tr class="click" data-id="${esc(a.id)}">
     <td><b>${esc(a.name||a.id)}</b><br><span class="step num">${esc(a.key||"")}</span></td>
     <td><span class="pill ${esc(a.status)}">${STATUS_TEXT[a.status]||esc(a.status)}</span></td>
-    <td>${esc(a.modelNow||a.model||"—")}${modelNote(a)}</td>
+    <td>${esc(a.model||"—")}${modelNote(a)}</td>
     <td class="task" title="${esc(a.task||"")}">${esc(a.task||"—")}</td>
     <td class="r num">${a.runs!=null?fmt.int(a.runs):"—"}</td>
     <td class="r num">${fmt.stamp(a.probeAt)}</td></tr>`).join("");
@@ -2116,6 +2239,8 @@ let rz; addEventListener("resize",()=>{ clearTimeout(rz); rz=setTimeout(renderAl
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change",renderAll);
 new MutationObserver(renderAll).observe(document.documentElement,{attributes:true,attributeFilter:["data-theme"]});
 </script>
+
+<script src="/monitor-sfx.js"></script>
 
 <script src="/monitor-keypool.js"></script>
 

@@ -16,6 +16,7 @@ import os
 import plistlib
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -32,6 +33,7 @@ DEFAULT_LINE = re.compile(r'^DEFAULT_CONFIG = Path\("[^"\n]+"\)$', re.M)
 LABEL = 'com.xiaoba.agentos'
 SPEC = 'docs/DEPLOYMENT.json'
 TTL = 300
+WORKER_READY_TIMEOUT_SECONDS = 120
 
 
 class SwitchError(RuntimeError):
@@ -231,6 +233,8 @@ class Layout:
     entries: tuple
     plist: Path
     label: str = LABEL
+    monitor_port: Optional[int] = None  # fixed port for isolated fixtures
+    monitor_root: Optional[Path] = None
 
     @property
     def index(self) -> Path:
@@ -264,7 +268,8 @@ def production(package: Path) -> Layout:
     require(Path(raw['paths']['obsidian_vault']) == Path(raw['memory']['obsidian_vault']), 'vault config differs')
     layout = Layout(runtime, configs[0], package, Path(raw['paths']['obsidian_vault']),
                     Path(raw['paths']['knowlp_graph_dir']), entries,
-                    Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist'))
+                    Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist'),
+                    monitor_root=Path(raw['paths']['obsidian_vault']).parent / '工具/小八监看')
     for p in (layout.runtime, layout.config, layout.package, layout.vault, layout.graph, layout.plist, *entries):
         require(p.is_absolute(), 'layout paths must be absolute')
         safe(p)
@@ -729,6 +734,12 @@ def snapshot(layout: Layout, spec: dict, overrides=None, ignored=()) -> dict:
         return overrides.get(str(path), state(path))
     def tree(root, source=False):
         values = source_files(root) if source else files(root)
+        if root == layout.vault:
+            # Exclude only transient UI state in the active Vault. Never loosen
+            # package integrity, symlink checks or hashing of business notes.
+            for rel in tuple(values):
+                if Path(rel).name == '.DS_Store' or re.fullmatch(r'\.obsidian/workspace[^/]*\.json', rel):
+                    values.pop(rel)
         for path in ignored:
             if path.is_relative_to(root): values.pop(path.relative_to(root).as_posix(), None)
         for name, value in overrides.items():
@@ -958,7 +969,58 @@ def plan(layout: Layout, system: Optional[System] = None, now: Callable = time.t
     return result
 
 
+def monitor_listen_port(layout):
+    """Match the launcher on every check, without executing installed monitor code."""
+    root = layout.monitor_root
+    if root is None:
+        return layout.monitor_port
+    # A running supervisor may have been launched with a different --port.
+    # Never open ownership files. Even stale markers require local verification.
+    for name in ('lifecycle.claim', 'supervisor.pid'):
+        marker = root / 'run' / name
+        safe(marker)
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        raise SwitchError('监看仍有运行标记，请本人核实关闭结果')
+    config = root / 'monitor.json'
+    safe(config)
+    try:
+        mode = config.lstat().st_mode
+    except FileNotFoundError:
+        port = 8799
+    else:
+        require(stat.S_ISREG(mode), '监看配置必须是普通文件')
+        port = load(config).get('port',8799)
+    override = os.environ.get('XIAOBA_MONITOR_PORT')
+    if override:
+        port = int(override)
+    require(type(port) is int and 1 <= port <= 65535, '监看端口无效')
+    return port
+
+
+def monitor_blocker(layout):
+    try:
+        port = monitor_listen_port(layout)
+    except (OSError, ValueError, SwitchError, RecursionError):
+        return '无法核实监看端口或运行标记，请本人检查监看设置及关闭状态'
+    if port is None:  # Synthetic layouts do not have a production monitor.
+        return None
+    try:
+        result = subprocess.run(['/usr/sbin/lsof','-nP',f'-iTCP:{port}','-sTCP:LISTEN','-t'],
+                                timeout=8, capture_output=True, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return '无法核实监看端口状态，请先检查'
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return None
+    return f'端口 {port} 正在监听或状态不明，请先核实并由本人关闭旧监看'
+
+
 def preflight(layout: Layout, system: Optional[System] = None, now: Callable = time.time) -> dict:
+    blocker = monitor_blocker(layout)
+    if blocker:
+        return dict(mode='preflight',ok=False,error=blocker,writes_performed=0)
     result = plan(layout, system, now)
     result['mode'] = 'preflight'
     if result['ok']:
@@ -1011,9 +1073,12 @@ def build_graph(layout: Layout) -> dict:
     require(digest(payload) == manifest['scripts/build_knowlp_index.py'], 'index builder changed after verification')
     namespace = {'__file__': str(p), '__name__': 'switch_knowlp'}
     exec(compile(payload, str(p), 'exec'), namespace)
-    require(namespace['diagnose'](layout.vault)['ok'], 'vault tree validation failed')
-    result = namespace['build'](layout.vault)
-    require(result == namespace['build'](layout.vault), 'index builder is nondeterministic')
+    ledger_reader = namespace.get('_read_retained_ledger')
+    ledger = layout.runtime / '.runtime/memory-retained/retained-objects.jsonl'
+    args = (layout.vault, ledger_reader(ledger)) if callable(ledger_reader) else (layout.vault,)
+    require(namespace['diagnose'](*args)['ok'], 'vault tree validation failed')
+    result = namespace['build'](*args)
+    require(result == namespace['build'](*args), 'index builder is nondeterministic')
     return result
 
 
@@ -1099,6 +1164,9 @@ def _locked_apply(layout, ticket, system, now, fault, recovering):
         try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {'ok': False, 'error': 'another switch is running', 'writes_performed': 0}
+        blocker = monitor_blocker(layout)
+        if blocker:
+            return dict(mode='resume' if recovering else 'apply',ok=False,error=blocker,writes_performed=0)
         if recovering:
             record = load(recovery_path(layout))
             require(record.get('status') == 'pending', 'no interrupted switch to resume')
@@ -1204,6 +1272,7 @@ def _apply(layout: Layout, ticket: dict, system: Optional[System] = None,
             journal.update(package=str(layout.package), previous=str(data['previous']), target=str(data['target']),
                            layout=[str(p) for p in (layout.config, layout.vault, layout.graph, layout.plist, *layout.entries)],
                            original_snapshot=original_snapshot, checkpoint=original_snapshot, completed_steps=[], status='pending')
+            require(not monitor_blocker(layout), '监看端口状态改变，停止切换')
             atomic_bytes(recovery_path(layout), encoded(journal))
 
         if not done('stage_package'):
@@ -1240,7 +1309,6 @@ def _apply(layout: Layout, ticket: dict, system: Optional[System] = None,
             queue(layout)
             attempted_start = True
             boundary = now()
-            system.start(layout)
 
             def ready() -> bool:
                 try:
@@ -1249,7 +1317,10 @@ def _apply(layout: Layout, ticket: dict, system: Optional[System] = None,
                 except (SwitchError, OSError, ValueError, KeyError):
                     return False
 
-            system.wait(ready, 'new worker did not become ready')
+            start_worker_and_wait(
+                layout, system, ready, 'new worker did not become ready',
+                result.setdefault('worker_startup', {}).setdefault('new', {}),
+            )
             phase('start_worker')
         # Always verify the running release, including a resumed readback.
         begin('readback')
@@ -1301,8 +1372,11 @@ def _apply(layout: Layout, ticket: dict, system: Optional[System] = None,
                     require(snapshot(layout, data['spec']) == original_snapshot, 'restored scene fingerprint differs')
                     if stopped:
                         if not system.alive(old_pid):
-                            system.start(layout)
-                            system.wait(lambda: rollback_worker_ready(layout, system), 'previous worker did not recover')
+                            start_worker_and_wait(
+                                layout, system, lambda: rollback_worker_ready(layout, system),
+                                'previous worker did not recover',
+                                result.setdefault('worker_startup', {}).setdefault('previous', {}),
+                            )
                         else:
                             worker(layout, system)
                     old_readback = readback(layout, system, allow_route_outage=True)
@@ -1367,6 +1441,29 @@ def prune_empty(runtime: Path, source: Path) -> list:
             except OSError:
                 pass
     return sorted(removed)
+
+
+def start_worker_and_wait(layout: Layout, system: System, predicate: Callable,
+                          reason: str, receipt: dict) -> None:
+    """Allow a slow startup to finish while requiring the same Worker identity."""
+    began = time.monotonic()
+    receipt.update(ready=False, ready_timeout_seconds=WORKER_READY_TIMEOUT_SECONDS)
+    try:
+        system.start(layout)
+        wait_began = time.monotonic()
+        receipt['bootstrap_seconds'] = round(wait_began - began, 3)
+        deadline = wait_began + WORKER_READY_TIMEOUT_SECONDS
+
+        def ready_in_time() -> bool:
+            return time.monotonic() < deadline and predicate() and time.monotonic() < deadline
+
+        try:
+            system.wait(ready_in_time, reason, timeout=WORKER_READY_TIMEOUT_SECONDS)
+            receipt['ready'] = True
+        finally:
+            receipt['readiness_seconds'] = round(time.monotonic() - wait_began, 3)
+    finally:
+        receipt['elapsed_seconds'] = round(time.monotonic() - began, 3)
 
 
 def rollback_worker_ready(layout: Layout, system: System) -> bool:

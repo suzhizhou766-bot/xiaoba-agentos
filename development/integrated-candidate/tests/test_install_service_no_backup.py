@@ -119,12 +119,15 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         destination = self.root / "LaunchAgents" / "com.xiaoba.agentos.plist"
         destination.parent.mkdir()
         destination.write_bytes(b"new, failing plist")
-        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": ""})()
+        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": "Could not find service"})()
         with patch.object(cli, "_launchctl_print", return_value=absent), \
+                patch.object(cli.install_safety, "bound_workers", return_value=[]), \
                 patch.object(cli.subprocess, "run") as run:
-            cli._rollback_service(self.config, destination, b"previous plist", "gui/0", "com.xiaoba.agentos", False)
+            cli._rollback_service(self.config, destination,
+                                  cli.install_safety.PlistSnapshot(b"previous plist", 0o600, 0, 0),
+                                  cli.install_safety.plist_snapshot(destination), "gui/0", "com.xiaoba.agentos", False, set())
         self.assertEqual(b"previous plist", destination.read_bytes())
-        self.assertFalse(destination.with_suffix(".plist.agentos-restore").exists())
+        self.assertEqual([], list(destination.parent.glob("." + destination.name + ".restore-*")))
         run.assert_not_called()
         # Exactly one file anywhere under backups: the failed new plist, moved aside
         # for diagnosis with its own content. The old plist is never copied.
@@ -139,10 +142,11 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         # and backups/launchd was created even with nothing to put in it.
         destination = self.root / "LaunchAgents" / "com.xiaoba.agentos.plist"
         destination.parent.mkdir()
-        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": ""})()
+        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": "Could not find service"})()
         with patch.object(cli, "_launchctl_print", return_value=absent), \
+                patch.object(cli.install_safety, "bound_workers", return_value=[]), \
                 patch.object(cli.subprocess, "run"):
-            kept = cli._rollback_service(self.config, destination, None, "gui/0", "com.xiaoba.agentos", False)
+            kept = cli._rollback_service(self.config, destination, None, None, "gui/0", "com.xiaoba.agentos", False, set())
         self.assertIsNone(kept)
         self.assertFalse((self.config.runtime_dir / "backups" / "launchd").exists())
         self.assertFalse(destination.exists())
@@ -153,12 +157,15 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         destination = self.root / "LaunchAgents" / "com.xiaoba.agentos.plist"
         destination.parent.mkdir()
         destination.write_bytes(b"new, failing plist")
-        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": ""})()
+        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": "Could not find service"})()
         with patch.object(cli, "_launchctl_print", return_value=absent), \
+                patch.object(cli.install_safety, "bound_workers", return_value=[]), \
                 patch.object(cli.subprocess, "run"), \
-                patch.object(Path, "write_bytes", side_effect=OSError(28, "No space left on device")):
+                patch.object(cli.install_safety, "staged_plist", side_effect=OSError(28, "No space left on device")):
             with self.assertRaises(OSError):
-                cli._rollback_service(self.config, destination, b"previous plist", "gui/0", "com.xiaoba.agentos", False)
+                cli._rollback_service(self.config, destination,
+                                  cli.install_safety.PlistSnapshot(b"previous plist", 0o600, 0, 0),
+                                  cli.install_safety.plist_snapshot(destination), "gui/0", "com.xiaoba.agentos", False, set())
         self.assertEqual(b"new, failing plist", destination.read_bytes())
         self.assertEqual([], self._backup_files())
 
@@ -168,13 +175,16 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         destination = self.root / "LaunchAgents" / "com.xiaoba.agentos.plist"
         destination.parent.mkdir()
         destination.write_bytes(b"new, failing plist")
-        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": ""})()
+        absent = type("R", (), {"returncode": 113, "stdout": "", "stderr": "Could not find service"})()
         with patch.object(cli, "_launchctl_print", return_value=absent), \
+                patch.object(cli.install_safety, "bound_workers", return_value=[]), \
                 patch.object(cli.subprocess, "run"), \
                 patch.object(cli.os, "replace", side_effect=OSError(30, "Read-only file system")):
             with self.assertRaises(RuntimeError) as caught:
-                cli._rollback_service(self.config, destination, b"previous plist", "gui/0", "com.xiaoba.agentos", False)
-        staged = destination.with_suffix(".plist.agentos-restore")
+                cli._rollback_service(self.config, destination,
+                                  cli.install_safety.PlistSnapshot(b"previous plist", 0o600, 0, 0),
+                                  cli.install_safety.plist_snapshot(destination), "gui/0", "com.xiaoba.agentos", False, set())
+        staged, = list(destination.parent.glob("." + destination.name + ".restore-*"))
         self.assertEqual(b"previous plist", staged.read_bytes())
         self.assertIn(str(staged), str(caught.exception))
 
@@ -390,11 +400,12 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
                              return_value={"ok": True, "previous_runner": notice}), \
                 patch.object(cli, "_render_launchagent", return_value=rendered), \
                 patch.object(cli.subprocess, "run", return_value=loaded), \
-                patch.object(cli, "_launchctl_print", return_value=loaded), \
-                patch.object(cli, "_wait_service_unloaded", return_value=True), \
+                patch.object(cli, "_install_service_scene", return_value=(False, set())), \
+                patch.object(cli, "_check_plist_binding"), \
+                patch.object(cli, "_require_service_quiescent"), \
                 patch.object(cli, "_prepare_database_for_install", return_value=None), \
                 patch.object(cli, "_rotate_worker_logs", return_value=[]), \
-                patch.object(cli, "_worker_runtime_status", return_value={"ok": True}):
+                patch.object(cli, "_wait_install_worker", return_value=({"ok": True}, "")):
             result = cli._install_service(self.config, self.store)
         self.assertEqual("installed_and_running", result["status"])
         self.assertEqual(notice, result["previous_runner"])
@@ -413,6 +424,7 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
                 patch.object(cli, "_verify_runner_app", return_value={"ok": False}), \
                 patch.object(cli, "_build_runner_app",
                              return_value={"ok": True, "previous_runner": notice}), \
+                patch.object(cli, "_install_service_scene", return_value=(False, set())), \
                 patch.object(cli, "_render_launchagent", side_effect=OSError(2, "template missing")):
             with self.assertRaises(RuntimeError) as caught:
                 cli._install_service(self.config, self.store)
@@ -443,8 +455,9 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
                         patch.object(cli, '_build_runner_app', return_value={'ok': True}), \
                         patch.object(cli, '_render_launchagent', return_value=rendered), \
                         patch.object(cli.subprocess, 'run', return_value=loaded), \
-                        patch.object(cli, '_launchctl_print', return_value=loaded), \
-                        patch.object(cli, '_wait_service_unloaded', return_value=True), \
+                        patch.object(cli, '_install_service_scene', return_value=(False, set())), \
+                        patch.object(cli, '_check_plist_binding'), \
+                        patch.object(cli, '_require_service_quiescent'), \
                         patch.object(cli, '_prepare_database_for_install', return_value=None), \
                         patch.object(cli, '_restore_database') as restore, \
                         patch.object(cli, '_restart_existing_service') as restart:
@@ -458,12 +471,11 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
 
 
     def _install_failure(self, where, failed_copy=FAILED_COPY, doctor_after=None, restarted=_RESTART_UNSET,
-                         database_backup=None):
+                         database_backup=None, had_loaded=False):
         """Run install-service with exactly one failure injected at ``where``.
 
-        The Runner is always rebuilt (``_verify_runner_app`` says no) and the
-        rebuild always reports a replaced bundle it could not trash, so every
-        error raised after the build has to carry that notice.
+        An unloaded service can rebuild the Runner; the simulated rebuild reports
+        a replaced bundle it could not trash. A loaded service uses its verified Runner.
         """
         self.restarts = Mock() if restarted is _RESTART_UNSET else Mock(return_value=restarted)
         rendered = self.root / "rendered/com.xiaoba.agentos.plist"
@@ -492,13 +504,16 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         patches = [
             patch.object(Path, "home", return_value=self.root),
             patch.object(cli, "doctor", side_effect=[PREFLIGHT_READY, after]),
-            patch.object(cli, "_verify_runner_app", return_value={"ok": False}),
+            patch.object(cli, "_verify_runner_app", return_value={"ok": had_loaded}),
             patch.object(cli, "_build_runner_app",
                          return_value={"ok": True, "previous_runner": REPLACED_RUNNER_NOTICE}),
             patch.object(cli, "_render_launchagent", return_value=rendered),
             patch.object(cli.subprocess, "run", side_effect=fake_run),
-            patch.object(cli, "_launchctl_print", return_value=not_running if where == "timeout" else running),
-            patch.object(cli, "_wait_service_unloaded", return_value=True),
+            patch.object(cli, "_install_service_scene", return_value=(had_loaded, set())),
+            patch.object(cli, "_check_plist_binding"),
+            patch.object(cli, "_stop_install_service", return_value=set()),
+            patch.object(cli, "_require_service_quiescent"),
+            patch.object(cli, "_wait_install_worker", return_value=(None, "mock timeout")),
             patch.object(cli, "_rotate_worker_logs",
                          side_effect=OSError(28, "No space left on device") if where == "rotate" else None,
                          return_value=[]),
@@ -520,9 +535,6 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
             patches.append(patch.object(cli, "_prepare_database_for_install", return_value=database_backup))
             self.restores = Mock()
             patches.append(patch.object(cli, "_restore_database", self.restores))
-        if where == "timeout":
-            # The 8-second wait is real time; jump past the deadline instead.
-            patches.append(patch.object(cli.time, "monotonic", side_effect=[0.0, 100.0]))
         with ExitStack() as stack:
             for item in patches:
                 stack.enter_context(item)
@@ -532,7 +544,7 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
 
     def test_bootstrap_failure_reports_where_the_failed_copy_was_put(self):
         message = self._install_failure("bootstrap", failed_copy=FAILED_COPY)
-        self.assertIn("LaunchAgent 启动失败，已回滚", message)
+        self.assertIn("LaunchAgent 启动失败，服务已回滚", message)
         self.assertIn("失败副本：" + FAILED_COPY, message)
 
     def test_bootstrap_failure_says_so_when_the_rollback_left_no_failed_copy(self):
@@ -554,9 +566,9 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         destination = self.root / "Library" / "LaunchAgents" / "com.xiaoba.agentos.plist"
         destination.parent.mkdir(parents=True)
         destination.write_bytes(b"previous plist")
-        message = self._install_failure("rotate")
-        self.assertIn("已写回原服务配置并重启原服务", message)
-        self.assertIn(REPLACED_RUNNER_NOTICE, message)
+        message = self._install_failure("rotate", had_loaded=True)
+        self.assertIn("原服务配置仍在，并已回验原服务重启", message)
+        self.assertNotIn(REPLACED_RUNNER_NOTICE, message)
         self.assertEqual(b"previous plist", destination.read_bytes())
         self.restarts.assert_called_once()
         self.assertFalse(destination.with_suffix(".plist.agentos-new").exists())
@@ -569,10 +581,10 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         destination.write_bytes(b"previous plist")
         for where in ("rotate", "initialize", "database"):
             with self.subTest(where=where):
-                message = self._install_failure(where, restarted=False)
+                message = self._install_failure(where, restarted=False, had_loaded=True)
                 self.assertIn("原服务重启失败", message)
-                self.assertNotIn("并重启原服务", message)
-                self.assertIn(REPLACED_RUNNER_NOTICE, message)
+                self.assertNotIn("已回验原服务重启", message)
+                self.assertNotIn(REPLACED_RUNNER_NOTICE, message)
 
     def test_a_service_that_was_not_loaded_is_not_said_to_be_restarted(self):
         destination = self.root / "Library" / "LaunchAgents" / "com.xiaoba.agentos.plist"
@@ -580,22 +592,28 @@ class InstallServiceNeverBacksUpUnaskedTest(unittest.TestCase):
         destination.write_bytes(b"previous plist")
         message = self._install_failure("rotate", restarted=None)
         self.assertIn("原服务此前未加载，未重启", message)
-        self.assertNotIn("并重启原服务", message)
+        self.assertNotIn("已回验原服务重启", message)
 
-    def test_restart_existing_service_returns_what_launchctl_did(self):
+    def test_restart_existing_service_requires_bootstrap_and_worker_readback(self):
         destination = self.root / "service.plist"
         destination.write_bytes(b"<plist/>")
         refused = subprocess.CompletedProcess([], 5, "", "Bootstrap failed: 5")
         accepted = subprocess.CompletedProcess([], 0, "", "")
-        with patch.object(cli.subprocess, "run", return_value=refused) as run:
-            self.assertIs(False, cli._restart_existing_service("gui/501", destination, True))
-            run.assert_called_once()
-        with patch.object(cli.subprocess, "run", return_value=accepted):
-            self.assertIs(True, cli._restart_existing_service("gui/501", destination, True))
-        with patch.object(cli.subprocess, "run") as run:
-            self.assertIsNone(cli._restart_existing_service("gui/501", destination, False))
-            self.assertIsNone(cli._restart_existing_service("gui/501", self.root / "missing.plist", True))
-            run.assert_not_called()
+        args = self.config, "gui/501", "com.xiaoba.agentos", destination, True, set()
+        with patch.object(cli, "_check_plist_binding"), patch.object(cli, "_require_service_quiescent"):
+            with patch.object(cli, "_launchctl", return_value=refused) as run:
+                self.assertIs(False, cli._restart_existing_service(*args))
+                run.assert_called_once()
+            with patch.object(cli, "_launchctl", return_value=accepted), \
+                    patch.object(cli, "_wait_install_worker", return_value=({"ok": True}, "")):
+                self.assertIs(True, cli._restart_existing_service(*args))
+            with patch.object(cli, "_launchctl", return_value=accepted), \
+                    patch.object(cli, "_wait_install_worker", return_value=(None, "mock stale Worker")):
+                self.assertIs(False, cli._restart_existing_service(*args))
+            with patch.object(cli, "_launchctl") as run:
+                self.assertIsNone(cli._restart_existing_service(*args[:4], False, set()))
+                self.assertIs(False, cli._restart_existing_service(*args[:3], self.root / "missing.plist", True, set()))
+                run.assert_not_called()
 
     def test_an_empty_paths_report_does_not_pass_the_install_gate(self):
         for paths in ({}, None):

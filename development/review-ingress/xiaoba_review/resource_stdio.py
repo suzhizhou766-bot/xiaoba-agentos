@@ -44,10 +44,22 @@ class JsonStdioResource:
             if process.returncode or output.tell()>1024*1024 or errors.tell()>1024*1024:
                 raise ValueError('CLI执行失败或响应过大；不回显原始输出，不自动重试')
             output.seek(0)
-            try:value=json.loads(output.read(1024*1024))
-            except (ValueError,UnicodeError):raise self._unsupported() from None
+            raw = output.read(1024*1024)
+        card = payload.get('card') if isinstance(payload, dict) and payload.get('operation') == 'review' else None
+        contract = card.get('receipt_contract') if isinstance(card, dict) else None
+        top_pairs = None
+        try:
+            if isinstance(contract, dict) and contract.get('version', 1) >= 2:
+                from xiaoba_agentos.value_scoring import check_duplicate_pairs, loads_json_with_top_pairs
+                value, top_pairs = loads_json_with_top_pairs(raw)
+            else:
+                value = json.loads(raw)
+        except ValueError:
+            raise self._unsupported() from None
         if not isinstance(value,dict) or value.get('protocol')!=self.protocol:
             raise self._unsupported()
+        if top_pairs is not None:
+            check_duplicate_pairs(top_pairs)
         return value
 
     def test_resource(self, plan, challenge):
@@ -70,6 +82,11 @@ class JsonStdioResource:
         for key in ('review_type', 'score', 'scores', 'applicability', 'duplicate_of'):
             if key in value:
                 result[key] = value[key]
+        if (card.get('receipt_contract') or {}).get('version', 1) >= 2:
+            from xiaoba_agentos.value_scoring import duplicate_fields
+            reference = duplicate_fields(value)
+            if reference is not None or 'duplicate_of' in value:
+                result['duplicate_of'] = reference
         return result
 
 

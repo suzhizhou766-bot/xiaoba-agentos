@@ -7,10 +7,17 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
+import os
 import re
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from . import retained
 
 DATE = "2026-09-26"
 CAPABILITIES_BRANCH = "20_能力与技能.md"
@@ -24,6 +31,16 @@ _VALUE_MARKER = "正式目录只包含当前验证通过的来源：\n\n"
 
 class ContentNotesError(RuntimeError):
     pass
+
+
+class ContentNoteWriteConflict(ContentNotesError):
+    """A contested note was left in place or its original location is reported."""
+
+    def __init__(self, destination: Path, reason: str, retained_paths=()):
+        self.destination = destination
+        self.retained = tuple(retained_paths)
+        detail = ("；原笔记对象保留在 " + "、".join(str(path) for path in self.retained)) if self.retained else ""
+        super().__init__(f"{destination}：{reason}{detail}")
 
 
 def frontmatter(node: Dict[str, Any], source_path: str = "") -> str:
@@ -154,18 +171,21 @@ def plan(vault: Path, notes: List[Dict[str, str]]) -> Dict[str, Any]:
         if destination.is_symlink():
             problems.append(f"派生笔记是符号链接，拒绝写入：{note['path']}")
             continue
-        live = destination.read_text(encoding="utf-8") if destination.is_file() else None
+        raw = destination.read_bytes() if destination.is_file() else None
+        live = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") if raw is not None else None
         merged = _merged(note["path"], note["text"], live)
         if merged is None:
             problems.append(f"线上笔记不是可识别的派生笔记，未覆盖：{note['path']}")
         elif merged != live:
-            writes.append({"path": note["path"], "text": merged, "action": "create" if live is None else "update"})
+            writes.append({"path": note["path"], "text": merged, "action": "create" if live is None else "update",
+                           "expected_sha256": hashlib.sha256(raw).hexdigest() if raw is not None else None})
     branch = vault / CAPABILITIES_BRANCH
     cards = [note["path"][:-3] for note in notes if note["path"].startswith("20_能力与技能/")]
     if branch.is_symlink() or not branch.is_file():
         problems.append(f"缺少分支笔记：{CAPABILITIES_BRANCH}")
     else:
-        text = branch.read_text(encoding="utf-8")
+        raw = branch.read_bytes()
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         links = re.findall(r"\[\[([^\]]+)\]\]", text)
         missing = [card for card in cards if links.count(card) == 0]
         duplicated = [card for card in cards if links.count(card) > 1]
@@ -174,20 +194,137 @@ def plan(vault: Path, notes: List[Dict[str, str]]) -> Dict[str, Any]:
         elif missing:
             updated = text if text.endswith("\n") else text + "\n"
             updated += "".join(f"- [[{card}]]\n" for card in missing)
-            writes.append({"path": CAPABILITIES_BRANCH, "text": updated, "action": "update"})
+            writes.append({"path": CAPABILITIES_BRANCH, "text": updated, "action": "update",
+                           "expected_sha256": hashlib.sha256(raw).hexdigest()})
     return {"ok": not problems, "in_sync": not problems and not writes, "writes": writes, "problems": problems}
+
+
+def _stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+
+def _observe_note(path: Path) -> tuple[os.stat_result, str]:
+    """Read one regular file without following a changed name or accepting an in-flight read."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ContentNotesError("目标必须是单链接普通文件")
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(64 * 1024), b""):
+            digest.update(block)
+        after = os.fstat(source.fileno())
+        if _stamp(before) != _stamp(after) or _stamp(after) != _stamp(path.lstat()):
+            raise ContentNotesError("读取时笔记发生变化")
+    return after, digest.hexdigest()
+
+
+def _move_note_exclusively(source: Path, destination: Path) -> None:
+    # Use the kernel's no-replace operation, never check-then-rename. The same
+    # primitive is used by retained-object resolution on macOS.
+    moved, reason = retained._rename_exclusive(source, destination)
+    if not moved:
+        reason = reason or errno.EIO
+        raise OSError(reason, os.strerror(reason))
+
+
+def _install_update(
+    destination: Path, staged: Path, staged_inode: os.stat_result, expected_sha: Optional[str], generated_sha: str
+) -> None:
+    # Obsidian may replace the directory entry or edit its existing inode.
+    # Claim before deciding what was displaced. Nobody writing the canonical
+    # name is overwritten by install or put-back. The claim temporarily leaves
+    # a gap at the canonical name, which a concurrent save is allowed to win.
+    before, sha = _observe_note(destination)
+    if not expected_sha or sha != expected_sha:
+        raise ContentNoteWriteConflict(destination, "准备写入前发现笔记已变更")
+    claimed = destination.with_name(f".{destination.name}.{os.getpid()}.rollback")
+    try:
+        _move_note_exclusively(destination, claimed)
+    except OSError as exc:
+        raise ContentNotesError(
+            f"{destination}：无法安全认领原笔记，未写入；请检查文件系统是否支持排他移动、"
+            f"路径是否已变化或保留名是否已被占用（errno={exc.errno}）"
+        ) from exc
+
+    committed = False
+    try:
+        captured, capture_sha = _observe_note(claimed)
+        # The rename itself changes ctime on macOS; compare identity and
+        # bytes across that step, and the full stamp between later observations.
+        if (
+            (captured.st_dev, captured.st_ino, captured.st_mtime_ns, captured.st_mode)
+            != (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_mode)
+            or capture_sha != expected_sha
+        ):
+            raise ContentNotesError("认领时发现另一份或已修改的笔记")
+        staged.chmod(stat.S_IMODE(captured.st_mode))
+        _move_note_exclusively(staged, destination)
+        committed = True
+
+        published, published_sha = _observe_note(destination)
+        if (published.st_dev, published.st_ino) != (staged_inode.st_dev, staged_inode.st_ino) or published_sha != generated_sha:
+            raise ContentNotesError("写入后发现并发保存，当前路径未再次写入")
+        final_capture, final_sha = _observe_note(claimed)
+        if _stamp(final_capture) != _stamp(captured) or final_sha != expected_sha:
+            raise ContentNotesError("写入期间原笔记仍有编辑，保留原件供核对")
+        # The expected old inode has not changed at any observation, so this is
+        # an ordinary superseding write, not a retained-object event. A writer
+        # with an already-open FD can still write *after* the last observation;
+        # this is not a lock against non-cooperating applications.
+        if _stamp(claimed.lstat()) != _stamp(final_capture):
+            raise ContentNotesError("清理前发现原笔记仍在变化")
+        claimed.unlink()
+    except (OSError, ContentNotesError) as exc:
+        keep = [claimed]
+        if not committed:
+            # Avoid restoring into a path taken by a later writer. The moved
+            # inode itself remains recoverable, even with an open external FD.
+            try:
+                _move_note_exclusively(claimed, destination)
+            except OSError:
+                pass
+            else:
+                keep.clear()
+        reason = str(exc) if isinstance(exc, ContentNotesError) else f"排他写入未完成（errno={exc.errno}）"
+        raise ContentNoteWriteConflict(destination, reason, keep) from exc
 
 
 def apply(vault: Path, planned: Dict[str, Any]) -> List[str]:
     if not planned.get("ok"):
         raise ContentNotesError("；".join(planned.get("problems") or ["同步计划无效"]))
     written = []
+    installed = planned.get("_installed")
     for item in planned["writes"]:
         destination = Path(vault) / item["path"]
-        if destination.parent.is_symlink() or not destination.parent.is_dir():
-            raise ContentNotesError(f"笔记所在目录不存在或是符号链接：{item['path']}")
-        temporary = destination.with_name("." + destination.name + ".content-sync")
-        temporary.write_text(item["text"], encoding="utf-8")
-        temporary.replace(destination)
-        written.append(item["path"])
+        if destination.parent.is_symlink() or not destination.parent.is_dir() or destination.is_symlink():
+            raise ContentNotesError(f"笔记或所在目录不安全：{item['path']}")
+        body = item["text"].encode("utf-8")
+        generated_sha = hashlib.sha256(body).hexdigest()
+        fd, temporary_name = tempfile.mkstemp(prefix="." + destination.name + ".content-sync-", dir=destination.parent)
+        temporary = Path(temporary_name)
+        identity = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(body)
+            if item["action"] == "create":
+                try:
+                    os.link(temporary, destination)
+                except FileExistsError as exc:
+                    raise ContentNoteWriteConflict(destination, "同名笔记已由其他写入者创建") from exc
+            elif item["action"] == "update":
+                _install_update(destination, temporary, identity, item.get("expected_sha256"), generated_sha)
+            else:
+                raise ContentNotesError(f"不支持的同步动作：{item['action']}")
+            if installed is not None:
+                installed[item["path"]] = (generated_sha, identity.st_dev, identity.st_ino)
+            written.append(item["path"])
+        finally:
+            try:
+                staging = temporary.lstat()
+            except FileNotFoundError:
+                pass  # the exclusive move consumed the staging entry
+            else:
+                if (staging.st_dev, staging.st_ino) == (identity.st_dev, identity.st_ino):
+                    temporary.unlink()
     return written

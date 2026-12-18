@@ -24,6 +24,7 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
     execution_blockers = cli.execution_blockers
     json = cli.json
     read_context_file = cli.read_context_file
+    validate_task_input = cli.validate_task_input
     sqlite3 = cli.sqlite3
     start_session_health = cli.start_session_health
     sys = cli.sys
@@ -176,6 +177,15 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                 _print({"status": "blocked", "error": str(exc)}, True)
                 return 1
         try:
+            task_context = read_context_file(args.context_file)
+            validate_task_input(args.prompt, context=task_context)
+        except (ValueError, OSError) as exc:
+            response = {"status": "blocked", "error": str(exc)}
+            if args.submit:
+                response["submission"] = "not_submitted"
+            _print(response, True)
+            return 1 if args.submit else 2
+        try:
             decision = decide_route(
                 args.prompt,
                 active_task_id=args.active_task_id,
@@ -257,12 +267,16 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                     idempotency_key=f"intake:{route['id']}",
                     required_capabilities=tuple(args.requires_capability), needs_web=args.needs_web,
                     problem_key=args.problem_key,
-                task_context=read_context_file(args.context_file),
+                    task_context=task_context,
                 )
             except (SkillRegistryError, ValueError, OSError) as exc:
-                _print({"status": "blocked", "error": str(exc), **response}, True)
+                _print({**response, "status": "blocked",
+                        "submission": "not_submitted", "error": str(exc)}, True)
                 return 1
-            response.update(_submission_result(store, task_id))
+            submitted = _submission_result(store, task_id)
+            if "trial_suggestion_status" in submitted:
+                response.pop("trial_suggestion_error", None)
+            response.update(submitted)
             if blockers:
                 response.update({"execution_blocked": True, "blockers": blockers})
         elif args.submit:
@@ -276,6 +290,7 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
         from ..workflow import work_plan, review_plan
         try:
             context = read_context_file(args.context_file)
+            validate_task_input(args.prompt, context=context)
             if args.command == "collaborate":
                 plan = work_plan(config, json.loads(Path(args.assignments_file).read_text(encoding="utf-8")), context)
             else:
@@ -304,13 +319,21 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                 result = {'status': 'recorded', 'task_id': args.task_id}
             else:
                 from ..host_completion import complete_host
-                result = complete_host(config, store, args.task_id, json.loads(Path(args.receipt).read_text()), user_chose_host=args.user_chose_host)
+                from ..value_scoring import loads_value_json
+                receipt = loads_value_json(Path(args.receipt).read_text(), only_value_receipt=True)
+                result = complete_host(config, store, args.task_id, receipt, user_chose_host=args.user_chose_host)
             _print(result, True)
             return 0
         except (KeyError, ValueError, OSError) as exc:
             _print({'status': 'blocked', 'error': str(exc)}, True)
             return 1
     if args.command == "submit":
+        try:
+            task_context = read_context_file(args.context_file)
+            validate_task_input(args.prompt, context=task_context)
+        except (ValueError, OSError) as exc:
+            _print({"status": "blocked", "error": str(exc)}, True)
+            return 1
         session = store.active_session() or store.start_session()
         decision = decide_route(args.prompt, explicit_agentos=True)
         route = store.record_route(
@@ -330,13 +353,14 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                 session_id=str(session["id"]),
                 route_decision_id=str(route["id"]),
                 required_capabilities=tuple(args.requires_capability), needs_web=args.needs_web,
-                task_context=read_context_file(args.context_file),
+                task_context=task_context,
                 material_files=tuple(args.material),
                 experience_kind=args.memory_kind, problem_key=args.problem_key,
                 task_purpose=args.task_purpose,
                 work_task_id=args.work_task,
                 no_work_task=getattr(args, 'no_work_task', False),
                 release_acceptance=args.release_acceptance,
+                review_plan=getattr(args, 'review_plan', None),
                 host=({'id': args.host_id, 'entry': args.host_entry, 'model': args.host_model}
                       if any((args.host_id,args.host_entry,args.host_model)) else None),
                 needs_review=not args.no_review,
@@ -352,6 +376,29 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             "route_id": route["id"],
             "answer_provenance": "agentos_multi_adjudicated",
         })
+        return 0
+    if args.command == "task-frozen-list":
+        try:
+            schema = store.schema_status()
+            if not schema["ok"]:
+                _print({"ok": False, "error_code": "database_schema", "database_schema": schema}, True)
+                return 1
+            if args.task_id is not None:
+                _print({"ok": True, "task": store.frozen_task(args.task_id)}, True)
+            else:
+                page = store.frozen_task_page(args.limit, args.cursor)
+                # Retain the existing status-health meaning without running probes
+                # or returning entire raw health rows.
+                health = _health_report(config, store)["agent_health"] if page["tasks"] else []
+                page["agent_health"] = [{"agent_name": row["agent_name"], "status": row["status"]}
+                                        for row in health]
+                _print({"ok": True, **page}, True)
+        except ValueError as exc:
+            _print({"ok": False, "error_code": "invalid_page", "error": str(exc)}, True)
+            return 2
+        except (OSError, sqlite3.Error):
+            _print({"ok": False, "error_code": "query_unavailable", "error": "暂时无法读取冻结任务，请稍后重新查询。"}, True)
+            return 1
         return 0
     if args.command == "status":
         schema = store.schema_status()

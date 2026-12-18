@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 
+from xiaoba_agentos.value_scoring import duplicate_reference, duplicate_fields
 from xiaoba_agentos.output_hygiene import detect_reasoning_leak, contains_non_answer_markers
 
 
@@ -139,9 +140,8 @@ def parse_manual_receipt(text, assignment_id, card):
         applicability = fields.get('适用条件')
         if not applicability:
             missing.append('适用条件')
-        duplicate_of = fields.get('重复经验')
         semantic.update(review_type=review_type, score=score, applicability=applicability,
-                        duplicate_of=duplicate_of or None)
+                        duplicate_of=duplicate_fields(fields))
     if missing:
         raise ValueError('回执缺项：' + '、'.join(missing) + '。原文保留在粘贴框中，未写入任何任务卡')
     return semantic
@@ -809,8 +809,7 @@ class ReviewStore:
                 raise ValueError('新任务卡必须指定审查类型 (review_type)')
             if review_type not in {'new_experience', 'revalidation', 'reuse_change'}:
                 raise ValueError('未知审查类型')
-            if duplicate_of is not None and not isinstance(duplicate_of, str):
-                raise ValueError('重复经验标识异常')
+            duplicate_of = duplicate_reference(duplicate_of)
         request_id = request_id or identifier()
         with self.transaction() as db:
             subject = self.subject(db, candidate_id)
@@ -1017,8 +1016,9 @@ class ReviewStore:
                 elif contains_non_answer_markers(applicability) or detect_reasoning_leak(applicability):
                     reason = '适用条件违反 B19'
             if not reason:
-                dup = data.get('duplicate_of')
-                if dup is not None and not isinstance(dup, str):
+                try:
+                    duplicate_fields(data)
+                except ValueError:
                     reason = '重复经验标识格式无效'
         start, finish = data.get('started_at'), data.get('finished_at')
         if not reason and (any(type(x) not in (int, float) or not math.isfinite(x) for x in (start, finish))
@@ -1304,7 +1304,7 @@ class ReviewStore:
             else:
                 from xiaoba_agentos.value_scoring import decide, record_tx
                 assessment = decide([{'reviewer_id': r['receipt']['reviewer_id'],
-                    'score': r['receipt'].get('score'), 'duplicate_of': r['receipt'].get('duplicate_of')} for r in receipts],
+                    'score': r['receipt'].get('score'), 'duplicate_of': duplicate_fields(r['receipt'])} for r in receipts],
                     packet['subject'].get('duplicate_of'))
                 packet['value_assessment'] = assessment
                 initial = packet['subject'].get('delivery_review')
@@ -1769,7 +1769,7 @@ class ReviewStore:
                 score = raw
             semantic.update(review_type=meta.get('审查类型'), score=score,
                             applicability=meta.get('适用条件'),
-                            duplicate_of=(meta.get('重复经验') or None))
+                            duplicate_of=duplicate_fields(meta))
         return semantic
 
     def replace_reviewer(self, request_id, source_id, reason, role=None, channel='external_handoff',

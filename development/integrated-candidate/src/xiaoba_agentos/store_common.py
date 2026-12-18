@@ -37,8 +37,18 @@ _DERIVED_SNAPSHOT_KEYS = frozenset({
 })
 
 
-def _submitted_content(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+def _submitted_content(snapshot: Dict[str, Any], *, ordinary_intake_replay: bool = False) -> Dict[str, Any]:
     content = {key: value for key, value in snapshot.items() if key not in _DERIVED_SNAPSHOT_KEYS}
+    policy = snapshot.get("experience_policy")
+    review = snapshot.get("review_context")
+    if (ordinary_intake_replay and snapshot.get("task_purpose") == "user_task"
+            and isinstance(policy, dict) and policy.get("kind") in {"method", "rule"}
+            and not any(key in snapshot for key in ("workflow", "release_review", "experience_trial", "release_acceptance"))
+            and not (isinstance(review, dict) and review.get("release_acceptance"))):
+        # Suggestions are best-effort observations, not new caller input.
+        # Replay keeps the original frozen snapshot (including its old advice).
+        content.pop("trial_suggestion_status", None)
+        content.pop("trial_suggestion_error", None)
     # freeze_context stamps the capture time on every call, retries included.
     if isinstance(content.get("task_context"), dict):
         content["task_context"] = {k: v for k, v in content["task_context"].items() if k != "captured_at"}
@@ -74,6 +84,8 @@ REUSE_METRIC_GLOSSARY: Dict[str, str] = {
 }
 
 _PROTECTED_PUBLIC_EVENTS = frozenset({
+    "memory.fast_track_basis", "memory.fast_track_prepared", "memory.fast_track_published",
+    "memory.fast_track_reverted", "memory.fast_track_cancelled",
     "memory.candidate_staged", "memory.value_unscored", "memory.value_assessed",
     "memory.value_review_dispatch",
     "open_review.backend_started", "open_review.backend_receipt_ready",

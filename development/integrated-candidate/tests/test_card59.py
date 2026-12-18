@@ -334,21 +334,25 @@ class Card59PolicyTests(unittest.TestCase):
         self.assertEqual('93310442719a37533ad46dd2fbd368378cae062edd076675814863b546dc3879',
                          new_entries['xiaoba_monitor.py']['before_sha256'])
 
-    def test_current_asset_upgrade_starts_from_published_v1626(self):
+    def test_published_v1627_asset_upgrade_starts_from_published_v1626(self):
         from xiaoba_agentos.review_ui_install import ASSETS as UI_ASSETS, resolve_asset_path
         previous = json.loads(Path(__file__).with_name('fixtures').joinpath('review-ui-v1.6.26.json').read_text())
-        current = json.loads((UI_ASSETS / 'manifest.json').read_text())
+        current = json.loads((Path(__file__).with_name('fixtures') / 'review-ui-v1.6.27.json').read_text())
         old_entries = {entry['asset']: entry for entry in previous['files']}
         new_entries = {entry['asset']: entry for entry in current['files']}
         self.assertEqual(old_entries.keys(), new_entries.keys())
         upgraded_assets = {'monitor_overview.py', 'xiaoba-monitor.html'}
         for asset, old in old_entries.items():
             if asset in upgraded_assets:
-                src_path = resolve_asset_path(UI_ASSETS, asset)
+                # 1.6.27's output must equal 1.6.28's predecessor. Do not
+                # compare a historical page to the latest development assets.
+                successor = json.loads((Path(__file__).with_name('fixtures') / 'review-ui-v1.6.28.json').read_text())
+                predecessor, = [r for r in successor['files'] if r['asset']==asset]
+                self.assertNotEqual(predecessor['before_sha256'], old['after_sha256'])
                 self.assertEqual({
                     **old,
                     'before_sha256': old['after_sha256'],
-                    'after_sha256': hashlib.sha256(src_path.read_bytes()).hexdigest(),
+                    'after_sha256': predecessor['before_sha256'],
                 }, new_entries[asset])
             else:
                 self.assertEqual(old, new_entries[asset])

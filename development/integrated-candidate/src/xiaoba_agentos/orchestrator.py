@@ -23,6 +23,7 @@ from .gateway import local_cli_readiness
 from .routing import adjudicated_label
 from .memory import MemoryBridge
 from .output_hygiene import detect_reasoning_leak
+from .pool_faults import TASK_SCOPE_FAILURES, WORKER_SEAT_STALE, stale_worker_seat
 from .release import release_binding_status
 from .receipts import ExecutionReceiptStore
 from .recovery import classify_failure, sanitize_diagnostic_text
@@ -36,7 +37,7 @@ from .legacy_compat import (
     health_evidence,
     read_prior_standby_substitution,
 )
-from .workflow import agent_prompt, contribution_records, validate_plan
+from .workflow import agent_prompt, contribution_records, validate_plan, verified_snapshot
 
 
 # A running CLI calls progress_update every few seconds. Without pacing, one
@@ -433,15 +434,62 @@ class Orchestrator:
             context += ('\n\n新经验价值审查：请在回执正文单独写“评分：0–10的有限数”，'
                        '以及“重复经验：已有经验标识或无”。你只提供价值分与依据；'
                        '是否进入用户初审由评分中心判定，不替用户批准。')
+        binding = None
+        agent_model = str(agent_config.raw.get("model") or "")
+        if is_workflow_work:
+            cmd_text = prompt + "\n" + context
+        else:
+            cmd_text = f"agent:{agent_config.name}\nmodel:{agent_model}\n{prompt}\n{context}"
+        cmd_hash = ExecutionReceiptStore.command_hash(cmd_text)
         if agent_config.raw.get("pool_node"):
             step = "WORK-01" if is_workflow_work else "REVIEW-01"
             raw = {**agent_config.raw, "task_id": task_id, "step_code": step}
             current = self.store.get_task(task_id) or {}
+            # Only a server-bound, read-only release review may replay a failed read.
+            # Every automatic retry has its own worklog. Resume IDs stay separate.
+            from .pool_dispatch import snapshot_of
+            snapshot = snapshot_of(current)
+            planned = raw.get("seat_context")
+            if planned is not None:
+                try:
+                    if current.get("execution_snapshot_hash") != planned["snapshot_sha256"]:
+                        raise ValueError("dispatch snapshot drift")
+                    verified_snapshot(current)
+                    self.memory.verify_frozen_hits(planned["hits"])
+                except (ValueError, KeyError, OSError, TypeError):
+                    raise stale_worker_seat() from None
+            raw["safe_review_retry"] = bool(not is_workflow_work and lease_attempt is not None
+                and snapshot.get("release_review") and
+                (snapshot.get("review_context") or {}).get("release_acceptance") is True)
+            if raw["safe_review_retry"] and lease_attempt > 1:
+                raw["step_code"] = step + "-retry" + str(lease_attempt)
             if int(current.get("resume_generation") or 0):
                 raw["resume_generation"] = int(current["resume_generation"])
             material_files = self._material_files(task_id)
             if material_files:
                 raw["material_files"] = material_files
+            if planned is not None:
+                from .pool_dispatch import program_identity
+                from .store_common import _canonical
+                if not raw.get("pool_source_sha256"):
+                    raise stale_worker_seat()
+                binding = {
+                    "version": 1, "task_id": task_id, "node_id": agent_config.name,
+                    "attempt": lease_attempt, "seat_index": planned["index"],
+                    "phase": "work" if is_workflow_work else "review",
+                    "snapshot_sha256": planned["snapshot_sha256"],
+                    "pool_source_sha256": raw["pool_source_sha256"],
+                    "program_identity": program_identity(raw["pool_source"].get("node") or {}),
+                    "capabilities": raw["task_required_capabilities"],
+                    "workspace_sha256": hashlib.sha256(raw["workspace_root"].encode()).hexdigest(),
+                    "command_sha256": cmd_hash, "context_sha256": hashlib.sha256(context.encode()).hexdigest(),
+                    "materials_sha256": hashlib.sha256(_canonical(material_files).encode()).hexdigest(),
+                    "memory_sources": [
+                        {key: hit.get(key) for key in ("path", "source_task_id", "source_sha256")}
+                        for hit in planned["hits"]
+                    ],
+                }
+                binding["sha256"] = hashlib.sha256(_canonical(binding).encode()).hexdigest()
             agent_config = replace(agent_config, raw=raw)
         run_id = self.store.start_agent_run(
             task_id,
@@ -452,6 +500,7 @@ class Orchestrator:
                 "cli_route": agent_config.raw.get("cli_route"),
                 # 这一行的用途：等宿主补票时按用途取那一票，节点测试运行不算审查票。
                 "purpose": "work" if is_workflow_work else "review",
+                **({"seat_binding": binding} if binding is not None else {}),
                 **({'configured_model':agent_config.raw.get('model'),
                     'pool_source_ref':agent_config.raw['pool_source']['source_ref']}
                    if agent_config.raw.get('pool_source') else {}),
@@ -459,12 +508,6 @@ class Orchestrator:
             expected_attempt=lease_attempt,
         )
         receipt = ExecutionReceiptStore(self.config.runtime_dir / "receipts" / task_id / (str(run_id) + ".json"))
-        agent_model = str(agent_config.raw.get("model") or "")
-        if is_workflow_work:
-            cmd_text = prompt + "\n" + context
-        else:
-            cmd_text = f"agent:{agent_config.name}\nmodel:{agent_model}\n{prompt}\n{context}"
-        cmd_hash = receipt.command_hash(cmd_text)
         receipt.record_call({"task_id": task_id, "step_id": "agent_run:" + agent_config.name,
                              "agent": agent_config.name, "model": agent_model, "tool": "agent_adapter",
                              "tool_call_id": str(run_id), "command_hash": cmd_hash})
@@ -970,9 +1013,17 @@ class Orchestrator:
         unhealthy_primaries = claim["unhealthy_primaries"]
         substitution = state["substitution"]
         prior_substitution = state["prior_substitution"]
+        pool_mode = roster.get("mode") == "pool"
         try:
-            _snap = json.loads(task.get("execution_snapshot_json") or "{}")
-        except (TypeError, json.JSONDecodeError):
+            _snap = verified_snapshot(task) if pool_mode else json.loads(task.get("execution_snapshot_json") or "{}")
+            if pool_mode and (not isinstance(_snap, dict) or _snap.get("prompt", task["prompt"]) != task["prompt"]):
+                raise ValueError("task prompt is not the frozen prompt")
+        except (TypeError, ValueError, KeyError):
+            if pool_mode:
+                error = "冻结任务卡校验失败；请重新提交，不发送旧上下文"
+                self._fail_task(task, error, extra_events=[("task.frozen_context_rejected", {"kind": "snapshot"})])
+                return task_result({"status": "failed", "reason_code": "stale_frozen_context",
+                                    "task_id": task["id"], "errors": [error]}), None
             _snap = {}
         try:
             validate_plan(self.config, self.store, task, _snap)
@@ -1170,23 +1221,51 @@ class Orchestrator:
         snapshot_skill_context = ""
         snapshot_agent_contexts: Dict[str, str] = {}
         memory_source_task_ids: List[str] = []
+        seat_plan = {}
+        pool_frozen_hits = []
         try:
-            snapshot = json.loads(task.get("execution_snapshot_json") or "{}")
+            snapshot = _snap if pool_mode else json.loads(task.get("execution_snapshot_json") or "{}")
             if not isinstance(snapshot, dict):
                 raise ValueError("snapshot must be an object")
             task_context = render_context(snapshot.get("task_context"))
             snapshot_context = snapshot.get("knowlp_context", "")
             snapshot_skill_context = snapshot.get("skill_context", "")
             snapshot_agent_contexts = snapshot.get("agent_memory_contexts", {})
-            memory_source_task_ids = [
-                str(item.get("source_task_id"))
-                for item in snapshot.get("memory_hits", [])
-                if item.get("source_task_id")
-            ]
+            if not pool_mode:
+                memory_source_task_ids = [
+                    str(item.get("source_task_id"))
+                    for item in snapshot.get("memory_hits", [])
+                    if item.get("source_task_id")
+                ]
         except (TypeError, ValueError) as exc:
             self._fail_task(task, "invalid frozen context: " + str(exc))
             return (task_result({"status": "failed", "task_id": task["id"], "errors": ["invalid frozen context"]})), None
-        if "execution_snapshot_json" in task and task.get("execution_snapshot_json"):
+        if pool_mode:
+            from .experience_workflow import policy
+
+            # The package gates ordinary historical context separately from
+            # operator-provided task evidence. Audits/workflows never add old advice.
+            ordinary = not workflow and policy(task)["kind"] != "audit"
+            hits = snapshot.get("memory_hits", []) if ordinary else []
+            try:
+                if ordinary and not hits and (snapshot_context or snapshot_agent_contexts):
+                    raise ValueError("旧知识上下文缺少可复核来源；请重新检索并提交")
+                self.memory.verify_frozen_hits(hits)
+            except (ValueError, TypeError) as exc:
+                self._fail_task(task, str(exc), extra_events=[
+                    ("task.frozen_context_rejected", {"kind": "memory", "rebuild_required": True}),
+                ])
+                return task_result({"status": "failed", "reason_code": "stale_frozen_context",
+                                    "rebuild_required": True, "task_id": task["id"], "errors": [str(exc)]}), None
+            pool_frozen_hits = hits
+            seat_plan = {agent.name: (index, *self.memory.seat_hits(hits, index))
+                         for index, agent in enumerate(enabled)}
+            memory_source_task_ids = list(dict.fromkeys(
+                hit["source_task_id"] for _, selected, _ in seat_plan.values()
+                for hit in selected if hit.get("source_task_id")
+            ))
+            fallback_context = ""
+        elif task.get("execution_snapshot_json"):
             fallback_context = "\n\n".join(value for value in (task_context, snapshot_skill_context, snapshot_context) if value)
         else:
             fallback_context = self.memory.retrieve(task["prompt"]) if candidates else ""
@@ -1194,11 +1273,19 @@ class Orchestrator:
         with ThreadPoolExecutor(max_workers=max(1, parallelism)) as pool:
             futures = {}
             for agent in candidates:
-                memory_context = snapshot_agent_contexts.get(agent.name, snapshot_context)
+                raw = {**agent.raw, "task_required_capabilities":
+                       sorted(set(_req_caps + (["native_web_search"] if _needs_web else [])))}
+                if pool_mode:
+                    index, selected, prefix = seat_plan[agent.name]
+                    memory_context = (prefix + "\n" + self.memory.render_hits(selected)) if selected else ""
+                    raw["seat_context"] = {"index": index, "hits": selected,
+                                           "snapshot_sha256": task["execution_snapshot_hash"]}
+                else:
+                    memory_context = snapshot_agent_contexts.get(agent.name, snapshot_context)
                 context = "\n\n".join(
                     value for value in (task_context, snapshot_skill_context, memory_context) if value
                 ) or fallback_context
-                effective = replace(agent, raw={**agent.raw, "task_required_capabilities": list(set(_req_caps + (["native_web_search"] if _needs_web else [])))})
+                effective = replace(agent, raw=raw)
                 is_work = bool(workflow and workflow.get("phase") == "work")
                 prompt = agent_prompt(task["prompt"], workflow, agent.name)
                 from .value_scoring import value_receipt_instruction
@@ -1238,6 +1325,7 @@ class Orchestrator:
             "snapshot_skill_context": snapshot_skill_context,
             "snapshot_agent_contexts": snapshot_agent_contexts,
             "memory_source_task_ids": memory_source_task_ids,
+            "pool_frozen_hits": pool_frozen_hits,
             "fallback_context": fallback_context,
         }
 
@@ -1374,10 +1462,12 @@ class Orchestrator:
             ):
                 return self._freeze_for_recovery(task, results, failures, substitution or prior_substitution)
             refreshed = self.store.latest_agent_runs(task["id"])
+            stale_seats = {item["agent"] for item in failures if item.get("failure_class") == WORKER_SEAT_STALE}
             retryable = sum(
                 1
                 for agent in enabled
-                if refreshed.get(agent.name, {}).get("status") not in {"completed", "permanent_error"}
+                if agent.name not in stale_seats
+                and refreshed.get(agent.name, {}).get("status") not in {"completed", "permanent_error"}
             )
             budget_left = invocation_budget - self.store.agent_invocation_count(task["id"])
             if len(results) + retryable < minimum or budget_left < minimum - len(results):
@@ -1452,6 +1542,15 @@ class Orchestrator:
                 "freeze_hash": frozen["freeze_hash"], "requires_explicit_resume": True,
                 "receipts": incomplete})
 
+        if roster.get("mode") == "pool":
+            try:
+                self.memory.verify_frozen_hits(exec_ctx["pool_frozen_hits"])
+            except ValueError as exc:
+                self._fail_task(task, str(exc), extra_events=[
+                    ("task.frozen_context_rejected", {"kind": "memory", "rebuild_required": True}),
+                ])
+                return task_result({"status": "failed", "reason_code": "stale_frozen_context",
+                                    "rebuild_required": True, "task_id": task["id"], "errors": [str(exc)]})
         receipt_gate_error = self._verify_settlement_receipts(task, results)
         if receipt_gate_error:
             self._fail_task(task, receipt_gate_error)
@@ -1686,11 +1785,11 @@ class Orchestrator:
         )
         for item in failures:
             failed_agent = str(item.get("agent") or "")
-            if not failed_agent or _is_output_budget(item) or item.get("health_already_recorded") is True:
-                # Exhausting one round's output tokens says the task was too
-                # large, not that the backend is broken. A global health row here
-                # would keep every unrelated task out of the queue until the next
-                # probe, which is exactly the misjudgement this separates out.
+            if (not failed_agent or _is_output_budget(item)
+                    or item.get("failure_class") in TASK_SCOPE_FAILURES
+                    or item.get("health_already_recorded") is True):
+                # An exhausted output budget, refused material, or a reported
+                # task block says nothing about node health on other tasks.
                 continue
             self.store.record_agent_health(
                 failed_agent,
@@ -1754,6 +1853,14 @@ class Orchestrator:
         task_id = str(task["id"])
         receipt_dir = self.config.runtime_dir / "receipts" / task_id
         latest_runs = self.store.latest_agent_runs(task_id)
+        from .store_common import _canonical
+        with self.store.read_only() as db:
+            started = [json.loads(row[0]) for row in db.execute(
+                "SELECT payload_json FROM events WHERE task_id=? AND event_type='agent.started'", (task_id,)
+            )]
+        bindings = {item.get("run_id"): item["execution"]["seat_binding"] for item in started
+                    if isinstance(item, dict) and isinstance(item.get("execution"), dict)
+                    and "seat_binding" in item["execution"]}
 
         records: List[Dict[str, Any]] = []
         for res in results:
@@ -1769,9 +1876,10 @@ class Orchestrator:
                     continue
                 return f"receipt gate: missing run_id for agent {agent_name}"
 
+            binding = bindings.get(str(run_id))
             receipt_path = receipt_dir / f"{run_id}.json"
             if not receipt_path.is_file():
-                if not is_new_run:
+                if not is_new_run and binding is None:
                     # 没有收据的旧任务和旧数据不追溯，只管新结算
                     continue
                 return f"receipt gate: receipt file missing for agent {agent_name} run {run_id}"
@@ -1812,6 +1920,15 @@ class Orchestrator:
             if expected_model and receipt_model and expected_model != receipt_model:
                 return f"receipt gate: model mismatch in receipt: {receipt_model} != {expected_model}"
 
+            if binding is not None:
+                if (not isinstance(binding, dict) or binding.get("version") != 1
+                        or binding.get("task_id") != task_id or binding.get("node_id") != agent_name
+                        or binding.get("snapshot_sha256") != task.get("execution_snapshot_hash")
+                        or binding.get("command_sha256") != record.get("command_hash")
+                        or binding.get("sha256") != hashlib.sha256(_canonical({
+                            key: value for key, value in binding.items() if key != "sha256"
+                        }).encode()).hexdigest()):
+                    return f"receipt gate: frozen seat binding mismatch for agent {agent_name}"
             expected_cmd_hash = getattr(res, "command_hash", None)
             if expected_cmd_hash and record.get("command_hash") != expected_cmd_hash:
                 return f"receipt gate: command_hash mismatch in receipt for agent {agent_name}"

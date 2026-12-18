@@ -5,6 +5,8 @@ import argparse
 import json
 import os
 import re
+import runpy
+import tempfile
 from pathlib import Path
 
 
@@ -129,6 +131,54 @@ def _metadata(vault: Path, retained: set | None = None) -> list:
             }
         )
     return items
+
+
+def _graph_problems(meta: list, roots: list, id_map: dict[str, list]) -> list:
+    """Check the current stem-keyed format and that the tree reaches every note."""
+    problems = []
+    by_name = {}
+    for item in meta:
+        by_name.setdefault(item["name"], []).append(item)
+    for name, items in by_name.items():
+        if len(items) > 1:
+            for item in items:
+                problems.append({
+                    "kind": "duplicate_graph_name",
+                    "note": item["path"],
+                    "target": name,
+                    "detail": "活动笔记文件名重复，现有图索引无法区分同名笔记",
+                })
+
+    # With one parent per node, a unique root and existing parent references,
+    # any unreachable component necessarily contains a cycle. Do not mask
+    # missing ids, duplicate ids or invalid parent references with that diagnosis.
+    if len(roots) != 1 or len(id_map) != len(meta) or any(len(items) != 1 for items in id_map.values()):
+        return problems
+    parent_ids = {}
+    for node_id, (item,) in id_map.items():
+        parent_ids[node_id] = item["frontmatter"].get("parent", "").strip()
+    if any(parent and parent not in id_map for parent in parent_ids.values()):
+        return problems
+    children = {}
+    for node_id, parent in parent_ids.items():
+        if parent:
+            children.setdefault(parent, []).append(node_id)
+    stack = [roots[0]["frontmatter"]["id"].strip()]
+    reachable = set()
+    while stack:
+        node_id = stack.pop()
+        if node_id not in reachable:
+            reachable.add(node_id)
+            stack.extend(children.get(node_id, []))
+    for node_id, (item,) in id_map.items():
+        if node_id not in reachable:
+            problems.append({
+                "kind": "unreachable_node",
+                "note": item["path"],
+                "target": parent_ids[node_id],
+                "detail": "从根笔记不可达；父链中存在环",
+            })
+    return problems
 
 
 def diagnose(vault: Path, retained: set | None = None) -> dict:
@@ -262,6 +312,8 @@ def diagnose(vault: Path, retained: set | None = None) -> dict:
                 }
             )
 
+    problems.extend(_graph_problems(meta, roots, id_map))
+
     return {
         "ok": len(problems) == 0,
         "notes": notes_count,
@@ -333,6 +385,10 @@ def build(vault: Path, retained: set | None = None) -> dict:
             raise RuntimeError(
                 _format_error(f"父节点未唯一链接子节点：{item['path']}", vault, retained)
             )
+    graph_problems = _graph_problems(meta, roots, {node_id: [item] for node_id, item in by_id.items()})
+    if graph_problems:
+        first = graph_problems[0]
+        raise RuntimeError(f"第二大脑图结构无效：{first['note']}：{first['detail']}")
     compact_meta = [
         {key: value for key, value in item.items() if key != "frontmatter"}
         for item in meta
@@ -347,6 +403,41 @@ def build(vault: Path, retained: set | None = None) -> dict:
             "edges": edge_count,
         },
     }
+
+
+def _verify_rendered(graph_dir: Path, rendered: dict) -> None:
+    for name, content in rendered.items():
+        path = graph_dir / name
+        if not path.is_file() or path.read_text(encoding="utf-8") != content:
+            raise SystemExit(f"KnowLP index differs: {name}")
+
+
+def _render(generated: dict) -> dict:
+    return {name: json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+            for name, value in generated.items()}
+
+
+def _write_rendered(graph_dir: Path, rendered: dict) -> None:
+    for name, content in rendered.items():
+        target = graph_dir / name
+        if target.is_symlink():
+            raise RuntimeError(f"KnowLP index target is a symlink: {name}")
+        fd, raw = tempfile.mkstemp(dir=graph_dir, prefix=f".{name}.", suffix=".tmp")
+        temporary = Path(raw)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as opened:
+                os.fchmod(opened.fileno(), 0o600)
+                opened.write(content)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _generation_write(graph_dir: Path):
+    # Standalone command: do not require the AgentOS package on PYTHONPATH
+    # or import a different installed package. Load the sibling release module.
+    module = Path(__file__).resolve().parents[1] / "src" / "xiaoba_agentos" / "index_generation.py"
+    return runpy.run_path(str(module))["generation_write"](graph_dir)
 
 
 def main() -> int:
@@ -368,25 +459,20 @@ def main() -> int:
         parser.error("the following arguments are required: --graph-dir")
     graph_dir = args.graph_dir.resolve()
     generated = build(vault, _read_retained_ledger(args.retained_ledger))
-    rendered = {
-        name: json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-        for name, value in generated.items()
-    }
+    rendered = _render(generated)
     if args.verify:
-        for name, content in rendered.items():
-            path = graph_dir / name
-            if not path.is_file() or path.read_text(encoding="utf-8") != content:
-                raise SystemExit(f"KnowLP index differs: {name}")
-        print(json.dumps({"ok": True, **generated["deep_extraction_prep.json"]}, ensure_ascii=False))
-        return 0
-    graph_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(graph_dir, 0o700)
-    for name, content in rendered.items():
-        target = graph_dir / name
-        temporary = graph_dir / f".{name}.{os.getpid()}.tmp"
-        temporary.write_text(content, encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, target)
+        # Keep this purely read-only, even when a parent verifies during its
+        # own write transaction. Consumers check the pending mark separately.
+        _verify_rendered(graph_dir, rendered)
+    else:
+        graph_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(graph_dir, 0o700)
+        with _generation_write(graph_dir):
+            _write_rendered(graph_dir, rendered)
+            # Do not clear the mark if the source changed while the builder
+            # was writing, or if a generated artifact is missing or differs.
+            current = build(vault, _read_retained_ledger(args.retained_ledger))
+            _verify_rendered(graph_dir, _render(current))
     print(json.dumps({"ok": True, **generated["deep_extraction_prep.json"]}, ensure_ascii=False))
     return 0
 

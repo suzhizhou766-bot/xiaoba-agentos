@@ -6,7 +6,7 @@ import time
 
 from .output_hygiene import contains_non_answer_markers, detect_reasoning_leak
 from .pool_dispatch import (needs_review, review_vote_problem, review_vote_runs, select_reviewers,
-                            load_nodes, task_exclude_ids)
+                            load_nodes, task_exclude_ids, worker_nodes)
 from .task_participants import execution_context
 from .workflow import verified_snapshot
 
@@ -99,7 +99,7 @@ def _settle_host(config, store, task_id, receipt, checksum, *, user_chose_host=F
             if host['worked'] or host['author']:raise ValueError('宿主这次干过活或是作者，不能审查')
             if host['id'] in set(context['excluded_ids']):
                 raise ValueError('宿主是本任务来源作者或执行者，不能自审补票')
-            decision = select_reviewers(load_nodes(store), exclude_ids=set(context['excluded_ids']) | set(task_exclude_ids(task)),
+            decision = select_reviewers(worker_nodes(load_nodes(store)), exclude_ids=set(context['excluded_ids']) | set(task_exclude_ids(task)),
                                         host=host, user_chose_host=user_chose_host)
             if not decision.get('host') or decision['route'] not in {'run','host_fallback'}:
                 raise ValueError('当前不需要宿主补票，或尚未由用户选定宿主兜底')
@@ -123,6 +123,7 @@ def _settle_host(config, store, task_id, receipt, checksum, *, user_chose_host=F
                 result.run_id = run['id']
                 results.append(result)
             if results:
+                MemoryBridge(config, store).verify_frozen_hits(snapshot.get("memory_hits", []))
                 error = Orchestrator(config, store)._verify_settlement_receipts(task, results)
                 if error:raise ValueError(error)
             if not receipt.get('receipt_id') or receipt.get('verdict') not in {'PASS','FAIL','NEEDS_INFO'} or not _text(receipt.get('findings')):

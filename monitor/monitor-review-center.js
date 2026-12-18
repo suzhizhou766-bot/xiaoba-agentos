@@ -3,7 +3,7 @@
    裁决逻辑沿用本机裁决中心：这里只负责展示、起草与提交确认。
    ========================================================= */
 const Tabs = (() => {
-  const views = {overview:$("viewOverview"), review:$("viewReview"), director:$("viewDirector"), stage:$("viewStage"), atlas:$("viewAtlas"), keypool:$("viewKeypool"), taskcards:$("viewTaskcards")};
+  const views = {overview:$("viewOverview"), review:$("viewReview"), director:$("viewDirector"), stage:$("viewStage"), atlas:$("viewAtlas"), keypool:$("viewKeypool"), taskcards:$("viewTaskcards"), guardrails:$("viewGuardrails")};
   const listeners = [];
   let current = "overview";
   function show(name, push=true){
@@ -393,17 +393,42 @@ const ReviewCenter = (() => {
 
   /* ---- 冻结任务：只列出；恢复必须由用户逐个点选，并在确认框里核对任务编号与冻结哈希。不重试，不批量 ---- */
   let frozen=null, fzAt=0, fzBusy=false, fzJob=null, fzError="";
+  let fzPage=0, fzTrail=[""], fzRead=0, fzReading="";
+  const fzTotal = data => Number.isSafeInteger(data?.total) && data.total >= 0? data.total : null;
+  function renderFrozenNav(total, found){
+    const nav=$("rcFrozenNav");
+    if(!nav) return;  // browser may still have the previous HTML during UI sync
+    const next=frozen?.nextCursor;
+    nav.hidden=total===null || (!next && fzPage===0);
+    const navigating=fzReading==="navigate";
+    $("rcFrozenFirst").disabled=navigating || fzPage===0;
+    $("rcFrozenPrev").disabled=navigating || fzPage===0;
+    $("rcFrozenNext").disabled=navigating || typeof next!=="string" || !next;
+    const status=$("rcFrozenPageStatus");
+    const summary=navigating? "正在读取冻结任务…" : "第 "+(fzPage+1)+" 页 · 本页 "+found+" 条"
+      +(fzError? "（上次读取）" : " · 共 "+total+" 条");
+    if(status.textContent!==summary) status.textContent=summary;
+  }
   const fzProbe = f=>f.probe==="healthy"? "这一侧现在探测合格" : "恢复前要在 Agent 池给这个节点重新“测试运行”并通过";
   const fzSides = list=>list.length? list.join("、") : "未记录";
   function renderFrozen(){
     const items=(frozen&&frozen.items)||[], count=$("rcFrozenCount"), warn=$("rcFrozenWarn"), list=$("rcFrozenList");
-    count.textContent = items.length; count.className = "pill num "+(items.length? "warn" : "idle");
-    $("rcFrozenLede").hidden = !items.length;
-    const trouble = fzError? "读不到冻结任务清单："+fzError
-      : frozen && !frozen.complete? "任务较多，冻结任务可能没有列全；请在终端运行 xiaoba status --json 核对" : "";
-    warn.hidden = !trouble; warn.textContent = trouble;
-    if(!frozen){ list.innerHTML = `<li class="none">${fzError? "暂时无法显示。" : "正在读取…"}</li>`; return; }
-    if(!items.length){ list.innerHTML = '<li class="none">现在没有冻结任务。</li>'; return; }
+    const complete = frozen?.complete === true, total = fzTotal(frozen);
+    count.textContent = fzError || !frozen? "—" : total!==null? String(total)
+      : complete? String(items.length) : items.length? items.length+"+" : "—";
+    count.className = "pill num "+(items.length || fzError || (frozen && !complete)? "warn" : "idle");
+    $("rcFrozenLede").hidden = !(items.length || total>0);
+    const trouble = fzError? "读不到最新冻结任务清单："+fzError+(items.length? "。下方保留上次读到的条目。":"")
+      : frozen && total===null && !complete? "清单只检查最近一批任务，较早的冻结任务可能未列出；显示的数量不是总数。" : "";
+    warn.hidden = !trouble;
+    if(warn.textContent!==trouble) warn.textContent=trouble;
+    renderFrozenNav(total, items.length);
+    if(!items.length){
+      const empty = fzError? "暂时无法显示。" : !frozen? "正在读取…"
+        : total>0? "此页当前没有条目，请回到第一页查看最新变化。"
+        : complete || total===0? "现在没有冻结任务。" : "最近一批任务里没有读到冻结条目，无法确认总数。";
+      list.innerHTML = `<li class="none">${empty}</li>`; return;
+    }
     list.innerHTML = items.map((it,i)=>{
       const fails = it.failures.length? it.failures.map(f=>`<b>${esc(f.agent)}</b> 失败${f.failureClass? "（"+esc(f.failureClass)+"）" : ""}：${esc(f.error||"未记录原因")}`+
         `<br>${f.outputBudget? "单轮输出预算耗尽：任务过大，建议拆小后重新提交，而不是原样恢复" : esc(fzProbe(f))}`).join("<br>") : esc(it.problem||"没有记录是哪一侧失败");
@@ -416,15 +441,47 @@ const ReviewCenter = (() => {
         `<button class="btn" type="button" data-fza="${i}" ${it.freezeHash? "" : "disabled"}>放弃</button></div></li>`;
     }).join("");
   }
-  async function loadFrozen(force){
-    if(!TOKEN || fzBusy || (!force && Date.now()-fzAt<30000)) return;
-    fzAt = Date.now();
-    try{ frozen = await api("frozen"); fzError=""; }
-    catch(e){ fzError = e.message==="not found"? "这个功能在监看中心重启后可用" : e.message; }   // 读不到清单时保持上一次看到的内容，不凭空清空
-    renderFrozen(); if(state) badge(state.items.length);
+  async function loadFrozen(force, page=fzPage, cursor=fzTrail[page], trigger=null){
+    const navigate=!!trigger;
+    // An explicit page click may supersede a passive read. A passive read must
+    // never supersede navigation (including refreshes on tab/visibility changes).
+    if(!TOKEN || fzBusy || fzReading==="navigate" ||
+        (!navigate && !force && (fzReading || Date.now()-fzAt<30000))) return;
+    const read=++fzRead, keepFocus=navigate && document.activeElement===trigger;
+    fzAt=Date.now(); fzReading=navigate? "navigate" : "refresh";
+    if(navigate) renderFrozenNav(fzTotal(frozen), frozen?.items.length || 0);
+    let pageChanged=false;
+    try{
+      const result=await api("frozen"+(cursor? "?cursor="+encodeURIComponent(cursor) : ""));
+      if(read!==fzRead) return;
+      if(!Array.isArray(result?.items)) throw new Error("冻结任务清单格式错误");
+      frozen=result; fzError="";
+      if(navigate){
+        fzTrail=fzTrail.slice(0,page).concat(cursor);
+        fzPage=page; pageChanged=true;
+      }
+    }catch(e){
+      if(read===fzRead) fzError=e.message==="not found"? "这个功能在监看中心重启后可用" : e.message;
+    }finally{
+      if(read===fzRead){
+        fzReading=""; renderFrozen(); if(state) badge(state.items.length);
+        if(keepFocus && !document.hidden && !$("viewReview")?.hidden && !$("fzDialog")?.open &&
+            (document.activeElement===trigger || document.activeElement===document.body)){
+          // Disable may have blurred the clicked button. Move to the new page
+          // status, or restore the button for retry, without taking focus back
+          // from another control the user selected while waiting.
+          const nav=$("rcFrozenNav");
+          const focus=pageChanged? (nav?.hidden? $("rcFrozenTitle") : $("rcFrozenPageStatus")) : trigger;
+          if(!focus?.disabled) focus?.focus({preventScroll:true});
+        }
+      }
+    }
   }
   function fzPhase(done){ $("fzCancel").hidden=done; $("fzGo").hidden=done; $("fzDone").hidden=!done; $("fzGo").disabled=fzBusy; $("fzCancel").disabled=fzBusy; $("fzClose").disabled=fzBusy; }
   function fzClose(){ if(fzBusy) return; $("fzDialog").close(); fzJob=null; loadFrozen(true); }
+  $("rcFrozenFirst")?.addEventListener("click", e=>loadFrozen(true,0,"",e.currentTarget));
+  $("rcFrozenPrev")?.addEventListener("click", e=>{ if(fzPage>0) loadFrozen(true,fzPage-1,fzTrail[fzPage-1],e.currentTarget); });
+  $("rcFrozenNext")?.addEventListener("click", e=>{ if(frozen?.nextCursor) loadFrozen(true,fzPage+1,frozen.nextCursor,e.currentTarget); });
   $("rcFrozenList").addEventListener("click", ev=>{
     const b = ev.target.closest("button[data-fz],button[data-fza]"); if(!b || fzBusy || !frozen) return;
     const abandon = b.hasAttribute("data-fza");
@@ -495,14 +552,18 @@ const ReviewCenter = (() => {
   function stageBadgeCount(st, kept, frozen, n){
     const pending=(st&&Array.isArray(st.items))?st.items.length:(n||0);
     const keptN=(kept&&Array.isArray(kept.items))?kept.items.length:0;
-    const frozenN=(frozen&&Array.isArray(frozen.items))?frozen.items.length:0;
+    const frozenN=Number.isSafeInteger(frozen?.total) && frozen.total>=0? frozen.total
+      : (frozen&&Array.isArray(frozen.items))?frozen.items.length:0;
     return pending+keptN+frozenN;
   }
   let badgeSnapshot=null, badgeReadSeq=0, badgeLoading=false;
   function badge(){
     if(!badgeSnapshot) return;
     const b=$("tabBadge"), all=stageBadgeCount(badgeSnapshot.state, badgeSnapshot.kept, badgeSnapshot.frozen, 0);
-    b.hidden=!all; b.textContent=all;
+    const partial=fzTotal(badgeSnapshot.frozen)===null && badgeSnapshot.frozen?.complete !== true;
+    b.hidden=!all && !partial;
+    b.textContent=partial? (all? all+"+" : "…") : all;
+    b.title=partial? "冻结清单未列全，待处理总数未确认" : "";
   }
   async function refreshBadge(){
     if(!TOKEN || document.hidden || badgeLoading) return;
@@ -1137,7 +1198,8 @@ const ReviewCenter = (() => {
   document.addEventListener("visibilitychange",()=>{ if(active()){ refresh(true); refreshValueQueue(); } });
   setInterval(()=>{ if(active()) refresh(); }, 5000);
   setInterval(()=>{ if(active()) refreshValueQueue(); }, 15000);
-  // One complete badge projection refreshes on every tab, including overview.
+  // Initialize the frozen count as unknown; refresh the badge on every tab, including overview.
+  renderFrozen();
   refreshBadge();
   setInterval(refreshBadge, 15000);
   document.addEventListener("visibilitychange",refreshBadge);
@@ -1480,3 +1542,114 @@ const TaskCards = (() => {
 })();
 
 Tabs.show(location.hash.slice(1).split("=")[0] || (new URLSearchParams(location.search).get("candidate")? "review" : "overview"), false);
+
+// Read-only release evidence. Opening this view never runs a test or a model.
+(() => {
+  const root=$("viewGuardrails");
+  if(!root)return;
+  const labels={mapped:"有测试映射",partial:"部分覆盖",human_only:"人工评价"};
+  // Mixed release assets and malformed replies must not revive the previous result.
+  const text=x=>typeof x==="string"&&x.trim().length>0;
+  const strings=xs=>Array.isArray(xs)&&xs.every(text);
+  const digest=x=>typeof x==="string"&&/^[a-f0-9]{64}$/.test(x);
+  const line=x=>Number.isSafeInteger(x)&&x>0;
+  function validRule(r,i){
+    if(!r || r.rule_id!=="B"+String(i+1).padStart(2,"0") || !text(r.title) || !text(r.applies_to) ||
+       !text(r.authority_doc) || typeof r.reference_ok!=="boolean" ||
+       !["mapped","partial","human_only"].includes(r.coverage_level) ||
+       !strings(r.known_gaps) || !strings(r.untested_rules) || !strings(r.tests) || !strings(r.invalid_tests) ||
+       !Array.isArray(r.enforcers) || !r.enforcers.every(e=>e&&text(e.path)&&text(e.function)&&(line(e.line)||e.line===null)) ||
+       !r.test_lines || typeof r.test_lines!=="object" || Array.isArray(r.test_lines) ||
+       !r.tests.every(t=>r.invalid_tests.includes(t)||line(r.test_lines[t])) ||
+       !r.invalid_tests.every(t=>r.tests.includes(t)))return false;
+    if(r.reference!==null && (!r.reference || !text(r.reference.section) ||
+       !line(r.reference.line) || !digest(r.reference.sha256)))return false;
+    if(r.reference_ok && (!r.reference || r.invalid_tests.length || r.enforcers.some(e=>!e.line)))return false;
+    if(i===6)return r.coverage_level==="human_only"&&!r.tests.length&&!r.enforcers.length;
+    if([0,3,22,23].includes(i)&&r.coverage_level!=="partial")return false;
+    if(i===15 && !["readiness","NodeRuntime.readiness"].every(f=>r.enforcers.some(e=>e.function===f)))return false;
+    return r.coverage_level!=="human_only"&&r.enforcers.length>0&&(!r.reference_ok||r.tests.length>0);
+  }
+  function validReport(d){
+    return d && d.schema_version===1 && text(d.release) && digest(d.source_sha256) &&
+      ["candidate","release"].includes(d.binding_mode) && text(d.checked_at) && Number.isFinite(Date.parse(d.checked_at)) &&
+      Array.isArray(d.client_limits) && d.client_limits.length>0 && d.client_limits.every(c=>c&&text(c.client)&&text(c.limit)) &&
+      Array.isArray(d.rules) && d.rules.length===24 && d.rules.every(validRule);
+  }
+  let records=[],generation=0;
+  const add=(node,tag,text,cls="")=>{
+    const item=document.createElement(tag); item.textContent=text; if(cls)item.className=cls;
+    node.append(item); return item;
+  };
+  function draw(){
+    const into=$("guardRows"), filter=$("guardScope").value, query=$("guardQuery").value.trim().toLowerCase();
+    into.replaceChildren();
+    const rows=records.filter(row=>{
+      if(filter==="broken"?row.reference_ok:filter!=="all"&&row.coverage_level!==filter)return false;
+      const fields=[row.rule_id,row.title,row.applies_to,row.authority_doc,...row.known_gaps,...row.untested_rules,...row.tests,
+                      ...row.enforcers.map(x=>x.path+" "+x.function)];
+      return !query||fields.join(" ").toLowerCase().includes(query);
+    });
+    $("guardCount").textContent=records.length?"显示 "+rows.length+" / "+records.length+" 条":"";
+    if(records.length && !rows.length)add(into,"p","未找到匹配项，请调整筛选条件。");
+    rows.sort((a,b)=>Number(a.reference_ok)-Number(b.reference_ok));
+    for(const r of rows){
+      const detail=add(into,"details",""), summary=add(detail,"summary","");
+      add(summary,"code",r.rule_id);add(summary,"span",r.title);
+      add(summary,"small",labels[r.coverage_level]||"未核实",r.coverage_level==="partial"?"guard-issue":"");
+      if(!r.reference_ok)add(summary,"b","引用待核","guard-issue");
+      add(detail,"p","适用动作 · "+r.applies_to);
+      add(detail,"p","第二大脑 / "+r.authority_doc+(r.reference?" · "+r.reference.section+" · 第 "+r.reference.line+" 行":" · 无法定位"));
+      if(r.reference)add(detail,"p","原文文件 SHA-256 · "+r.reference.sha256,"guard-proof");
+      if(r.rule_id==="B18"){
+        add(detail,"p","现行治理 · 以上述原文为准，历史测试标签不代表现行模型。");
+        add(detail,"p","节点设置 · 本页未采集，请到 Agent 池查看。");
+        add(detail,"p","单次任务实际模型 · 本页未采集，请核对具体执行回执。");
+      }
+      for(const g of r.known_gaps)add(detail,"p",g,r.rule_id==="B16"&&g.startsWith("DSH")?"":"guard-issue");
+      if(r.untested_rules.length)add(detail,"p","未覆盖项 · "+r.untested_rules.join("、"));
+      for(const loc of r.enforcers){
+        const label=r.rule_id!=="B16"?"核对位置":loc.function==="readiness"?"就绪判定":"调用入口";
+        add(detail,"p",label+" · "+loc.path+" / "+loc.function+(loc.line?" · 第 "+loc.line+" 行":" · 待核"));
+      }
+      if(!r.tests.length){add(detail,"p","没有自动测试，保留人工评价。");continue;}
+      const list=add(detail,"details","","guard-tests");
+      add(list,"summary","查看 "+r.tests.length+" 个测试映射");
+      const ol=add(list,"ol","");
+      for(const name of r.tests){
+        const missing=r.invalid_tests.includes(name);
+        add(add(ol,"li",""),"code",(missing?"待核 · ":"")+name+(missing?"":" · 第 "+r.test_lines[name]+" 行"),missing?"guard-issue":"");
+      }
+    }
+  }
+  async function reload(){
+    const seq=++generation, clients=$("guardClients"), stamp=$("guardStamp");
+    records=[];draw();clients.replaceChildren();clients.hidden=true;
+    stamp.textContent="正在回读活动发布与治理原文…";
+    const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),12000);
+    try{
+      const resp=await fetch("/api/guardrails",{cache:"no-store",signal:ctrl.signal});
+      if(!resp.ok)throw Error("offline");
+      const data=await resp.json();
+      if(seq!==generation)return;
+      if(!validReport(data))throw Error("incomplete");
+      records=data.rules;
+      for(const c of data.client_limits)add(clients,"li",c.client+" · "+c.limit);
+      clients.hidden=false;
+      const n=k=>records.filter(v=>v.coverage_level===k).length;
+      const tests=records.flatMap(r=>r.tests);
+      stamp.textContent=(data.binding_mode==="candidate"?"隔离候选 · ":"活动发布 · ")+data.release+" · 清单 "+data.source_sha256.slice(0,12)+" · "+new Date(data.checked_at).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})+
+        " 核对（北京时间） · 有测试映射 "+n("mapped")+" · 部分覆盖 "+n("partial")+" · 人工评价 "+n("human_only")+
+        " · 测试关联 "+tests.length+" 项（去重 "+new Set(tests).size+" 项） · 引用待核 "+records.filter(r=>!r.reference_ok).length;
+      draw();
+    }catch(_){
+      if(seq!==generation)return;
+      records=[];draw();clients.hidden=true;clients.replaceChildren();
+      stamp.textContent="底线数据不可用，请检查当前发布绑定、测试清单和本机连接。";
+    }finally{clearTimeout(timer);}
+  }
+  $("guardRefresh").addEventListener("click",reload);
+  $("guardQuery").addEventListener("input",draw);$("guardScope").addEventListener("change",draw);
+  Tabs.onChange(name=>{if(name==="guardrails")reload();else generation++;});
+  if(Tabs.current==="guardrails")reload();
+})();

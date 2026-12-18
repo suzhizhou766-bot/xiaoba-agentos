@@ -216,3 +216,32 @@ test('opsRankingHtml strictly distinguishes empty state from unavailable, all-di
   assert.match(context.opsRankingHtml({available: true, items: null, problems: []}), /data-state="error"/);
   assert.match(context.opsRankingHtml(null), /data-state="error"/);
 });
+
+test('local cooldown alert opens the correct drawer only after user click', () => {
+  const make=()=>({hidden:true,children:[],setAttribute(){},replaceChildren(){this.children=[]},
+      append(...args){this.children.push(...args)},addEventListener(key,fn){this[key]=fn}});
+  const context=vm.createContext({document:{createElement:make}});
+  const root=make(),calls=[];
+  const source=page.slice(page.indexOf("function watchPoolCooling("),page.indexOf('document.addEventListener("DOMContentLoaded",()=>watchPoolCooling'));
+  vm.runInContext(source,context);
+  let refresh;
+  context.watchPoolCooling({watch:fn=>{refresh=fn},open:n=>calls.push(n.node_id)},root);
+  const node={name:'<TEST>',node_id:'A',enabled:true,readiness:{reason:'cooldown',failure_code:'external_upstream',failure_label:'外部服务失败，重试安全性未确认',
+       failures:3,last_failure_at:1800000000,cooldown_until:1800001800}};
+  const input={nodes:[node,{...node,node_id:'B',removed:true},{...node,node_id:'C',enabled:false}]};
+  refresh(input,true);
+  assert.equal(root.hidden,false);assert.equal(root.children.length,2);
+  const [title,text,button]=root.children[0].children;
+  assert.match(title.textContent,/^<TEST>/);
+  assert.match(text.textContent,/外部服务失败，重试安全性未确认/);
+  assert.match(text.textContent,/external_upstream/);
+  assert.match(text.textContent,/连续失败 3 次/);
+  assert.match(root.children[1].textContent,/冻结任务仍须本人恢复/);
+  assert.deepEqual(calls,[]);button.click();assert.deepEqual(calls,['A']);
+  delete node.readiness.failure_label;
+  node.readiness.failure_code='unknown_future';
+  refresh(input,false);assert.equal(root.children[0].children[2].disabled,true);
+  assert.match(root.children[0].children[1].textContent,/原因待核实/);
+  refresh({nodes:[]},true);assert.equal(root.hidden,true);button.click();assert.deepEqual(calls,['A']);
+  refresh(null,false);assert.match(root.textContent,/无法核对/);
+});

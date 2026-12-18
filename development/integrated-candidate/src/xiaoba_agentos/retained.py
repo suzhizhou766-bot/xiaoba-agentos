@@ -279,6 +279,13 @@ def retained_scan_dirs(config: Any) -> List[Path]:
         root = Path(str(vault)).expanduser()
         subdir = memory.get("obsidian_subdir") or "AgentOS"
         candidates.append(root / str(subdir))
+        # First-write recovery can leave the original inode in a generated
+        # note's own directory if the process stops before journaling. Scan
+        # only those two known, nonrecursive scopes; never move anything here.
+        for branch in ("20_能力与技能", "50_资产与索引"):
+            derived = root / branch
+            if not derived.is_symlink() and derived.is_dir():
+                candidates.append(derived)
         catalog = memory.get("catalog_note")
         if catalog:
             candidates.append((root / str(catalog)).parent)
@@ -296,8 +303,25 @@ def retained_scan_dirs(config: Any) -> List[Path]:
     return ordered
 
 
-def _within_scope(key: str, scope_dirs: Any) -> bool:
-    """Is ``key`` (an already-realpath'd absolute path) inside the discovery scope?"""
+def _derived_root_note(config: Any) -> Optional[Path]:
+    """Only the known generated branch note is eligible at the Vault root."""
+    memory = getattr(config, "memory", None)
+    vault = memory.get("obsidian_vault") if isinstance(memory, dict) else None
+    if not vault:
+        return None
+    from .content_notes import CAPABILITIES_BRANCH
+
+    return Path(_key(Path(str(vault)).expanduser())) / CAPABILITIES_BRANCH
+
+
+def _within_scope(key: str, scope_dirs: Any, exact_note: Optional[Path] = None) -> bool:
+    """Test normal directory scopes and one optional exact-root note."""
+    if exact_note is not None:
+        path = Path(key)
+        if path.parent == exact_note.parent:
+            parsed = parse_retained_name(path.name)
+            if parsed is not None and parsed["original"] == exact_note.name:
+                return True
     for directory in scope_dirs or ():
         base = str(directory).rstrip(os.sep) or os.sep
         if key == base or key.startswith(base + os.sep):
@@ -768,7 +792,9 @@ def _describe_object(candidate: Path, parsed: Dict[str, Any]) -> Dict[str, Any]:
     return entry
 
 
-def _scan_directory(directory: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _scan_directory(
+    directory: Path, *, only_original: Optional[str] = None
+) -> Tuple[List[Dict[str, Any]], List[str]]:
     objects: List[Dict[str, Any]] = []
     problems: List[str] = []
     try:
@@ -785,7 +811,7 @@ def _scan_directory(directory: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
             )
             break
         parsed = parse_retained_name(candidate.name)
-        if parsed is None:
+        if parsed is None or (only_original is not None and parsed["original"] != only_original):
             continue
         objects.append(_describe_object(candidate, parsed))
     return objects, problems
@@ -799,6 +825,13 @@ def scan_retained(config: Any) -> Tuple[List[Dict[str, Any]], List[str], List[st
     for directory in retained_scan_dirs(config):
         scanned.append(str(directory))
         found, directory_problems = _scan_directory(directory)
+        objects.extend(found)
+        problems.extend(directory_problems)
+    exact = _derived_root_note(config)
+    if exact is not None and str(exact.parent) not in scanned:
+        # No broad Vault-root scope: inspect exact private names only, never
+        # describe unrelated files or descend elsewhere.
+        found, directory_problems = _scan_directory(exact.parent, only_original=exact.name)
         objects.extend(found)
         problems.extend(directory_problems)
     return objects, scanned, problems
@@ -1042,6 +1075,7 @@ def _merge_journal(
     *,
     resolutions: Optional[List[Dict[str, Any]]] = None,
     scope_dirs: Optional[List[str]] = None,
+    exact_note: Optional[Path] = None,
     resolved_objects: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     resolutions = list(resolutions or [])
@@ -1142,7 +1176,7 @@ def _merge_journal(
             continue
         for row in rows:
             entry = _entry_from_row(row)
-            if not _within_scope(key, scope_dirs):
+            if not _within_scope(key, scope_dirs, exact_note):
                 # A record that names a path outside the documented scope is
                 # reported, never followed: this check does not walk the whole
                 # filesystem on the word of one line.
@@ -1422,6 +1456,7 @@ def collect(config: Any) -> Dict[str, Any]:
         + list(intent_problems)
     )
     resolved_objects: List[Dict[str, Any]] = []
+    exact_note = _derived_root_note(config)
     _merge_journal(
         objects,
         journal_entries,
@@ -1429,6 +1464,7 @@ def collect(config: Any) -> Dict[str, Any]:
         problems,
         resolutions=resolutions,
         scope_dirs=scanned,
+        exact_note=exact_note,
         resolved_objects=resolved_objects,
     )
     # A move that was announced but never settled by a resolution record is the trace
@@ -1502,10 +1538,12 @@ def collect(config: Any) -> Dict[str, Any]:
         "move_intents_path": str(move_intents_path(config)),
         "report_path": str(report_path(config)),
         "discovery_scope": scanned,
+        "discovery_exact_note": str(exact_note) if exact_note is not None else None,
         "journal_scope": str(journal_path(config)),
         "discovery_note": (
             "filesystem scan of the directories above is authoritative; the metadata "
-            "record only supplies task/operation/reason and is checked both ways. A "
+            "record only supplies task/operation/reason and is checked both ways. Any exact note "
+            "scope only admits private rollback/restoration names for that note. A "
             "record that names a path outside the scope above is reported and not "
             "followed, so this check never becomes an unbounded filesystem walk"
         ),
@@ -2795,7 +2833,7 @@ def _resolve_retained_locked(
     outcome["retained_path"] = key
     source = Path(key)
     scope_dirs = [str(item) for item in retained_scan_dirs(config)]
-    in_scope = _within_scope(key, scope_dirs)
+    in_scope = _within_scope(key, scope_dirs, _derived_root_note(config))
     journal_entries, journal_problems = read_journal(config)
     resolutions, resolution_problems = read_resolutions(config)
     intents, intent_problems = read_move_intents(config)

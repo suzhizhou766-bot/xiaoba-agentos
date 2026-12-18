@@ -69,6 +69,18 @@ def _config(root, agents):
     raw["runtime_dir"] = str(root / "runtime")
     raw["project_dir"] = str(root)
     raw["agents"] = agents
+    # Test CLI nodes use synthetic inputs, not the install machine's catalog
+    # or login files. Retain AppConfig's normal standard-Qoder path check.
+    raw["cli_routes"]["local_qoder"]["settings_path"] = str(Path.home() / ".qoder/settings.json")
+    raw["release"]["index_path"] = str(root / "release-index.json")
+    skills = root / "skills"
+    skills.mkdir()
+    knowledge = root / "knowledge-index.json"
+    empty_index = json.dumps({"schema_version": 1, "entries": []})
+    (skills / "index.json").write_text(empty_index, encoding="utf-8")
+    knowledge.write_text(empty_index, encoding="utf-8")
+    raw["skills"].update(root_dir=str(skills), index_path=str(skills / "index.json"))
+    raw["knowledge"].update(index_path=str(knowledge), allowed_roots=[str(root)])
     raw["memory"]["knowlp_enabled"] = False
     raw["memory"]["publish_enabled"] = False
     raw["memory"]["obsidian_vault"] = str(root)

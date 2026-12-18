@@ -57,6 +57,10 @@ def readiness(db, source, adapter_for):
     if missing_fields(node):return {'ready':False,'reason':'missing_configuration'}
     if node.get('interface') == 'tmux':return {'ready':False,'reason':'tmux_collaborator_only'}
     if node.get('test_running'):return {'ready':False,'reason':'testing'}
+    from xiaoba_agentos.pool_faults import cooldown
+    blocked = cooldown(db, source['reviewer_id'])
+    if blocked:
+        return blocked
     adapter=adapter_for(source)
     # 卡 45：内置 WorkBuddy 引擎已退役。旧节点数据不动，这里只报退役原因。
     if getattr(adapter,'retired_message',None):return {'ready':False,'reason':WORKBUDDY_RETIRED_CODE}

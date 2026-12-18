@@ -33,7 +33,7 @@ def execute(packet, config_path, source):
         return {'exit_code':0,'result':result}
 
     class GuardedStore(EventStore):
-        def initialize(self):
+        def initialize(self, *, allow_migration=False):
             if not self.schema_status()['ok']:
                 raise RuntimeError('数据库版本需要维护，请先处理迁移')
 
