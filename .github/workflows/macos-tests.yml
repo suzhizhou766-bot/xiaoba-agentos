@@ -1,0 +1,111 @@
+name: macOS 测试
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: 四套测试
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: 环境信息
+        run: |
+          sw_vers
+          python -VV
+          command -v sandbox-exec lsof zsh || true
+
+      - name: 并行运行 core / ingress / architecture
+        id: run
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          python -B development/integrated-candidate/scripts/run_parallel_suites.py . \
+            --suite core --suite ingress --suite architecture \
+            --timeout-seconds 2400 --log-dir ci-logs | tee ci-logs/report.json
+
+      - name: 单独运行 monitor（逐条输出与最慢 30 项）
+        if: always()
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          cd "$RUNNER_TEMP"
+          python -B - "$GITHUB_WORKSPACE" <<'PY' 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/monitor-verbose.log"
+          import sys, unittest
+          from pathlib import Path
+          src = Path(sys.argv[1])
+          root = src / "monitor/tests"
+          sys.path[:0] = [str(src / "development/integrated-candidate/src"), str(src / "development/review-ingress"), str(root), str(root.parent)]
+          suite = unittest.defaultTestLoader.discover(str(root))
+          r = unittest.TextTestRunner(verbosity=2, durations=30).run(suite)
+          print(f"__MONITOR__ tests={r.testsRun} failures={len(r.failures)} errors={len(r.errors)} skipped={len(r.skipped)}")
+          sys.exit(0 if r.wasSuccessful() else 1)
+          PY
+        timeout-minutes: 40
+
+      - name: 打印失败详情
+        if: always()
+        shell: bash
+        run: |
+          for f in ci-logs/*-baseline.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$f"
+            awk '/^(FAIL|ERROR): /{p=1} /^Ran [0-9]+ test/{p=0} p' "$f" | head -c 60000
+            echo "::endgroup::"
+          done
+
+      - name: 写入摘要
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib, re
+          p = pathlib.Path("ci-logs/report.json")
+          if not p.exists() or not p.read_text().strip():
+              print("### 没有生成报告"); raise SystemExit
+          r = json.loads(p.read_text())
+          print("| 套件 | 测试 | 失败 | 错误 | 跳过 | 耗时(秒) |")
+          print("|---|---|---|---|---|---|")
+          for s in r["suites"]:
+              m = s["metrics"]
+              mark = "✅" if s["exit_code"] == 0 and m.get("ok") else "❌"
+              print(f"| {mark} {s['suite']} | {m.get('tests',0)} | {m.get('failures',0)} | {m.get('errors',0)} | {m.get('skipped',0)} | {s['elapsed_seconds']} |")
+          for s in r["suites"]:
+              log = pathlib.Path(f"ci-logs/{s['suite']}-baseline.log")
+              if not log.exists():
+                  continue
+              heads = re.findall(r"^(?:FAIL|ERROR): (.+)$", log.read_text(errors="replace"), re.M)
+              if heads:
+                  print(f"\n<details><summary>{s['suite']} 失败与错误（前 50 条，共 {len(heads)}）</summary>\n")
+                  for h in heads[:50]:
+                      print(f"- `{h}`")
+                  print("\n</details>")
+          PY
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: ci-logs/
+          retention-days: 14
