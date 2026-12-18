@@ -91,6 +91,12 @@ def sanitize_diagnostic_text(value: object) -> str:
 
 
 def classify_failure(error: object) -> FailureClassification:
+    pool_code = getattr(error, "pool_failure_code", None)
+    if pool_code:
+        from .pool_faults import LABELS
+        if pool_code in LABELS:
+            return FailureClassification(pool_code, False, pool_code.startswith("external_"),
+                                         not getattr(error, "transient", False))
     declared = str(getattr(error, "failure_class", "") or "")
     if declared in {"dsh_process_unavailable", "dsh_health_marker_missing"}:
         return FailureClassification(declared, False, False, True)

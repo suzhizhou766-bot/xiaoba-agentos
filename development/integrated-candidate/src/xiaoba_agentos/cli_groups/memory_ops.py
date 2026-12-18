@@ -112,6 +112,19 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
+    if args.command in {"memory-fast-preview", "memory-fast-review", "memory-fast-undo", "memory-fast-resume", "memory-fast-status"} or (
+            args.command == "memory-retrieve" and getattr(args, "business", False)):
+        from ..creative_track import run_cli
+        try:
+            if not store.schema_status()["ok"]:
+                raise ValueError("当前数据库未通过结构自检")
+            _print(run_cli(config, store, args), True)
+            return 0
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError, sqlite3.Error) as exc:
+            # A path, malformed result or raw product name need not be echoed.
+            _print({"status": "blocked", "error": "经验入口未启用或本机证据未通过校验",
+                    "category": type(exc).__name__}, True)
+            return 1
     if args.command == "memory-retrieve":
         receipt = MemoryBridge(config, store).retrieve_with_receipt(args.query, purpose="diagnostic")
         _print(receipt, True)
@@ -480,6 +493,24 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 return 1
         _print({"status": "dry_run" if args.dry_run else "renamed", "renamed": renamed, "unchanged": len(skipped)}, True)
         return 0
+    if args.command == "memory-rejected-archive":
+        from ..rejected_archive import inventory, plan
+        mode = "list" if args.list else "plan"
+        try:
+            if args.list:
+                if args.task_id or args.expect_plan_sha256 is not None:
+                    raise ValueError("--list 不能同时指定任务 ID 或计划摘要")
+                result = inventory(config, store, limit=20 if args.limit is None else args.limit,
+                                   after_rowid=0 if args.after_rowid is None else args.after_rowid)
+            else:
+                if not args.task_id or args.limit is not None or args.after_rowid is not None:
+                    raise ValueError("请指定完整任务 ID，或用 --list 查看候选")
+                result = plan(config, store, args.task_id, expected=args.expect_plan_sha256)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            result = {"ok": False, "status": "blocked", "mode": mode, "task_id": args.task_id,
+                      "writes_performed": 0, "apply_available": False, "error": str(exc)}
+        _print(result, True)
+        return 0 if result["ok"] else 1
     if args.command == "memory-retire":
         candidate = store.get_memory_candidate(args.task_id)
         if not candidate:

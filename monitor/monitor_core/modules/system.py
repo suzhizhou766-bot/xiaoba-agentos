@@ -25,8 +25,13 @@ class SystemModule(Module):
         stage = "http://127.0.0.1:%d/stage/" % ctx.port
         director = "http://127.0.0.1:%d/director/" % ctx.port
         atlas = "http://127.0.0.1:%d/atlas/" % ctx.port
+        # monitor-sfx.js 由 modules/sfx.py 的 SfxModule 用内存常量提供（模块自己的 GET 路由），
+        # 因此只加进 CSP 的同源 allowlist，**不加进 _PAGE_SCRIPTS**：那个元组同时是这里
+        # _page_script() 的路由白名单，加进去会让 SystemModule 与 SfxModule 都注册
+        # GET /monitor-sfx.js，App.register 会以「地址重复」在启动时抛错。
         pool_scripts = " ".join(own + path for path in (
-            "agent-pool.js", "agent-pool-native.js", "open-review-native.js", *_PAGE_SCRIPTS))
+            "agent-pool.js", "agent-pool-native.js", "open-review-native.js",
+            "monitor-sfx.js", *_PAGE_SCRIPTS))
         pool_style = own + "agent-pool.css"
         self.csp = (
             "default-src 'none'; script-src 'unsafe-inline' %s %s; "

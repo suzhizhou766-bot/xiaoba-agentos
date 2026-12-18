@@ -23,6 +23,7 @@ import time
 from types import SimpleNamespace
 import uuid
 
+from xiaoba_agentos.value_scoring import duplicate_fields
 from xiaoba_agentos.adapters import _sanitize_answer
 from xiaoba_agentos.gateway import command_environment
 from xiaoba_agentos.output_hygiene import contains_non_answer_markers, detect_reasoning_leak
@@ -30,7 +31,7 @@ from .agent_workspace import AgentWorkspace, WorkspaceError
 from .terminal_preview import TerminalPreview
 from .terminal_screen import TerminalScreen
 from .workday import (
-    WorkdayReceipts,
+    WorkdayReceipts, declared_materials,
     is_dispatch_card_ref as _is_dispatch_card_ref,
     normalize_review_evidence_refs,
     strip_ref_anchor as _strip_ref_anchor,
@@ -85,7 +86,6 @@ def parse_review_receipt(value, card, evidence, *, staged_refs=None):
         review_type = value['metadata'].get('审查类型') or value['metadata'].get('review_type')
         score_raw = value['metadata'].get('评分') or value['metadata'].get('score')
         applicability = value['metadata'].get('适用条件') or value['metadata'].get('适用条件与限制') or value['metadata'].get('applicability')
-        duplicate_of = value['metadata'].get('重复经验') or value['metadata'].get('与已有经验重复') or value['metadata'].get('duplicate_of')
         score = None
         if score_raw is not None:
             try:
@@ -122,10 +122,10 @@ def parse_review_receipt(value, card, evidence, *, staged_refs=None):
         result['review_type'] = review_type
         result['score'] = score
         result['applicability'] = applicability.strip()
-        if duplicate_of and isinstance(duplicate_of, str) and duplicate_of.strip() and duplicate_of.strip() not in {'无', 'none', 'None'}:
-            result['duplicate_of'] = duplicate_of.strip()
-        else:
-            result['duplicate_of'] = None
+        try:
+            result['duplicate_of'] = duplicate_fields(value['metadata'])
+        except ValueError as exc:
+            raise ReviewReceiptError('review_fields_missing', '重复经验标识格式无效') from exc
     return result
 
 
@@ -402,6 +402,9 @@ class AgyInteractiveResource:
     def run(self, card):
         if isinstance(card, dict) and card.get('media_review') is not None:
             raise ValueError('missing_materials: interactive entry lacks controlled media staging; manual_review')
+        if declared_materials(card):
+            raise WorkspaceError('missing_materials',
+                'AGY 交互入口没有受控文件副本通道；请选择已通过测试的单步文件入口，或人工核对材料。')
         value, evidence = self._turn(REVIEW_RUN_INSTRUCTION,
             json.dumps(card, ensure_ascii=False), record_id=card.get('assignment_id'),
             task_id=card.get('task_id') or card.get('review_request_id'), step_code=card.get('step_code'))

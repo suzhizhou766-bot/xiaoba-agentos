@@ -12,7 +12,7 @@ from .memory import MemoryBridge
 from .review_flow import candidate_sha256 as _candidate_sha256, execute_review
 from .routing import AGENTOS_MULTI, ASK_USER, DIRECT, REVIEW, decide_route
 from .skills import SkillRegistry, SkillRegistryError
-from .task_context import freeze_context, read_context_file
+from .task_context import freeze_context, read_context_file, validate_task_input
 from .store import EventStore
 
 MAX_REQUEST = 1024 * 1024
@@ -86,6 +86,10 @@ def dispatch(request: Dict[str, Any], store: EventStore, config: Any) -> Dict[st
         if not isinstance(prompt, str) or not prompt or len(prompt) > 100000:
             return _envelope(False, error="invalid prompt")
         key = request.get("idempotency_key")
+        try:
+            validate_task_input(prompt, context=request.get("task_context", ""))
+        except ValueError as exc:
+            return _envelope(False, error=str(exc))
         session = store.active_session() or store.start_session()
         try:
             route = store.record_route(
@@ -122,6 +126,7 @@ def dispatch(request: Dict[str, Any], store: EventStore, config: Any) -> Dict[st
         if not isinstance(prompt, str) or not prompt or len(prompt) > 100000:
             return _envelope(False, error="invalid prompt")
         try:
+            validate_task_input(prompt, context=request.get("task_context", ""))
             decision = decide_route(
                 prompt,
                 active_task_id=str(request["active_task_id"]) if request.get("active_task_id") else None,
@@ -181,7 +186,10 @@ def dispatch(request: Dict[str, Any], store: EventStore, config: Any) -> Dict[st
                 )
             except (SkillRegistryError, ValueError) as exc:
                 return _envelope(False, error=str(exc))
-            response.update(_submission_result(store, response["task_id"]))
+            submitted = _submission_result(store, response["task_id"])
+            if "trial_suggestion_status" in submitted:
+                response.pop("trial_suggestion_error", None)
+            response.update(submitted)
         from .advice_ledger import record_suggestions
         record_suggestions(store, response, route_id=str(route["id"]),
                            task_id=response.get("task_id"), message_id=message_id)

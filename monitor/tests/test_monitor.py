@@ -619,31 +619,53 @@ class SuperviseTests(unittest.TestCase):
                 os.kill(second, 0)
 
 
-class DshDesktopModelTests(unittest.TestCase):
-    """运行总览里 DSH 审查的模型取桌面端现在选的，不是上次探针时记下的。"""
+class CurrentPoolReadinessTests(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        import json
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("CREATE TABLE ri_sources (id TEXT PRIMARY KEY, data TEXT)")
+        for key in ("current", "changed", "cooling", "disabled"):
+            node = dict(enabled=key!="disabled", removed=False, model="registered", test={"status":"passed"})
+            self.db.execute("INSERT INTO ri_sources VALUES (?,?)", (key, json.dumps(dict(reviewer_id=key, node=node))))
 
-    def read(self, text):
-        from monitor_core.modules.overview import dsh_desktop_model
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cordis.patch.yml"
-            path.write_text(text, encoding="utf-8")
-            return dsh_desktop_model(path)
+    def test_old_test_record_is_not_readiness(self):
+        from monitor_core.modules.overview import dynamic_pool_nodes
+        a = dynamic_pool_nodes(self.db)
+        self.assertFalse(a["available"])
+        self.assertEqual((a["healthy"],a["enabled"]), (0,3))
+        def unavailable(db, item):
+            raise ValueError("TEST")
+        self.assertFalse(dynamic_pool_nodes(self.db,unavailable)["available"])
 
-    def test_reads_the_default_model_and_the_provider_display_name(self):
-        text = ("- id: agent-default-model\n  config:\n    provider: xiaoba\n    model: DeepSeek-V4.1-Flash\n"
-                "- id: llm-pi-ai\n  config:\n    providers:\n      other:\n        displayName: 别家\n"
-                "      xiaoba:\n        displayName: 小八并发\n        models:\n          - id: m\n")
-        self.assertEqual(self.read(text), "小八并发 · DeepSeek-V4.1-Flash")
+    def test_readiness_matches_executor_not_desktop(self):
+        from monitor_core.modules import overview
+        self.assertFalse(hasattr(overview, "dsh_desktop_model"))
+        self.assertNotIn(".dsh", Path(overview.__file__).read_text())
+        def check(db, item):
+            self.assertIs(db, self.db)
+            k = item["reviewer_id"]
+            return dict(ready=k=="current", reason={"current":"tested","changed":"test_required","cooling":"cooldown"}[k])
+        a=overview.dynamic_pool_nodes(self.db,check)
+        self.assertTrue(a["available"])
+        self.assertEqual((a["healthy"],a["enabled"]),(1,3))
+        self.assertEqual([n["node_id"] for n in a["nodes"] if n["cooldown"]],["cooling"])
+        self.assertEqual([n["node_id"] for n in a["nodes"] if n["ready"]],["current"])
+        self.assertTrue(all(n["model_source"]=="pool_configuration" for n in a["nodes"]))
 
-    def test_provider_without_display_name_shows_its_id(self):
-        text = "- id: agent-default-model\n  config:\n    provider: deepseek\n    model: \"deepseek-chat\"\n- id: ui\n"
-        self.assertEqual(self.read(text), "deepseek · deepseek-chat")
-
-    def test_missing_or_incomplete_selection_gives_none(self):
-        from monitor_core.modules.overview import dsh_desktop_model
-        self.assertIsNone(self.read("- id: agent-default-model\n  config:\n    provider: xiaoba\n"))
-        self.assertIsNone(self.read("- id: ui-chat\n  config:\n    model: x\n    provider: y\n"))
-        self.assertIsNone(dsh_desktop_model("/nonexistent/cordis.patch.yml"))
+    def test_view_binds_only_active_runtime(self):
+        from types import SimpleNamespace as Obj
+        from monitor_core.modules.overview import OverviewModule
+        active = Obj(readiness=lambda db,s: {"ready":True,"reason":"tested"})
+        loader = Obj(extension=Obj(pool=Obj(runtime=active)))
+        stub = Obj(monitor=Obj(),ctx=Obj(modules={"agent-pool-loader":loader}))
+        OverviewModule.start(stub)
+        self.assertIs(stub.monitor.pool_readiness,active.readiness)
+        loader.extension = None
+        OverviewModule.start(stub)
+        self.assertIsNone(stub.monitor.pool_readiness)
 
 
 if __name__ == "__main__":

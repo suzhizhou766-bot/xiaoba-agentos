@@ -510,6 +510,31 @@ def backend_cli_readiness(config: AppConfig) -> tuple:
     return primaries, standby
 
 
+def _memory_lifecycle_checks(bridge: MemoryBridge, store: EventStore) -> tuple[dict, dict]:
+    """Keep existing lifecycle gates; report already excluded rejection residue separately."""
+    def failure(exc: Exception) -> dict:
+        return {"ok": False, "checked": 0, "problems": [str(exc)]}
+
+    failures = (OSError, RuntimeError, ValueError, sqlite3.Error)
+    try:
+        rows = store.memory_lifecycle_rows()
+    except failures as exc:
+        return failure(exc), {"ok": False, "checked": 0, "problems": [], "audit_unavailable": True}
+    rejected = [row for row in rows if row["status"] == "final_rejected"]
+    other = [row for row in rows if row["status"] != "final_rejected"]
+    try:
+        lifecycle = bridge.audit_lifecycle(other)
+    except failures as exc:
+        lifecycle = failure(exc)
+    try:
+        rejected_audit = bridge.audit_lifecycle(rejected) if rejected else {
+            "ok": True, "checked": 0, "problems": [],
+        }
+    except failures as exc:
+        rejected_audit = failure(exc)
+    return lifecycle, rejected_audit
+
+
 def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = None) -> Dict[str, Any]:
     integrations = config.integrations
     enabled = [agent for agent in config.agents if agent.enabled]
@@ -539,10 +564,7 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
     local_routes, standby_routes = backend_cli_readiness(config)
     memory_bridge = MemoryBridge(config, store)
     memory_probe = memory_bridge.probe()
-    try:
-        memory_lifecycle = memory_bridge.audit_lifecycle(store.memory_lifecycle_rows())
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
-        memory_lifecycle = {"ok": False, "checked": 0, "problems": [str(exc)]}
+    memory_lifecycle, rejected_memory_archive = _memory_lifecycle_checks(memory_bridge, store)
     skill_registry = SkillRegistry(config, entity_root=entity_root).verify()
     knowledge_catalog = KnowledgeCatalog(config).verify()
     # 受限方案丙：每一次撤销都可能把被认领的原对象留在私有名字下。自检必须
@@ -573,6 +595,11 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
     except (OSError, RuntimeError, sqlite3.Error) as exc:
         event_chain = {"ok": False, "reason": str(exc)}
     warnings = list(config_check["warnings"])
+    if not rejected_memory_archive["ok"]:
+        warnings.append(
+            "终审驳回经验的归档需人工核对：见 rejected_memory_archive。"
+            "不改裁决、不自动移走文件；此项不阻断接单或版本切换。"
+        )
     resolved_model_paths = model_paths(enabled)
     checks = {
         "paths": paths,
@@ -586,6 +613,9 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
         "standby_cli_routes": standby_routes,
         "memory_probe": memory_probe,
         "memory_lifecycle": memory_lifecycle,
+        # A rejected candidate is already excluded by the retrieval lifecycle
+        # gate. Check for old file/catalog residue without blocking upgrades.
+        "rejected_memory_archive": rejected_memory_archive,
         "skill_registry": skill_registry,
         "knowledge_catalog": knowledge_catalog,
         "retained_objects": retained_objects,

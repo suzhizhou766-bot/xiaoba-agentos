@@ -23,7 +23,7 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
     _health_report = cli._health_report
     _install_service = cli._install_service
     _print = cli._print
-    _render_launchagent = cli._render_launchagent
+    _launchagent_text = cli._launchagent_text
     _secure_directory = cli._secure_directory
     _set_agents = cli._set_agents
     _write_worker_state = cli._write_worker_state
@@ -115,9 +115,21 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
         UnixBridge(Path(args.socket) if args.socket else config.runtime_dir / "agentos.sock", store, config).serve_once()
         return 0
     if args.command == "install-plan":
-        path = _render_launchagent(config)
-        _print({"status": "rendered_only", "path": str(path), "next": f"审核后复制到 ~/Library/LaunchAgents/{path.name} 并执行 launchctl bootstrap"})
-        return 0
+        try:
+            rendered = _launchagent_text(config)
+            output = args.output
+            if output is not None:
+                # Explicit export only; never replace an installed or existing file.
+                with output.open("x", encoding="utf-8") as handle:
+                    handle.write(rendered)
+            destination = Path.home() / "Library" / "LaunchAgents" / "com.xiaoba.agentos.plist"
+            _print({"ok": True, "status": "rendered_only", "path": str(output) if output else None,
+                    "destination": str(destination), "plist": rendered,
+                    "next": "核对预览后由本人执行 install-service；预览不会安装或启动服务"}, True)
+            return 0
+        except (OSError, ValueError) as exc:
+            _print({"ok": False, "status": "blocked", "error": str(exc)}, True)
+            return 1
     if args.command == "install-runner":
         try:
             result = _build_runner_app(config)
@@ -144,7 +156,11 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
     if args.command == "demo":
         demo_config = _demo_config(config)
         demo_store = EventStore(demo_config.database_path)
-        demo_store.initialize()
+        try:
+            demo_store.initialize(allow_migration=False)
+        except (OSError, RuntimeError) as exc:
+            _print({"ok": False, "status": "blocked", "error": str(exc)}, True)
+            return 1
         task_id = demo_store.submit(args.prompt, 1)
         result = Orchestrator(demo_config, demo_store).run_once()
         _print({"task_id": task_id, "production_loop": result, "event_chain": demo_store.verify_event_chain(), "database": str(demo_store.path)}, True)

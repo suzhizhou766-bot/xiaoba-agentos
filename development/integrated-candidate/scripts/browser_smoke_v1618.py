@@ -5,6 +5,9 @@ Paths verified deterministically against the candidate source tree (zero live mu
 1. overview_csp_and_legacy_fold:
    - Real candidate xiaoba-monitor.html served over localhost HTTP with SystemModule-aligned CSP headers.
    - Confirms all external script tags stay inside CSP allowlist, zero unsafe-eval calls, and valid JS syntax via node --check.
+   - Serves GET /monitor-sfx.js from the candidate SfxModule's own MONITOR_JS constant (no local copy),
+     fetches it back over same-origin HTTP, asserts byte equality and validates it with node --check.
+   - Exercises the served SFX controls in Node with simulated replies for start, refresh and cancel.
    - Legacy 6-col routes table is wrapped inside default-collapsed <details id="legacyAgentsPanel">
      (no open attribute) and agent-pool-native.js contains no legacy heading rename hack.
 2. pool_drawer_token_and_save:
@@ -27,6 +30,7 @@ Paths verified deterministically against the candidate source tree (zero live mu
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import http.server
 import json
@@ -40,6 +44,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 from typing import Any, Optional
 
 MAX_SMOKE_SECONDS = 30.0
@@ -68,6 +73,9 @@ def _start_local_smoke_server(monitor_dir: Path, state: _SmokeState):
         sys.path.insert(0, str(monitor_dir))
     import logging
     from monitor_core import web as mon_web  # noqa: E402
+    # /monitor-sfx.js 的正文只能来自候选自己的常量：这是它「由 SfxModule 原生提供」这件事的
+    # 唯一证明。导入失败必须照实抛出，不许退化成空串或本地静态副本。
+    from monitor_core.modules.sfx import MONITOR_JS  # noqa: E402
 
     class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
@@ -80,8 +88,12 @@ def _start_local_smoke_server(monitor_dir: Path, state: _SmokeState):
             own = f"http://127.0.0.1:{state.port}/"
             stage = own + "stage/"
             director = own + "director/"
+            # atlas 按候选 SystemModule 的实际形态补进 frame-src（result/monitor_core/modules/system.py
+            # 里 frame-src 是 director/stage/atlas 三个源），旧冒烟只写两个会与候选漂移。
+            atlas = own + "atlas/"
             pool_scripts = " ".join(own + p for p in (
                 "agent-pool.js", "agent-pool-native.js", "open-review-native.js",
+                "monitor-sfx.js",
                 "monitor-keypool.js", "monitor-review-center.js",
             ))
             pool_style = own + "agent-pool.css"
@@ -90,7 +102,7 @@ def _start_local_smoke_server(monitor_dir: Path, state: _SmokeState):
                 f"style-src 'unsafe-inline' https://fonts.googleapis.com {pool_style}; "
                 f"img-src {own} {stage} data: blob:; font-src {own} https://fonts.gstatic.com data:; "
                 f"connect-src {own} ws://127.0.0.1:{state.port}/ https://fonts.googleapis.com https://fonts.gstatic.com data: blob:; "
-                f"frame-src {director} {stage}; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+                f"frame-src {director} {stage} {atlas}; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
             )
 
             def _overview(_req):
@@ -100,6 +112,12 @@ def _start_local_smoke_server(monitor_dir: Path, state: _SmokeState):
                 def _handler(_req):
                     return mon_web.Response(200, (monitor_dir / name).read_bytes(), "application/javascript; charset=utf-8")
                 return _handler
+
+            def _monitor_sfx(_req):
+                # 与候选 SfxModule.monitor_js 同形：page 门禁（只要求本机 Host）、固定 JS 类型、
+                # 正文就是模块内置常量编码结果，不读磁盘、不复制副本。
+                return mon_web.Response(200, MONITOR_JS.encode("utf-8"),
+                                        "application/javascript; charset=utf-8")
 
             def _pool_list(_req):
                 return (200, {
@@ -144,6 +162,7 @@ def _start_local_smoke_server(monitor_dir: Path, state: _SmokeState):
 
             return [
                 mon_web.Route("GET", "/", _overview, guard="page"),
+                mon_web.Route("GET", "/monitor-sfx.js", _monitor_sfx, guard="page"),
                 mon_web.Route("GET", "/monitor-keypool.js", _monitor_script("monitor-keypool.js"), guard="page"),
                 mon_web.Route("GET", "/monitor-review-center.js", _monitor_script("monitor-review-center.js"), guard="page"),
                 mon_web.Route("GET", "/api/agent-pool/state", _pool_list, guard="read"),
@@ -163,9 +182,14 @@ def _start_local_smoke_server(monitor_dir: Path, state: _SmokeState):
     logger.setLevel(logging.CRITICAL)
     # Bind port 0 first to get an ephemeral localhost port, then bind real monitor_core Context/App
     ctx = mon_web.Context({}, logger, 0)
-    app = mon_web.App(ctx)
-    app.register(_SmokeModule())
-    srv = _Server(("127.0.0.1", 0), app.handler_class())
+    # 顺序很关键：先 bind 拿到真实端口，再注册模块。routes() 在 register 时**立刻求值**，
+    # 旧稿先 register 后 bind，CSP 里的 own 被固定成 http://127.0.0.1:0/…（子串匹配掩盖了它）。
+    srv = _Server(("127.0.0.1", 0), None, bind_and_activate=False)
+    try:
+        srv.server_bind()
+    except OSError:
+        srv.server_close()
+        raise
     port = srv.server_address[1]
     state.port = port
     ctx.port = port
@@ -173,9 +197,93 @@ def _start_local_smoke_server(monitor_dir: Path, state: _SmokeState):
     ctx.origins = {f"http://{h}" for h in ctx.hosts}
     ctx.page_token = state.page_token
     state.ctx = ctx
+    app = mon_web.App(ctx)
+    app.register(_SmokeModule())
+    srv.RequestHandlerClass = app.handler_class()
+    srv.server_activate()
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
-    return srv, f"http://127.0.0.1:{port}"
+    base_url = f"http://127.0.0.1:{port}"
+    # 防回归：CSP 必须按真实监听端口拼出 /monitor-sfx.js 的精确同源源；顺序被改回去就当场失败。
+    with urllib.request.urlopen(base_url + "/", timeout=5) as probe:
+        probe_csp = probe.headers.get("Content-Security-Policy", "")
+    expected_sfx_src = base_url + "/monitor-sfx.js"
+    if expected_sfx_src not in probe_csp:
+        raise AssertionError(
+            "overview CSP 没有按真实监听端口放行 %s（routes() 必须在 server_bind 之后注册）：%r"
+            % (expected_sfx_src, probe_csp))
+    return srv, base_url
+
+
+# 候选页面允许的同源脚本资源：精确名条目（不许带 query/fragment）+ 目录前缀条目。
+# /stage/ 是唯一落在候选 script-src 里的目录型源（system.py 的 script-src 用 stage 源），
+# 而 /director/、/atlas/ 只出现在候选 frame-src —— 把它们当脚本前缀会放宽脚本白名单，所以不留。
+# /stage/ 下的资源带 ?v=<hash> 是候选既有形态（result/xiaoba-monitor.html 最后一条 script 就是
+# /stage/workspace/ocean-material.js?v=…），所以前缀条目允许 query；精确名条目一律不允许，
+# 这样 /monitor-sfx.js?x=1 这类伪路径仍然被拒。
+_ALLOWED_EXACT = (
+    "/agent-pool.js", "/agent-pool-native.js", "/open-review-native.js",
+    "/monitor-keypool.js", "/monitor-review-center.js", "/monitor-sfx.js",
+)
+_ALLOWED_PREFIX = ("/stage/",)
+
+
+def _script_src_allowed(src: str, base_url: str) -> bool:
+    """<script src> 必须是本机服务上的白名单路径：scheme=http、netloc 完全一致、
+    path 精确等于允许集合之一或落在允许目录前缀下，且无 fragment、无 `..`、无反斜杠。"""
+    raw = (src or "").strip()
+    if not raw or ".." in raw or "\\" in raw:
+        return False
+    if urlparse(base_url).scheme != "http":
+        return False
+    parsed = urlparse(urljoin(base_url, raw))
+    if parsed.scheme != "http" or parsed.netloc != urlparse(base_url).netloc:
+        return False
+    if parsed.fragment:
+        return False
+    path = parsed.path
+    if path in _ALLOWED_EXACT:
+        return not parsed.query
+    return any(path.startswith(prefix) for prefix in _ALLOWED_PREFIX)
+
+
+def _csp_directive_sources(csp: str, directive: str) -> list[str]:
+    """取 CSP 某条指令的源列表；没有这条指令时返回空列表。"""
+    for chunk in (csp or "").split(";"):
+        parts = chunk.strip().split()
+        if parts and parts[0].lower() == directive:
+            return parts[1:]
+    return []
+
+
+def _candidate_pool_scripts(monitor_dir: Path) -> list[str]:
+    """候选 SystemModule 自己声明的页面脚本名（候选事实，不是本冒烟的假设）。
+
+    用 AST 读 monitor_core/modules/system.py：`pool_scripts` 元组里的字符串字面量，再补上
+    `_PAGE_SCRIPTS` 的展开（候选写法是 (…, "monitor-sfx.js", *_PAGE_SCRIPTS)）。这样在缺
+    monitor_core/config.py 的隔离切片里也能取到同一份事实，而不是让冒烟自己编一个白名单。
+    """
+    source = (monitor_dir / "monitor_core" / "modules" / "system.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    page_scripts: list[str] = []
+    names: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "_PAGE_SCRIPTS" for t in node.targets
+        ) and isinstance(node.value, (ast.Tuple, ast.List)):
+            page_scripts = [e.value for e in node.value.elts
+                            if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "pool_scripts" for t in node.targets
+        ):
+            for inner in ast.walk(node.value):
+                if isinstance(inner, (ast.Tuple, ast.List)):
+                    for item in inner.elts:
+                        if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                            names.append(item.value)
+    names.extend(name for name in page_scripts if name not in names)
+    return names
 
 
 def _check_overview_csp_and_legacy_fold(
@@ -188,14 +296,7 @@ def _check_overview_csp_and_legacy_fold(
 
     # Verify all external <script src=...> in overview HTML are allowed by SystemModule CSP
     script_srcs = re.findall(r"<script\b[^>]*\bsrc=[\"']([^\"']+)[\"']", html, re.I)
-    allowed_names = (
-        "/stage/", "agent-pool.js", "agent-pool-native.js", "open-review-native.js",
-        "monitor-keypool.js", "monitor-review-center.js",
-    )
-    unallowed_scripts = [
-        src for src in script_srcs
-        if not any(allowed in src for allowed in allowed_names)
-    ]
+    unallowed_scripts = [src for src in script_srcs if not _script_src_allowed(src, base_url)]
     # Verify extracted monitor scripts are served cleanly over same-origin HTTP
     split_script_http_ok = True
     for name in ("monitor-keypool.js", "monitor-review-center.js"):
@@ -203,6 +304,43 @@ def _check_overview_csp_and_legacy_fold(
             ctype = sresp.headers.get("Content-Type", "")
             if sresp.status != 200 or "javascript" not in ctype or not sresp.read():
                 split_script_http_ok = False
+    # Verify /monitor-sfx.js really comes from the candidate module constant (not a local copy)
+    if str(monitor_dir) not in sys.path:
+        sys.path.insert(0, str(monitor_dir))
+    from monitor_core.modules.sfx import MONITOR_JS as CANDIDATE_MONITOR_JS  # noqa: E402
+
+    monitor_sfx_expected = CANDIDATE_MONITOR_JS.encode("utf-8")
+    monitor_sfx_http_ok = False
+    monitor_sfx_bytes_match = False
+    monitor_sfx_syntax_errors: list[str] = []
+    with urllib.request.urlopen(base_url + "/monitor-sfx.js", timeout=5) as mresp:
+        monitor_sfx_body = mresp.read()
+        monitor_sfx_ctype = mresp.headers.get("Content-Type", "")
+        monitor_sfx_http_ok = (
+            mresp.status == 200 and "javascript" in monitor_sfx_ctype and bool(monitor_sfx_body)
+        )
+        monitor_sfx_bytes_match = monitor_sfx_body == monitor_sfx_expected
+    # 语法校验不落盘：node --check - 从标准输入读（错误里的 `[stdin]:` 前缀属正常形态）
+    sfx_proc = subprocess.run([node_bin, "--check", "-"], capture_output=True, text=True, timeout=5,
+                              input=monitor_sfx_body.decode("utf-8", "replace"))
+    if sfx_proc.returncode != 0:
+        monitor_sfx_syntax_errors.append(
+            "monitor-sfx.js: " + (sfx_proc.stderr or sfx_proc.stdout).strip()[:160])
+    controls_ok = _sfx_controls(node_bin, monitor_sfx_body.decode("utf-8"), html)
+    monitor_sfx_csp_allowed = f"{base_url}/monitor-sfx.js" in csp
+
+    # Compare served script-src sources with the candidate SystemModule's own allowlist, element by
+    # element (no extra directories, nothing missing); and check frame-src carries director/stage/atlas.
+    served_sources = set(_csp_directive_sources(csp, "script-src"))
+    pool_names = _candidate_pool_scripts(monitor_dir)
+    expected_sources = {"'unsafe-inline'", base_url + "/stage/"}
+    expected_sources.update(base_url + "/" + name for name in pool_names)
+    csp_script_src_matches_system = bool(pool_names) and served_sources == expected_sources
+    served_frame = set(_csp_directive_sources(csp, "frame-src"))
+    csp_frame_src_has_director_stage_atlas = {
+        base_url + "/director/", base_url + "/stage/", base_url + "/atlas/",
+    } <= served_frame
+
     # Verify zero unsafe-eval calls and valid JS syntax in all bundled review & monitor JS files
     js_targets = (
         [(name, review_pkg / name) for name in ("agent-pool.js", "agent-pool-native.js", "page.js", "open-review-native.js")]
@@ -237,6 +375,13 @@ def _check_overview_csp_and_legacy_fold(
         and not syntax_errors
         and is_collapsed_default
         and not has_rename_hack
+        and controls_ok
+        and monitor_sfx_http_ok
+        and monitor_sfx_bytes_match
+        and monitor_sfx_csp_allowed
+        and not monitor_sfx_syntax_errors
+        and csp_script_src_matches_system
+        and csp_frame_src_has_director_stage_atlas
     )
     return {
         "ok": ok,
@@ -248,7 +393,80 @@ def _check_overview_csp_and_legacy_fold(
         "js_syntax_errors": syntax_errors,
         "legacy_panel_collapsed_by_default": is_collapsed_default,
         "native_js_rename_hack_removed": not has_rename_hack,
+        "monitor_sfx_simulated_controls_ok": controls_ok,
+        "monitor_sfx_http_ok": monitor_sfx_http_ok,
+        "monitor_sfx_bytes_match": monitor_sfx_bytes_match,
+        "monitor_sfx_csp_allowed": monitor_sfx_csp_allowed,
+        "monitor_sfx_syntax_errors": monitor_sfx_syntax_errors,
+        "csp_script_src_matches_system": csp_script_src_matches_system,
+        "csp_frame_src_has_director_stage_atlas": csp_frame_src_has_director_stage_atlas,
     }
+
+
+def _sfx_controls(node_bin: str, script: str, html: str) -> bool:
+    """Run the actual served script against a minimal DOM and simulated status/action replies."""
+    from monitor_core.modules.sfx import D_RECOVERING, D_RESTARTING
+    ids = ["sfx" + part for part in ("Dot", "Pill", "Own", "Rows", "Mode", "Note",
+                                     "Start", "Stop", "Refresh", "Auto")] + ["viewOverview"]
+    if not all(f'id="{name}"' in html for name in ids):
+        return False
+    setup = """
+const assert = require('node:assert/strict');
+const ui = {}, writes = [];
+for (const id of ids) ui[id] = {
+  setAttribute(){}, addEventListener(name, handler){ this[name] = handler; }
+};
+const document = {
+  documentElement:{dataset:{hosted:'1'}}, readyState:'complete',
+  getElementById:id=>ui[id], querySelector:()=>({content:'fixture'}), addEventListener(){}
+};
+const setInterval = ()=>{};
+const stopped = {state:'stopped', ownership:'none', pid:null, desired:false,
+  manual_stop:true, mode:'follow', controllable:true, exits:0};
+const live = {...stopped, state:'running', ownership:'self', pid:23, desired:true, manual_stop:false};
+let state = stopped;
+async function fetch(path, options){
+  if(path === 'api/sfx/status') return {ok:true, json:async()=>({status:state})};
+  assert.equal(options.method,'POST');
+  assert.equal(options.body,'{}');
+  writes.push(path);
+  state = path === 'api/sfx/start' ? live : stopped;
+  return {ok:true, json:async()=>({ok:true})};
+}
+"""
+    cases = """
+(async()=>{
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(ui.sfxStart.disabled,false);
+  await ui.sfxStart.click();
+  assert.equal(ui.sfxPill.textContent,'运行中');
+  const show = async s => { state = s; ui.sfxRefresh.click(); await new Promise(done=>setImmediate(done)); };
+  await show({...live,state:'starting',detail:recovery});
+  assert.equal(ui.sfxPill.textContent,'等待恢复');
+  assert.equal(ui.sfxStop.disabled,false);
+  const pending = {...live, state:'starting', ownership:'none', pid:null};
+  for (const blocked of [pending, {...pending,exits:1,controllable:false},
+      {...pending,exits:1,manual_stop:true}, {...pending,exits:1,desired:false},
+      {...pending,exits:1,ownership:'external'}, {...pending,exits:1,state:'conflict'}]){
+    await show(blocked);
+    assert.equal(ui.sfxStop.disabled,true);
+    await ui.sfxStop.click();
+  }
+  await show({...pending,exits:1,detail:backoff});
+  assert.equal(ui.sfxPill.textContent,'等待重启');
+  assert.equal(ui.sfxNote.textContent,backoff);
+  assert.equal(ui.sfxStop.textContent,'取消重启');
+  assert.equal(ui.sfxStop.disabled,false);
+  await ui.sfxStop.click();
+  assert.equal(ui.sfxPill.textContent,'已停止');
+  assert.equal(ui.sfxStop.disabled,true);
+  assert.deepEqual(writes,['api/sfx/start','api/sfx/stop']);
+  console.log(JSON.stringify({ok:true}));
+})().catch(()=>{process.exitCode=1});
+"""
+    data = (f"const ids={json.dumps(ids)}, recovery={json.dumps(D_RECOVERING)}, "
+            f"backoff={json.dumps(D_RESTARTING % (0, 2, 1))};\n")
+    return _run_node(node_bin, data + setup + script + "\n" + cases).get("ok") is True
 
 
 def _run_node(node_bin: str, js_code: str) -> dict[str, Any]:

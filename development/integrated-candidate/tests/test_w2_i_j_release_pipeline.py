@@ -141,7 +141,7 @@ class W2JPreflightAndParallelTests(unittest.TestCase):
             release_preflight.check_forbidden_release_prose(rep2, root, "1.6.18")
             self.assertIn("forbidden_release_prose", {i["code"] for i in rep2["issues"]})
 
-            # 3) Pool DB check (<2 enabled nodes triggers issue, >=2 passes)
+            # 3) Two enabled nodes without current test evidence must also fail.
             pool_db = Path(td) / "pool.sqlite3"
             conn = sqlite3.connect(pool_db)
             conn.execute("CREATE TABLE ri_sources (id TEXT PRIMARY KEY, data TEXT)")
@@ -162,7 +162,9 @@ class W2JPreflightAndParallelTests(unittest.TestCase):
             conn.close()
             rep3_ok = release_preflight._new_report()
             release_preflight.check_pool_nodes_live(rep3_ok, pool_db)
-            self.assertTrue(rep3_ok["ok"])
+            self.assertFalse(rep3_ok["ok"])
+            self.assertIn("pool_reviewers_insufficient", {i["code"] for i in rep3_ok["issues"]})
+            self.assertEqual(rep3_ok["checks"]["pool_nodes"]["ready_review_count"], 0)
             self.assertEqual(rep3_ok["checks"]["pool_nodes"]["enabled_review_count"], 2)
 
             # 4) Deferred ledger check

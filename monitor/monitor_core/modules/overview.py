@@ -26,46 +26,6 @@ SCHEMA_VERSION = 2  # /api/status 的结构版本；字段含义变化时递增
 
 AGENT_NODE = {"agy_review": "agy", "dsh_review": "dsh"}   # v1.5.0 起后台只有这两个；历史记录里的旧后台不再画节点
 AGENT_LABEL = {"agy_review": "AGY 审查", "dsh_review": "DSH 审查"}
-DSH_PROFILE = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
-
-
-def dsh_desktop_model(path=DSH_PROFILE):
-    """DeepSeek Harness 桌面端现在选的“提供方 · 模型”。只读配置里的这两项；读不出来返回 None。
-
-    DSH 审查跟随桌面端的选择，探针表里记的只是上次探针那一刻的值。
-    """
-    try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return None
-
-    def value(line, key):
-        text = line.strip()
-        if not text.startswith(key + ":"):
-            return None
-        return text[len(key) + 1:].split(" #")[0].strip().strip("\"'") or None
-
-    provider = model = None
-    inside = False
-    for line in lines:
-        if line.startswith("- "):
-            inside = value(line[2:], "id") == "agent-default-model"
-        elif inside:
-            provider = provider or value(line, "provider")
-            model = model or value(line, "model")
-    if not provider or not model:
-        return None
-    shown, indent = provider, None
-    for line in lines:
-        if indent is None:
-            if line.strip() == provider + ":":
-                indent = len(line) - len(line.lstrip())
-        elif line.strip() and len(line) - len(line.lstrip()) <= indent:
-            break
-        elif value(line, "displayName"):
-            shown = value(line, "displayName")
-            break
-    return "%s · %s" % (shown, model)
 
 EVENT_LABEL = {
     "route.decided": "路由已决定",
@@ -182,6 +142,7 @@ class Monitor:
             self.runtime = self.db_path = None
             self.config_error = "AgentOS 配置不可读：" + type(exc).__name__
         self.review = review
+        self.pool_readiness = None
         self.last_seq = None
         self.log_size = None
         self.arrivals = collections.deque()  # (time, event_type, agent)
@@ -365,7 +326,7 @@ class Monitor:
                    "weeklyScores": weekly_agent_model_scores(con),
                    "permanentRanking": permanent_total_ranking(con),
                    "b19": b19_consecutive_failures(con),
-                   "poolNodes": dynamic_pool_nodes(con)}
+                   "poolNodes": dynamic_pool_nodes(con, self.pool_readiness)}
             con.close()
         except Exception as e:  # 数据库不可读时仍返回其余状态
             warnings.append("数据库读取失败：%s" % e)
@@ -428,12 +389,11 @@ class Monitor:
             else:
                 st = "idle"
             model = " · ".join(x for x in (h.get("provider"), h.get("model")) if x)   # 上次探针那一刻的值
-            now_model = dsh_desktop_model() if name == "dsh_review" else None        # 桌面端现在选的；AGY 的读不到
-            node(nid, st, ("已禁用" if not enabled else (now_model or model or "未探测")), 探针状态=h.get("status"),
+            node(nid, st, ("已禁用" if not enabled else (model or "未探测")), 探针状态=h.get("status"),
                  最近探针=h.get("at"), 探针时模型=model or None,
                  运行次数=runs_by_agent.get(name), 当前任务=(run or {}).get("task"), 错误=h.get("error"))
             agents_out.append({"id": nid, "name": AGENT_LABEL[name], "key": name, "status": st, "model": model or "—",
-                               "modelNow": now_model,
+                               "modelNow": None, "modelSource": "historical_probe",
                                "task": (run or {}).get("task") or ("—" if enabled else "已禁用"), "runs": runs_by_agent.get(name, 0),
                                "probeAt": h.get("at")})
         node("judge", "ok", ("上次胜者 %s" % last_completed["winner"]) if last_completed else "等待两份合格结果",
@@ -1032,7 +992,7 @@ def b19_consecutive_failures(con):
     return _op_available(items, problems, available)
 
 
-def dynamic_pool_nodes(con):
+def dynamic_pool_nodes(con, readiness=None):
     """真实动态节点状态：从 ri_sources 读 Agent 池节点，removed 不计入可用。
 
     返回 available、节点明细与可用计数；读不到返回 available=False，绝不回退成
@@ -1045,6 +1005,9 @@ def dynamic_pool_nodes(con):
                     "problems": ["ri_sources 表不可读（未加载 Agent 池或只读连接失败）"]}
         nodes = []
         enabled = healthy = 0
+        verified = callable(readiness)
+        if not verified:
+            problems.append("当前执行器未接入，不能用旧测试记录推断就绪数")
         for row in con.execute("SELECT id,data FROM ri_sources"):
             try:
                 source = json.loads(row["data"])
@@ -1061,16 +1024,32 @@ def dynamic_pool_nodes(con):
             removed = node["removed"]
             on = node["enabled"] and not removed
             test = node.get("test") if isinstance(node.get("test"), dict) else {}
-            ready = bool(test.get("status") == "passed")
+            # A stored pass alone does not account for changed executors, missing
+            # evidence or a later cooldown. The active release owns that decision.
+            state = {}
+            if on and callable(readiness):
+                try:
+                    if source.get("reviewer_id") != row["id"]:
+                        raise ValueError("node id mismatch")
+                    state = readiness(con, source)
+                    if not isinstance(state, dict) or type(state.get("ready")) is not bool:
+                        raise ValueError("unreadable readiness")
+                except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                    verified = False
+                    state = {}
+                    problems.append("动态节点运行资格无法核验")
+            ready = on and state.get("ready") is True and state.get("reason") == "tested"
             if on:
                 enabled += 1
                 if ready:
                     healthy += 1
             nodes.append({"node_id": row["id"], "name": str(node.get("name") or row["id"])[:60],
                           "model": node.get("model"), "enabled": on, "removed": removed,
-                          "ready": ready, "test_status": test.get("status")})
+                          "model_source": "pool_configuration", "ready": ready,
+                          "test_status": test.get("status"),
+                          "cooldown": on and state.get("reason") == "cooldown"})
         nodes.sort(key=lambda n: (n["removed"], not n["enabled"], n["node_id"]))
-        return {"available": True, "nodes": nodes, "healthy": healthy, "enabled": enabled,
+        return {"available": verified and not problems, "nodes": nodes, "healthy": healthy, "enabled": enabled,
                 "problems": problems}
     except sqlite3.Error as exc:
         return {"available": False, "nodes": [], "healthy": 0, "enabled": 0,
@@ -1090,9 +1069,20 @@ class OverviewModule(Module):
 
     def start(self):
         self.monitor.review = self.ctx.modules.get("review")
+        loader = self.ctx.modules.get("agent-pool-loader")
+        pool = getattr(getattr(loader, "extension", None), "pool", None)
+        self.monitor.pool_readiness = getattr(getattr(pool, "runtime", None), "readiness", None)
 
     def routes(self):
-        return [Route("GET", "/api/status", self.status, "read")]
+        return [Route("GET", "/api/status", self.status, "read"),
+                Route("GET", "/api/guardrails", self.guardrails, "read")]
+
+    def guardrails(self, req):
+        loader = self.ctx.modules.get("agent-pool-loader")
+        fetch = getattr(getattr(loader, "extension", None), "guardrail_report", None)
+        if not callable(fetch):
+            return 503, {"error": "活动版本尚未提供底线监管"}
+        return fetch()
 
     def status(self, req):
         return 200, self.monitor.snapshot()

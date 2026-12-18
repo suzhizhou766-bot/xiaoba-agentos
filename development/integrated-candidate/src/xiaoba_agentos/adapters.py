@@ -1072,7 +1072,8 @@ class PoolCliAdapter(BaseAdapter):
             factory = _pool_cli_factory()
             resource = factory(source, root)
         except Exception as exc:
-            raise PermanentAdapterError("节点入口接不上：" + str(exc)) from exc
+            from .pool_faults import adapter_fault
+            raise adapter_fault(exc) from exc
         if resource is None:
             raise PermanentAdapterError("节点入口接不上")
         # 卡 45：内置 WorkBuddy 引擎已退役；旧节点不自动改类型，派活直接拒绝。
@@ -1080,6 +1081,8 @@ class PoolCliAdapter(BaseAdapter):
         if retired:
             from .pool_dispatch import WORKBUDDY_RETIRED_CODE
             raise PermanentAdapterError(WORKBUDDY_RETIRED_CODE + "：" + str(retired))
+        if not callable(getattr(resource, "run_task", None)):
+            raise PermanentAdapterError("此节点仅支持资源审查或人工接力，不支持 Worker 文件回执派工")
         task_id = str(self.config.raw.get("task_id") or "worker-task")
         step = str(self.config.raw.get("step_code") or "REVIEW-01")
         materials = {"prompt": prompt, "context": context}
@@ -1116,16 +1119,29 @@ class PoolCliAdapter(BaseAdapter):
         except Exception as exc:
             if lost:
                 raise lost[0] from exc
-            raise PermanentAdapterError("节点调用未写出合格回执：" + str(exc)) from exc
+            from .pool_faults import adapter_fault
+            raise adapter_fault(exc, safe_review=self.config.raw.get("safe_review_retry", False)) from exc
         finally:
             stop.set()
             if beat:
                 beat.join()
         if lost:
             raise lost[0]
-        body = str((result or {}).get("body") or "").strip()
-        if not isinstance(result, dict) or result.get("status") != "completed" or not body:
-            raise PermanentAdapterError("没有写出合格回执，任务不算完成")
+        status = result.get("status") if isinstance(result, dict) else None
+        body = result.get("body") if isinstance(result, dict) else None
+        if not isinstance(status, str) or status not in {"completed", "blocked", "failed"} or not isinstance(body, str) or not body.strip():
+            failure = PermanentAdapterError("没有写出合格回执，任务不算完成")
+            failure.pool_failure_code = failure.failure_class = "receipt_format_invalid"
+            raise failure
+        if status != "completed":
+            from .pool_faults import LABELS, RECEIPT_REPORTED_BLOCKED, RECEIPT_REPORTED_FAILED
+            # The worklog protocol permits these statuses. Only the stable
+            # outcome leaves the work receipt: never parse or echo its text,
+            # elevate it to a review vote, or retry the step automatically.
+            code = RECEIPT_REPORTED_BLOCKED if status == "blocked" else RECEIPT_REPORTED_FAILED
+            failure = PermanentAdapterError(f"{LABELS[code]} [{code}]")
+            failure.pool_failure_code = failure.failure_class = code
+            raise failure
         # C11-01: strip <think> and unexecuted tool markup before the receipt is
         # persisted. A body that becomes empty (or was only tool-call markup)
         # after cleaning is not a deliverable answer and must be rejected (B19);
@@ -1133,7 +1149,9 @@ class PoolCliAdapter(BaseAdapter):
         from .output_hygiene import strip_reasoning_markup, contains_non_answer_markers
         cleaned = strip_reasoning_markup(body).strip()
         if not cleaned or contains_non_answer_markers(cleaned):
-            raise PermanentAdapterError("回执清洗后没有可用正文，或仍是未执行工具标记，任务不算完成")
+            failure = PermanentAdapterError("回执清洗后没有可用正文，或仍是未执行工具标记，任务不算完成")
+            failure.pool_failure_code = failure.failure_class = "receipt_policy_rejected"
+            raise failure
         from .pool_dispatch import pool_receipt_output
         body = pool_receipt_output({**result, "body": cleaned})
         evidence = result.get("execution_evidence") if isinstance(result.get("execution_evidence"), dict) else {}

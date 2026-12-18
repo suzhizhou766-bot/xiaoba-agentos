@@ -73,6 +73,9 @@ class AgyCliResource(CliWorklogResource):
         failure = InteractiveError('cli_failed',
             'AGY调用未完成本次任务；不自动重试、不换模型、不换后台。')
         failure.failure_class = 'transient' if _is_transient_cli_error(detail) else 'permanent'
+        from xiaoba_agentos.pool_faults import diagnostic_code
+        from .cli_identity import diagnostic_text
+        failure.pool_failure_code = diagnostic_code(diagnostic_text(stdout, stderr))
         failure.exit_code = returncode
         raise failure
 

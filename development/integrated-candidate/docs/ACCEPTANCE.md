@@ -1,4 +1,4 @@
-# v1.6.27 发布验收
+# v1.6.33 发布验收
 
 - 审查节点来自 Agent 池，成功门槛 2。v1.6.9 起构包接受“1 份池节点结论 ＋ 1 份宿主结论”，但至少 1 份必须来自已开启且测试通过的池节点，不能两票都是宿主，宿主也不能是这次的作者或执行者；宿主票只从 `task-host-complete` 留下的结算记录取，手写的 JSON 不算。构包从验收数据库取证。“干过活的节点不能计票”只查得到任务记录里有的执行者：验收任务必须用 `--work-task` 链上来源工作任务，确实没有时用 `--no-work-task` 明确写明，两者都不写构包拒收；工作如果不是通过小八任务做的，门禁看不出来，要由发版的人选没参与过的节点。固定后台名字和备用补位组合不再验收。登录材料与节点上的模型选择不在任何自动改动范围。
 - 全回归、Skill结构验证、8技能和16知识来源哈希、源码与发布清单校验通过。
@@ -37,9 +37,17 @@ v1.6.15 的经验分类与受控验证契约见 docs/EXPERIENCE_TRIALS.md；该�
 
 J11b 将该方法门禁更新排在 v1.6.16；v1.6.15 的历史验收文本不因此追改。v1.6.16 的候选验收要求、阻断反例和实测状态见 [ACCEPTANCE_V1.6.16.md](ACCEPTANCE_V1.6.16.md)。
 
-## v1.6.11 候选：显式发布验收声明
+## 发布验收的轮次与独立选席
 
-发版工具用 `scripts/submit_release_acceptance.py` 提交，且派审前必须完整声明预检上下文；缺目标版本、活动前驱清单哈希、项目/助理安装根、实际审查员或作者/执行者身份（或明确无人）时 fail-closed，不派审。示例：`scripts/submit_release_acceptance.py --config CONFIG PROMPT --memory-kind audit --work-task TASK_ID --preflight-expected-version VERSION --preflight-predecessor-sha256 LIVE_SOURCE_MANIFEST_SHA --preflight-project-root PROJECT_ROOT --preflight-assistant-root ASSISTANT_ROOT --preflight-reviewer REVIEWER_ID --preflight-author AUTHOR_ID --preflight-executor EXECUTOR_ID`；多个身份可重复对应参数，无作者/执行者时分别使用 `--preflight-no-author` / `--preflight-no-executor`。前驱哈希应取活动发布的 `agentos_source_manifest_sha256`，不能用候选树自身清单哈希替代。`--preflight-only` 只报告，不派审。工具强制传入 `submit --release-acceptance`，快照冻结 `review_context.release_acceptance: true`。普通 submit 冻结 false，不会因为题面引用两个验收结论标记而被识别成发布验收。宿主审查、宿主补票仍按自己的身份与上下文要求结论。
+首轮填写 `--preflight-round 1` 和 `--preflight-deferred-ledger LEDGER`，并绑定当前稿件的隔离环境。必须提供来源工作任务，确无来源时使用 `--no-work-task`。优先指定两名实测就绪、相互独立且未参与本轮工作的池审查员。只有一名合格池审查员时，仍需第二席独立宿主及其完整身份。未启用或仅协作的参与记录也用于同源回避。直接调用普通提交命令不能代替预检。有轮次的只读预检核对审查计划，无轮次仅做静态检查。
+
+第二轮起指定连续轮次，补充 `--preflight-previous-db DB --preflight-previous-task TASK --preflight-previous-root AGENTOS`，按顺序提交 `--material DIFF --material CHECKLIST`。差异逐字节核对，含源码清单本身。问题复核表由审查员逐条核实。每轮同稿双审，旧票不能替代新票。
+
+三轮未收敛时停止。第四轮只允许本人在交互终端通过 `--preflight-confirm-continuation` 核对并明确确认同版同范围续审。只给参数无效。之后逐轮核对前驱、首稿范围、第三轮任务、上轮任务和本轮变更，范围外重新裁决。续审确认不授权发布。
+
+### 显式发布验收声明
+
+发版工具用 `scripts/submit_release_acceptance.py` 提交，且派审前必须完整声明预检上下文；缺目标版本、活动前驱清单哈希、项目/助理安装根、实际审查员或作者/执行者身份（或明确无人）时 fail-closed，不派审。示例：`scripts/submit_release_acceptance.py --config CONFIG PROMPT --memory-kind audit --work-task TASK_ID --preflight-round 1 --preflight-deferred-ledger LEDGER --preflight-expected-version VERSION --preflight-predecessor-sha256 LIVE_SOURCE_MANIFEST_SHA --preflight-project-root PROJECT_ROOT --preflight-assistant-root ASSISTANT_ROOT --preflight-reviewer REVIEWER_ID --preflight-reviewer SECOND_REVIEWER_ID --preflight-author AUTHOR_ID --preflight-executor EXECUTOR_ID`；多个身份可重复对应参数，无作者/执行者时分别使用 `--preflight-no-author` / `--preflight-no-executor`。前驱哈希应取活动发布的 `agentos_source_manifest_sha256`，不能用候选树自身清单哈希替代。`--preflight-only` 只报告，不派审。工具强制传入 `submit --release-acceptance`，快照冻结 `review_context.release_acceptance: true`。普通 submit 冻结 false，不会因为题面引用两个验收结论标记而被识别成发布验收。宿主审查、宿主补票仍按自己的身份与上下文要求结论。
 
 兼容口径：仅缺少该字段的历史快照保留原题面双标记判据；显式 false 不回退，显式 true 不要求题面标记。历史快照及哈希不重写。
 

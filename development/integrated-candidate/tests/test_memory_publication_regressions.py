@@ -146,8 +146,11 @@ class PublicationRegressionsTest(unittest.TestCase):
             self.assertEqual(b'old index bytes', previous.read_bytes())
             self.assertEqual(0o640, previous.stat().st_mode & 0o777)
             # 受限方案丙：这次调用换掉的每个图输出都留在私有名字下，一个也不删。
+            self.assertTrue((graph / ".generation.pending").is_file(),
+                            "失败后不宣称这一代可检索；完整重建才清标记")
             kept = sorted(
-                (p for p in graph.iterdir() if p.name != previous.name), key=lambda p: p.name
+                (p for p in graph.iterdir() if p.name not in {previous.name, ".generation.pending"}),
+                key=lambda p: p.name
             )
             self.assertTrue(kept, sorted(p.name for p in graph.iterdir()))
             self.assertTrue(

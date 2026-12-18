@@ -14,7 +14,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const SCRIPT = path.join(__dirname, '..', 'xiaoba_review', 'native-center.js');
+const {review, core} = require('./_source_layout.cjs').sourceLayout(__dirname);
+const SCRIPT = path.join(review, 'native-center.js');
 const SRC = fs.readFileSync(SCRIPT, 'utf8');
 const SHA = 'b'.repeat(64);
 const OLD_SHA = 'c'.repeat(64);
@@ -284,12 +285,7 @@ test('跨版本不串卡：验证已就绪的旧版材料仍然不可裁决，�
 
 test('后台状态契约：任何后台状态都不得被误分类为验证中或可终审', () => {
   const {validationStep} = load();
-  const backendSources = [
-    path.join(__dirname, '..', '..', '..', 'development', 'integrated-candidate',
-      'src', 'xiaoba_agentos', 'experience_workflow.py'),
-    path.join(__dirname, '..', '..', '..', 'development', 'integrated-candidate',
-      'src', 'xiaoba_agentos', 'experience_loop.py'),
-  ];
+  const backendSources = ['experience_workflow.py', 'experience_loop.py'].map(file => path.join(core, file));
   const source = backendSources.map(file => fs.readFileSync(file, 'utf8')).join('\n');
   const states = new Set();
   for (const match of source.matchAll(/"state":\s*"([a-z_]+)"/g)) states.add(match[1]);

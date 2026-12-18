@@ -1246,7 +1246,7 @@ class MemoryStoreMixin:
                 for row in conn.execute(
                     """SELECT task_id,status,published_path
                        FROM memory_candidates
-                       WHERE status IN ('published','revalidation_required','retired')
+                       WHERE status IN ('published','revalidation_required','retired','final_rejected')
                        ORDER BY task_id"""
                 )
             ]

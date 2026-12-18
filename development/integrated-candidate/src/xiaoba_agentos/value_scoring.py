@@ -29,6 +29,55 @@ def expects_value_receipt(task):
                 or (snapshot.get('workflow') or {}).get('phase') == 'review')
 
 
+def _is_value_receipt_dict(data):
+    return isinstance(data, dict) and (
+        data.get('review_type') == 'new_experience'
+        or (data.get('verdict') in ('PASS', 'FAIL', 'NEEDS_INFO') and 'evidence_refs' in data)
+    )
+
+
+def loads_json_with_top_pairs(raw):
+    """Parse JSON while retaining the top-level object's raw (key, value) pairs."""
+    top_pairs = None
+
+    def hook(pairs):
+        # Nested objects are decoded before the object that contains them.
+        # Only the last hook call can belong to a top-level JSON object.
+        nonlocal top_pairs
+        top_pairs = pairs
+        return dict(pairs)
+
+    data = json.loads(raw, object_pairs_hook=hook)
+    return data, top_pairs if isinstance(data, dict) else None
+
+
+def check_duplicate_pairs(pairs):
+    """Reject conflicting or invalid repeated top-level duplicate-experience keys.
+
+    Single occurrences (valid or invalid) are left intact for existing gates.
+    """
+    raw_values = [v for k, v in pairs
+                  if isinstance(k, str) and k.strip().casefold() in DUPLICATE_NAMES]
+    if len(raw_values) < 2:
+        return
+    normalized = []
+    for value in raw_values:
+        try:
+            normalized.append(duplicate_reference(value))
+        except ValueError as exc:
+            raise ConflictingValueReceipt('新经验回执重复经验字段格式无效或自相矛盾') from exc
+    if any(value != normalized[0] for value in normalized[1:]):
+        raise ConflictingValueReceipt('新经验回执重复经验字段自相矛盾')
+
+
+def loads_value_json(raw, *, only_value_receipt=False):
+    """Parse JSON and check top-level duplicate-experience conflicts before dict collapse."""
+    data, top_pairs = loads_json_with_top_pairs(raw)
+    if top_pairs is not None and (not only_value_receipt or _is_value_receipt_dict(data)):
+        check_duplicate_pairs(top_pairs)
+    return data
+
+
 def declares_value_receipt(text):
     """Recognize a submitted review without treating a score in an answer as a vote."""
     if not isinstance(text, str):
@@ -40,9 +89,7 @@ def declares_value_receipt(text):
             pass
         else:
             if isinstance(structured, dict):
-                return structured.get('review_type') == 'new_experience' or (
-                    structured.get('verdict') in ('PASS', 'FAIL', 'NEEDS_INFO') and 'evidence_refs' in structured
-                )
+                return _is_value_receipt_dict(structured)
     if re.search(r'^[ \t]*(?:审查类型|review_type)[ \t]*[:：][ \t]*new_experience[ \t]*$', text, re.M | re.I):
         return True
     from .pool_dispatch import REVIEW_VERDICT_FIELD
@@ -78,8 +125,10 @@ def value_receipt_problem(task, receipt):
     from .output_hygiene import contains_non_answer_markers, detect_reasoning_leak
     if isinstance(receipt, str):
         try:
-            data = json.loads(receipt)
-        except (TypeError, ValueError):
+            data = loads_value_json(receipt)
+        except ConflictingValueReceipt:
+            return '重复经验标识格式无效或字段冲突'
+        except ValueError:
             data = None
         if not isinstance(data, dict):
             data = {'evidence_refs': []}
@@ -108,12 +157,18 @@ def value_receipt_problem(task, receipt):
                     data[field] = match[2]
             try:
                 data['score'] = from_body('value-receipt', receipt)['score']
+            except ConflictingValueReceipt as exc:
+                return str(exc)
             except (ValueError, TypeError):
                 return '缺少有效的唯一价值评分（0–10）'
     elif isinstance(receipt, dict):
         data = receipt
     else:
         return '缺少有效价值审查回执'
+    try:
+        duplicate_fields(data)
+    except ValueError:
+        return '重复经验标识格式无效或字段冲突'
     if data.get('verdict') not in {'PASS', 'FAIL', 'NEEDS_INFO'}:
         return '缺少唯一审查结论（PASS / FAIL / NEEDS_INFO）'
     score = data.get('score')
@@ -156,10 +211,33 @@ def value_receipt_instruction(task, *, host_review=False):
             json.dumps(list(value_evidence(task)), ensure_ascii=False))
 
 
+def duplicate_reference(value):
+    """Normalize an optional duplicate ID, preserving case for genuine IDs."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 512:
+        raise ValueError("重复经验标识必须是长度不超过 512 的字符串")
+    value = value.strip()
+    return None if value.casefold() in {"", "无", "none", "null"} else value
+
+
+DUPLICATE_NAMES = ('重复经验', '与已有经验重复', 'duplicate_of')
+
+
+def duplicate_fields(data):
+    """Resolve explicit aliases by presence. Never overwrite a conflicting value."""
+    found = [duplicate_reference(v) for k, v in data.items()
+             if isinstance(k, str) and k.strip().casefold() in DUPLICATE_NAMES]
+    if found and any(v != found[0] for v in found[1:]):
+        raise ConflictingValueReceipt('新经验回执重复经验字段自相矛盾')
+    return found[0] if found else None
+
+
 def decide(reviews, duplicate_of=None):
     if not reviews:
         raise ValueError('新经验缺少独立价值评分')
     scores = {}
+    duplicate_of = duplicate_reference(duplicate_of)
     duplicates = [duplicate_of] if duplicate_of else []
     for review in reviews:
         score = review.get('score')
@@ -169,7 +247,9 @@ def decide(reviews, duplicate_of=None):
         if reviewer in scores:
             raise ValueError('同一审查员不能重复提供价值评分')
         scores[reviewer] = score
-        if review.get('duplicate_of'): duplicates.append(review['duplicate_of'])
+        ref = duplicate_fields(review)
+        if ref is not None:
+            duplicates.append(ref)
     average = sum(scores.values()) / len(scores)
     spread = max(scores.values()) - min(scores.values())
     reason = 'duplicate' if duplicates else 'disagreement' if spread >= 4 else 'average' if average >= 6 else 'below_threshold'
@@ -182,15 +262,17 @@ def decide(reviews, duplicate_of=None):
 def from_body(reviewer_id, body):
     """Only explicit receipt fields count; deterministic judge scores do not."""
     try:
-        data = json.loads(body)
-    except (ValueError, TypeError):
+        data = loads_value_json(body)
+    except ConflictingValueReceipt:
+        raise
+    except (TypeError, ValueError):
         data = None
     if isinstance(data, dict):
-        return {'reviewer_id': reviewer_id, 'score': data.get('score'), 'duplicate_of': data.get('duplicate_of')}
+        return {'reviewer_id': reviewer_id, 'score': data.get('score'), 'duplicate_of': duplicate_fields(data)}
     # 按行读取：空字段不能跨换行吞掉证据引用或正文。页眉和正文同名字段
     # 都保留取证；按值归一后相同算一处，有分歧时不挑其中一处覆盖。
     scores, duplicates = [], []
-    field = re.compile(r'[ \t]*(评分|score|重复经验|duplicate_of)[ \t]*[:：][ \t]*(.*?)[ \t]*', re.I)
+    field = re.compile(r'[ \t]*(评分|score|重复经验|与已有经验重复|duplicate_of)[ \t]*[:：][ \t]*(.*?)[ \t]*', re.I)
     for line in (body or '').splitlines():
         match = field.fullmatch(line)
         if not match:
@@ -201,7 +283,7 @@ def from_body(reviewer_id, body):
             except ValueError: value = None
             scores.append((value, raw))
         else:
-            duplicates.append(None if raw.casefold() in {'', '无', 'none', 'null'} else raw)
+            duplicates.append(duplicate_reference(raw))
     if not scores:
         raise ValueError('新经验回执必须有唯一的0–10价值评分字段')
     score, first_raw = scores[0]
@@ -342,8 +424,9 @@ def native_value(db, task_id, host_receipt=None, *, reason_out=None):
         if (isinstance(score, bool) or type(score) not in (int, float)
                 or not math.isfinite(score) or not 0 <= score <= 10):
             return unscored('invalid_score_receipt')
-        duplicate = host_receipt.get('duplicate_of')
-        if duplicate is not None and not isinstance(duplicate, str):
+        try:
+            duplicate = duplicate_fields(host_receipt)
+        except ValueError:
             return unscored('invalid_score_receipt')
         if not reviews and not user_chose_host:
             return unscored('host_fallback_not_selected')

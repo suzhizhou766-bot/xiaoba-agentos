@@ -166,20 +166,25 @@ class Card51ScoringTests(unittest.TestCase):
         self.assertEqual(2, len(self.rows()))
         self.assertEqual({1}, {r['points'] for r in self.rows()})
 
-    def test_worker_scores_model_from_dispatched_roster_not_concurrent_pool_edit(self):
-        task=self.store.submit('TEST frozen dispatch model',2,snapshot={'needs_review':True})
-        start=self.store.start_agent_run
-        def edit_then_start(task_id,node,metadata=None,*,expected_attempt=None):
-            if node=='A':
-                with self.store.connect() as db:
-                    source=json.loads(db.execute("SELECT data FROM ri_sources WHERE id='A'").fetchone()[0])
-                    source['node']['model']='TEST edited after roster was frozen'
-                    db.execute("UPDATE ri_sources SET data=? WHERE id='A'",(json.dumps(source),))
-            return start(task_id,node,metadata,expected_attempt=expected_attempt)
-        with patch.object(self.store,'start_agent_run',side_effect=edit_then_start), \
-             patch('xiaoba_agentos.orchestrator.release_binding_status',return_value={'ok':True}),_patch_pool_cli():
-            self.assertEqual('completed',Orchestrator(self.config,self.store).run_once()['status'])
-        self.assertEqual({'TEST a'},{v['model'] for v in self.rows() if v['node_id']=='A'})
+    def test_worker_scores_started_model_not_later_pool_edit(self):
+        task = self.store.submit('TEST frozen dispatch model', 2, snapshot={'needs_review': True})
+        finish = self.store.finish_agent_run
+        edited = []
+        def edit_then_finish(run_id, *args, **kwargs):
+            with self.store.connect() as db:
+                agent = db.execute("SELECT agent_name FROM agent_runs WHERE id=?", (run_id,)).fetchone()[0]
+                if agent == 'A':
+                    source = json.loads(db.execute("SELECT data FROM ri_sources WHERE id='A'").fetchone()[0])
+                    source['node']['model'] = 'TEST edited after A already ran'
+                    db.execute("UPDATE ri_sources SET data=? WHERE id='A'", (json.dumps(source),))
+                    edited.append(agent)
+            return finish(run_id, *args, **kwargs)
+        with patch.object(self.store, 'finish_agent_run', side_effect=edit_then_finish), \
+             patch('xiaoba_agentos.orchestrator.release_binding_status', return_value={'ok':True}), _patch_pool_cli():
+            result = Orchestrator(self.config, self.store).run_once()
+        self.assertEqual('completed', result['status'], result)
+        self.assertEqual(['A'], edited)
+        self.assertEqual({'TEST a'}, {v['model'] for v in self.rows() if v['node_id'] == 'A'})
 
     def test_event_without_actual_terminal_settlement_does_not_score(self):
         task=self.store.submit('TEST pending task',2);self.run_node(task)

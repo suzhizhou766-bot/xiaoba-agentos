@@ -20,6 +20,10 @@ class OpenReviewModule(Module):
         self.stopping = threading.Event()
         self.thread = None
 
+    def guardrail_report(self):
+        from .guardrails import active
+        return active(self.ctx)
+
     def routes(self):
         return [Route('GET', '/agent-pool.js', self.pool_script, 'page'),
                 Route('GET', '/agent-pool.css', self.pool_style, 'page'),

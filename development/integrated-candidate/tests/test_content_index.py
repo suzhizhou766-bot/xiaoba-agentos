@@ -48,6 +48,7 @@ class ContentIndexCase(unittest.TestCase):
             "CREATE TABLE agent_runs (task_id TEXT, agent_name TEXT, status TEXT, output TEXT, created_at REAL);")
         connection.close()
         self.config = SimpleNamespace(
+            runtime_dir=self.root / "runtime",
             project_dir=self.project, skills_root=self.skills, skills_index=self.skills / "index.json",
             knowledge_index=self.knowledge / "index.json", database_path=self.database,
             agents=[SimpleNamespace(name="agy_review", type="mock", enabled=True),
@@ -91,12 +92,12 @@ class ContentIndexCase(unittest.TestCase):
     def run_command(self, command, skill="demo", draft=None, **extra):
         def sync(config, verify_only):
             self.synced += 1
-            return 0
+            return 0, {"ok": True, "in_sync": True}
 
         args = SimpleNamespace(command=command, skill_id=skill, draft=draft or self.root / "drafts" / skill, entry=None, review_task=None)
         args.__dict__.update(extra)
         output = io.StringIO()
-        with patch.object(cli, "_content_notes_sync", sync), redirect_stdout(output):
+        with patch.object(cli, "_content_notes_sync_result", sync), redirect_stdout(output):
             code = cli._content_index_command(self.config, args)
         text = output.getvalue()
         return code, (json.loads(text) if text.lstrip().startswith("{") else text)
@@ -602,7 +603,7 @@ class SkillPublishPoolRosterCliTest(ContentIndexCase):
 
     def _run_public_cli(self, argv):
         out = io.StringIO()
-        with patch.object(cli, "_content_notes_sync", return_value=0), redirect_stdout(out):
+        with patch.object(cli, "_content_notes_sync_result", return_value=(0, {"ok": True, "in_sync": True})), redirect_stdout(out):
             rc = cli.main(argv)
         return rc, json.loads(out.getvalue())
 
