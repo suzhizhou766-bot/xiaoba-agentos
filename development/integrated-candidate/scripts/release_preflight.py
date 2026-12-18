@@ -34,9 +34,27 @@ from typing import Any, Iterable, Optional
 
 _ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS = Path(__file__).resolve().parent
-for _path in (str(_SCRIPTS), str(_ROOT / "src")):
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
+
+
+def _preflight_import_roots(root: Path) -> list[Path]:
+    """Resolve the local release layout only. Packaged code never uses a sibling checkout."""
+    roots = [root / "src", root / "scripts"]
+    packaged = root / "src/xiaoba_review"
+    if (root.name != "integrated-candidate" or root.parent.name != "development"
+            or packaged.exists() or packaged.is_symlink()):
+        return roots
+    # In a checkout these exact files are projected to src/xiaoba_review at build time.
+    ingress = root.parent / "review-ingress"
+    module = ingress / "xiaoba_review"
+    if (not ingress.is_symlink() and not module.is_symlink()
+            and (module / "node_runtime.py").is_file() and (module / "resource_stdio.py").is_file()):
+        roots.append(ingress)
+    return roots
+
+
+for _path in reversed(_preflight_import_roots(_ROOT)):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 from create_manifest import MANIFEST_NAME, collect_entries, manifest_digest, split_manifest_entries  # noqa: E402
 from xiaoba_agentos import review_ui_install as _ui  # noqa: E402
 from xiaoba_agentos.review_ui_install import (  # noqa: E402

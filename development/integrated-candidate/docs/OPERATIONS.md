@@ -1,4 +1,4 @@
-# v1.6.33 运维
+# v1.6.34 运维
 
 ### 术语消歧对照表（W4-O1 / W4-O2）
 | 术语/字段 | 含义 | 不要混淆成 |
@@ -305,3 +305,7 @@ xiaoba submit "验收说明" --memory-kind audit --work-task WORK_TASK \
 - **Schema 7 六张退役表维持原状占位（W4-Q3）**：`strategies`、`strategy_audit`、`evaluations`、`evaluation_cases`、`evaluation_runs`、`promotion_gates` 六张表随 2026-10-11 策略进化退役后不再有任何业务读写，但**刻意保留建表占位、不做高风险删表迁移**，确保 Schema 7 指纹与历史库升级零风险。
 - **历史只读兼容单一出口（W4-Q1）**：历史 `judge.decided`、`standby.substituted` 与历史具名审查节点（清单见 `legacy_compat.LEGACY_AGENT_NAMES`）的只读兼容入口统一收敛至 `xiaoba_agentos/legacy_compat.py`；生产 Agent 池模式（`pool`）不触发旧替补写入，同时保证线上全量历史事件链完整回放。
 - **退役组件防复活（W4-Q2）**：`WorkBuddy` 内置引擎、`Headroom` 自动重启与独立 `8797` 裁决端口均已登记在 `legacy_compat.RETIRED_COMPONENTS` 并由自动化反例测试锁定拒派/停用行为。
+
+## 评分请求恢复
+
+材料暂不可读时，先核对原文件路径和读取权限，恢复后刷新原请求。已确认内容或初审版本变化时，只能核对历史，不能重发旧卡。历史失效事件未记录具体读盘原因，不批量撤销。列表提示数量未知时，旧行只供参考。提交后断网先核对回执，避免立即重复提交。

@@ -51,6 +51,7 @@ async function runCase(items) {
     valueReviewMessage: makeEl('div', 'valueReviewMessage'),
   };
   const sandbox = {
+    setTimeout, clearTimeout, AbortController,
     $: (id) => els[id],
     document: { createElement: (tag) => makeEl(tag) },
     fetch: async () => ({

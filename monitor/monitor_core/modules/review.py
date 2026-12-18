@@ -565,7 +565,7 @@ class FrozenModule(Module):
     def _item(task, health):
         try:
             frozen = json.loads(task.get("freeze_json") or "{}")
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             frozen = None
         readable = isinstance(frozen, dict) and bool(frozen)
         frozen = frozen if readable else {}
@@ -574,7 +574,10 @@ class FrozenModule(Module):
             return value if isinstance(value, list) else []
 
         failures = []
-        for entry in elements("failures"):
+        gates = task.get("failure_health_required")
+        entries = elements("failures")
+        classified = isinstance(gates, list) and len(gates) == len(entries)
+        for index, entry in enumerate(entries):
             if not isinstance(entry, dict):
                 continue
             agent = str(entry.get("agent") or "")
@@ -582,8 +585,10 @@ class FrozenModule(Module):
                 "agent": agent or "未知", "failureClass": str(entry.get("failure_class") or ""),
                 "error": short(entry.get("error"), 300),
                 "outputBudget": entry.get("output_limit_exhausted") is True,
-                # 这一侧现在有没有新鲜的合格探测；没有的话命令行会拒绝恢复
+                # 探测记录与本项是否要求探测分开显示，恢复时由核心重验。
                 "probe": health.get(agent) or "none",
+                **({"healthRequired": gates[index]}
+                   if classified and type(gates[index]) is bool else {}),
             })
         completed = [str(run.get("agent")) for run in elements("completed_runs")
                      if isinstance(run, dict) and run.get("agent")]

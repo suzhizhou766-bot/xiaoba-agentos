@@ -5,7 +5,7 @@
 `agentos_source_manifest_sha256`；每个已执行步骤的哈希必须等于
 `.runtime/release-steps.json` 里记录的哈希。
 
-历史 v1.6.30 → v1.6.31 走冻结声明；此版 v1.6.32 → v1.6.33 读活动候选声明。
+历史 v1.6.30 → v1.6.31 走冻结声明；此版 v1.6.33 → v1.6.34 读活动候选声明。
 两条线都以独立发布摘要为前驱，不从被测声明推导期望值。
 步骤哈希 2026-11-02 抄自 `.runtime/release-steps.json`。RECORDED_STEPS 四步逐字节不变，篡改拒绝断言不变。
 测试现场全部建在临时目录里，不读写线上。
@@ -35,7 +35,8 @@ RECORDED_STEPS = {
 
 FROZEN_LINEAGE = ('v1.6.30', HISTORICAL_V1630_SOURCE_MANIFEST_SHA256, 'v1.6.31')
 LIVE_V1632_SOURCE_MANIFEST_SHA256 = '677a7b43df6f586a6421e04db76bbec5f195a49f656876fe378be8017c9baa3a'
-CANDIDATE_LINEAGE = ('v1.6.32', LIVE_V1632_SOURCE_MANIFEST_SHA256, 'v1.6.33')
+LIVE_V1633_SOURCE_MANIFEST_SHA256 = '0aaed7fcae86e6709eabdbd1edda364dcad690371af05650738230b7793b1a05'
+CANDIDATE_LINEAGE = ('v1.6.33', LIVE_V1633_SOURCE_MANIFEST_SHA256, 'v1.6.34')
 
 
 class DeploymentPredecessorBindingTest(unittest.TestCase):
@@ -112,9 +113,9 @@ class DeploymentPredecessorBindingTest(unittest.TestCase):
     def test_repository_declaration_binds_the_live_release_and_keeps_executed_steps(self):
         self.assert_binds_lineage(self.declaration(), CANDIDATE_LINEAGE)
 
-    def test_v1633_cannot_reuse_older_declaration_or_skip_any_predecessor(self):
+    def test_v1634_cannot_reuse_older_declaration_or_skip_any_predecessor(self):
         old, new = self.scene(self.declaration(), CANDIDATE_LINEAGE)
-        for stale in (LIVE_V1631_SOURCE_MANIFEST_SHA256, HISTORICAL_V1630_SOURCE_MANIFEST_SHA256, STALE_V1629_SOURCE_MANIFEST_SHA256,
+        for stale in (LIVE_V1632_SOURCE_MANIFEST_SHA256, LIVE_V1631_SOURCE_MANIFEST_SHA256, HISTORICAL_V1630_SOURCE_MANIFEST_SHA256, STALE_V1629_SOURCE_MANIFEST_SHA256,
                       STALE_V1628_SOURCE_MANIFEST_SHA256, STALE_V1626_SOURCE_MANIFEST_SHA256):
             with self.subTest(stale=stale):
                 declaration = self.frozen_declaration()
@@ -155,7 +156,7 @@ class DeploymentPredecessorBindingTest(unittest.TestCase):
 
     def test_this_release_adds_no_step(self):
         self.assertEqual(sorted(RECORDED_STEPS), sorted(step['id'] for step in self.declaration()['steps']),
-                         'v1.6.33 不新增编号步骤：声明里的步骤必须正好是线上已执行的那四个')
+                         'v1.6.34 不新增编号步骤：声明里的步骤必须正好是线上已执行的那四个')
 
 
 if __name__ == '__main__':

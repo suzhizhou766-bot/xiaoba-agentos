@@ -8,7 +8,7 @@ let snapshot;
 let pendingRequest;
 // 页面每 5 秒重画一次，发送文本和粘贴框的内容要留在重画之外，否则原文会丢。
 const manualSendTexts=new Map(),manualPasteDrafts=new Map();
-const labels = {waiting_receipts:'等待独立回执',pending_center:'材料齐备 · 等待裁决中心确认',submitted:'裁决材料中心已接收 · 待用户裁决',stale:'原卡或初审版本已变化',invalidated:'操作者已标记证据失效'};
+const labels = {binding_unavailable:'材料暂不可读 · 已暂停核验',waiting_receipts:'等待独立回执',pending_center:'材料齐备 · 等待裁决中心确认',submitted:'裁决材料中心已接收 · 待用户裁决',stale:'原卡或初审版本已变化',invalidated:'操作者已标记证据失效'};
 function el(tag, value, parent) {const node=document.createElement(tag);if(value!==undefined)node.textContent=value;if(parent)parent.append(node);return node;}
 function note(error) {$('message').textContent=error ? String(error.message||error) : '';}
 async function api(path, data) {const response=await fetch('/api/open-review/'+path,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Xiaoba-Token':token},body:JSON.stringify(data)});const result=await response.json().catch(()=>({}));if(response.status===403&&(!result.error||result.error==='请从本机监看页面确认提交'||result.error.includes('Command+R')||result.error.includes('过期')||result.error.includes('重启')))throw Error(TOKEN_EXPIRED_HINT);if(!response.ok||!result.ok)throw Error(result.error||'请求失败');return result;}
@@ -28,9 +28,17 @@ function render(state) {
   let target=null;
   for(const request of requests){const box=el('section',undefined,requestList);el('h3',labels[request.state]||request.state,box);el('small',request.id+' · 计划版本 '+request.revision,box);el('p','原经验卡 '+request.candidate_id,box);
     if(requestedId!==null)target=box;
-    const a=el('a','打开原卡人工裁决',box);a.href='/?candidate='+encodeURIComponent(request.candidate_id)+'#review';
+    const paused=request.state==='binding_unavailable';
+    const readOnly=paused || ['stale','invalidated','value_discarded'].includes(request.state);
+    if(readOnly){
+      el('p',paused?'原材料暂时无法读取，请检查文件可用性。恢复后将重新核验。':'本轮审查已失效或结束，仅供核对历史。',box);
+    }else{
+      const a=el('a','打开原卡人工裁决',box);a.href='/?candidate='+encodeURIComponent(request.candidate_id)+'#review';
+    }
     const grid=el('div',undefined,box);grid.className='grid';
-    for(const assignment of request.assignments){const area=el('details',undefined,grid);area.open=Boolean(assignment.active);const card=assignment.card;const latest=request.receipts.filter(r=>r.assignment_id===assignment.id).at(-1);el('summary',(assignment.role==='dsh'?'审查节点 1':'审查节点 2')+' · '+card.reviewer_id+(assignment.active?'':' · 已替换'),area);const status=!assignment.active?'已替换，保留旧来源和历史':assignment.running?'后台实际执行中':latest?.status==='valid'?'审查已完成 · '+latest.data.verdict:latest?.status==='identity_pending'?'已收到回执 · 来源待核对':latest?.status==='invalid'?'回执退回 · '+latest.reason:assignment.manual&&assignment.manual.status?assignment.manual.status:card.channel==='external_handoff'?'外部交接，等待回执':'后台接入任务卡，等待执行';el('p',status,area);el('small','实际来源 '+card.source_ref,area);action(area,'导出身份任务卡',()=>download('review-card-'+assignment.id+'.json',card));action(area,'导出回执模板',()=>download('receipt-'+assignment.id+'.json',template(card)));
+    for(const assignment of request.assignments){const area=el('details',undefined,grid);area.open=Boolean(assignment.active);const card=assignment.card;const latest=request.receipts.filter(r=>r.assignment_id===assignment.id).at(-1);el('summary',(assignment.role==='dsh'?'审查节点 1':'审查节点 2')+' · '+card.reviewer_id+(assignment.active?'':' · 已替换'),area);const status=!assignment.active?'已替换，保留旧来源和历史':assignment.running?'后台实际执行中':latest?.status==='valid'?'审查已完成 · '+latest.data.verdict:latest?.status==='identity_pending'?'已收到回执 · 来源待核对':latest?.status==='invalid'?'回执退回 · '+latest.reason:assignment.manual&&assignment.manual.status?assignment.manual.status:card.channel==='external_handoff'?'外部交接，等待回执':'后台接入任务卡，等待执行';el('p',readOnly?'只读记录':status,area);el('small','实际来源 '+card.source_ref,area);
+      if(readOnly)continue;
+      action(area,'导出身份任务卡',()=>download('review-card-'+assignment.id+'.json',card));action(area,'导出回执模板',()=>download('receipt-'+assignment.id+'.json',template(card)));
       if(assignment.active&&assignment.manual){const m=assignment.manual;const panel=el('div',undefined,area);panel.className='manual-channel';
         el('strong','人工介入通道 · '+(m.interface==='web'?'网页节点':'桌面节点')+(m.status?' · '+m.status:''),panel);
         el('p','已打开的旧会话带旧上下文，做独立审查要开新会话。',panel);
@@ -51,7 +59,7 @@ function render(state) {
       if(assignment.active&&card.channel==='backend_adapter')action(area,'调用已登记后台',()=>api('run',{assignment_id:assignment.id}));
       if(assignment.active&&assignment.role==='peer')action(area,'更换审查节点 2',async()=>{const source=prompt('已登记的新审查者身份 ID');if(!source)return;const reason=prompt('替换原因（旧历史将保留）');if(!reason)return;await api('replace',{request_id:request.id,source_id:source,reason});});
     }
-    for(const receipt of request.receipts){const block=el('div',undefined,box);block.className='receipt';el('strong',receipt.data.reviewer_id+' · '+receipt.data.verdict+' · '+receipt.status,block);el('p',receipt.reason||receipt.attestation||'身份待核对；尚未计入双审材料',block);const detail=el('details',undefined,block);el('summary','原始回执与评分',detail);el('pre',JSON.stringify(receipt.data,null,2),detail);if(receipt.status==='identity_pending')action(block,'核对实际来源与交接依据',async()=>{const note=prompt('记录你已核对的来源或交接依据（不是模型自报身份）');if(note)await api('attest',{receipt_id:receipt.id,expected_digest:receipt.digest,note});});}
+    for(const receipt of request.receipts){const block=el('div',undefined,box);block.className='receipt';el('strong',receipt.data.reviewer_id+' · '+receipt.data.verdict+' · '+receipt.status,block);el('p',receipt.reason||receipt.attestation||'身份待核对；尚未计入双审材料',block);const detail=el('details',undefined,block);el('summary','原始回执与评分',detail);el('pre',JSON.stringify(receipt.data,null,2),detail);if(!readOnly&&receipt.status==='identity_pending')action(block,'核对实际来源与交接依据',async()=>{const note=prompt('记录你已核对的来源或交接依据（不是模型自报身份）');if(note)await api('attest',{receipt_id:receipt.id,expected_digest:receipt.digest,note});});}
     const timeline=el('details',undefined,box);el('summary','完整时间线与投递状态',timeline);el('pre',JSON.stringify({history:request.history,deliveries:request.deliveries},null,2),timeline);
   }
   if(!requests.length){
@@ -61,7 +69,7 @@ function render(state) {
   if(requestedId!==null)el('a','查看全部审查请求',requestList).href='/open-review';
   $('decisions').replaceChildren();
   const packets=requestedId===null?state.decision_packets:state.decision_packets.filter(packet=>packet.request_id===requestedId);
-  for(const packet of packets){const box=el('details',undefined,$('decisions'));const data=packet.data;el('summary',(packet.current?'当前待用户裁决':'历史材料，已失效或被替代')+' · '+data.subject.candidate_id+' · '+data.reviews.map(r=>r.receipt.verdict).join(' / '),box);el('p',data.all_pass?'两方均 PASS；仍需现行验证与用户终审':'存在 FAIL 或资料不足；不能标记为验证通过',box);el('pre',JSON.stringify(data,null,2),box);}
+  for(const packet of packets){const box=el('details',undefined,$('decisions'));const data=packet.data;el('summary',(packet.binding_unavailable?'暂不可核验':packet.current?'当前待用户裁决':'历史材料，已失效或被替代')+' · '+data.subject.candidate_id+' · '+data.reviews.map(r=>r.receipt.verdict).join(' / '),box);el('p',data.all_pass?'两方均 PASS；仍需现行验证与用户终审':'存在 FAIL 或资料不足；不能标记为验证通过',box);el('pre',JSON.stringify(data,null,2),box);}
   if(!packets.length)el('p','尚未收到齐备的双审材料。',$('decisions'));
   if(target&&!scrolledToRequest){
     target.scrollIntoView({block:'start'});

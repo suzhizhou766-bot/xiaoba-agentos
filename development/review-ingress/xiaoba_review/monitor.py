@@ -287,7 +287,8 @@ class OpenReviewModule(Module):
         dispatch = dict(item.get('dispatch') or {'status': 'not_started', 'request_id': None, 'reason': ''})
         if dispatch.get('reason'):
             dispatch['reason'] = sanitize_diagnostic_text(str(dispatch['reason']))[:300]
-        if queue_status == 'blocked_event' or not item.get('task_id') or not item.get('candidate_sha256'):
+        if (queue_status == 'blocked_event' or dispatch.get('block_code') == 'binding_invalidated'
+                or not item.get('task_id') or not item.get('candidate_sha256')):
             allowed_actions = []
         elif dispatch.get('status') == 'needs_info':
             allowed_actions = ['view_review'] if dispatch.get('request_id') else []
@@ -305,11 +306,14 @@ class OpenReviewModule(Module):
 
     def value_review_queue(self, req):
         try:
-            items = self.store.native.value_review_queue()
-            return 200, {
-                'ok': True,
-                'items': [self._project_value_queue_item(item) for item in items],
-            }
+            from xiaoba_agentos.value_queue import dispatch_in_progress, value_dispatch_request_id
+            items = [self._project_value_queue_item(row) for row in self.store.native.value_review_queue()]
+            for item in items:
+                if 'dispatch' in item['allowed_actions']:
+                    rid = value_dispatch_request_id(item['task_id'], item['candidate_sha256'])
+                    if dispatch_in_progress(self.store.native, rid):
+                        item.update(in_progress=True, allowed_actions=[])
+            return 200, {'ok': True, 'items': items}
         except Exception as exc:
             return 503, {'ok': False, 'error': str(exc)}
 
@@ -320,14 +324,14 @@ class OpenReviewModule(Module):
                 or not isinstance(data.get('candidate_sha256'), str)):
             return 400, {'ok': False, 'error': '需要候选 task_id 和当前正文哈希'}
 
+        from .store import BindingUnavailable
+        from xiaoba_agentos.value_queue import value_dispatch_guard, value_dispatch_request_id
+        candidate_id = data['candidate_id']
+        candidate_sha256 = data['candidate_sha256']
+        request_id = value_dispatch_request_id(candidate_id, candidate_sha256)
+
         def action():
             from xiaoba_agentos.recovery import sanitize_diagnostic_text
-            candidate_id = data['candidate_id']
-            candidate_sha256 = data['candidate_sha256']
-            request_id = str(uuid.uuid5(
-                uuid.NAMESPACE_URL,
-                'xiaoba:value-review:' + candidate_id + ':' + candidate_sha256,
-            ))
             items = self.store.native.value_review_queue()
             item = next((row for row in items if row['task_id'] == candidate_id
                          and row['candidate_sha256'] == candidate_sha256), None)
@@ -336,8 +340,27 @@ class OpenReviewModule(Module):
             if item.get('queue_status') == 'blocked_event':
                 reason = sanitize_diagnostic_text(str(item.get('queue_error') or '待评分事件异常，需人工核对'))[:300]
                 return {'route': 'blocked_event', 'request_id': None, 'reason': reason}
+            if item['dispatch'].get('block_code') == 'binding_invalidated':
+                return {'route': 'blocked', 'request_id': request_id, 'state': 'stale',
+                        'reason': item['dispatch']['reason']}
             if item['dispatch']['status'] == 'needs_info':
                 return {'route': 'needs_info', 'request_id': request_id, 'reason': item['dispatch']['reason']}
+            # Consult the durable assignment before announcing another attempt.
+            # Leave dead owners to the existing crash-recovery path below.
+            with self.store.native.read_only() as db:
+                db.execute('BEGIN')
+                claims = db.execute(
+                    'SELECT id, running FROM ri_assignments WHERE request_id=? AND active=1 AND running IS NOT NULL',
+                    (request_id,),
+                ).fetchall()
+                for claim in claims:
+                    from .store import _is_pid_alive
+                    _, start = self.store.latest_backend_start_tx(db, claim['id'])
+                    pid = (start or {}).get('pid')
+                    if (start and start.get('attempt') == claim['running'] and type(pid) is int
+                            and pid > 0 and _is_pid_alive(pid)):
+                        return {'route': 'in_progress', 'request_id': request_id,
+                                'reason': '本次评分正在处理，请等待结果。'}
             self.store.record_value_dispatch(
                 candidate_id, candidate_sha256, request_id, 'started',
             )
@@ -371,6 +394,14 @@ class OpenReviewModule(Module):
                         dsh_channel='backend_adapter', peer_channel='backend_adapter',
                         review_type='new_experience', value_review=True,
                     )
+                if request.get('state') == 'stale':
+                    return {'route': 'blocked', 'request_id': request_id, 'state': 'stale',
+                            'reason': '原审查请求已失效，请人工核对材料与初审版本，勿重复派发旧卡。'}
+                if request.get('state') == 'binding_unavailable':
+                    reason = '暂时无法读取原材料，请核实文件可用性后重试。'
+                    self.store.record_value_dispatch(candidate_id, candidate_sha256, request_id, 'blocked', reason)
+                    return {'route': 'blocked', 'request_id': request_id, 'reason': reason,
+                            'state': 'binding_unavailable'}
                 receipts = request['receipts']
                 for assignment in request['assignments']:
                     if not assignment['active']:
@@ -385,6 +416,9 @@ class OpenReviewModule(Module):
                 self.store.recover_pending_references()
                 pending = next((row for row in self.store.native.value_review_queue()
                                 if row['task_id'] == candidate_id and row['candidate_sha256'] == candidate_sha256), None)
+                if pending and pending['dispatch'].get('block_code') == 'binding_invalidated':
+                    return {'route': 'blocked', 'request_id': request_id, 'reason': pending['dispatch']['reason'],
+                            'state': 'stale'}
                 if pending and pending['dispatch']['status'] == 'needs_info':
                     return {'route': 'needs_info', 'request_id': request_id, 'reason': pending['dispatch']['reason']}
                 if pending:
@@ -395,6 +429,10 @@ class OpenReviewModule(Module):
                     return {'route': 'waiting_receipts', 'request_id': request_id, 'reason': reason,
                             'state': request['state']}
                 return {'route': 'completed', 'request_id': request_id, 'state': request['state']}
+            except BindingUnavailable as exc:
+                self.store.record_value_dispatch(candidate_id, candidate_sha256, request_id, 'blocked', str(exc))
+                return {'route': 'blocked', 'request_id': request_id, 'state': 'binding_unavailable',
+                        'reason': str(exc)}
             except Exception as exc:
                 try:
                     self.store.record_value_dispatch(
@@ -404,7 +442,11 @@ class OpenReviewModule(Module):
                     pass
                 return {'route': 'failed', 'request_id': request_id, 'reason': str(exc)[:512]}
 
-        return self.perform(action)
+        with value_dispatch_guard(self.store.native, request_id) as admitted:
+            if not admitted:
+                return 200, {'ok': True, 'result': {'route': 'in_progress', 'request_id': request_id,
+                                                   'reason': '本次评分正在处理，请等待结果。'}}
+            return self.perform(action)
 
     def receive(self, req):
         return self.perform(lambda: self.store.receive(req.json()))
@@ -469,7 +511,7 @@ class OpenReviewModule(Module):
                     self.ctx.log(self.id, '用户在场回执收取待重试', level='warning')
                 try:
                     # Revalidate against the original card before every delivery.
-                    self.store.state()
+                    self.store.reconcile_for_delivery()
                     self.store.deliver(self.inbox)
                     # 卡 75C-r2：后台空闲循环有界重放待登记（每批至多 50，不含死信）。
                     self.store.recover_pending_references()

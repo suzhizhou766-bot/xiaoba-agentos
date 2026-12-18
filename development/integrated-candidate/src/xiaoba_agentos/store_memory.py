@@ -130,8 +130,8 @@ class MemoryStoreMixin:
     def value_review_queue(self) -> List[Dict[str, Any]]:
         from .value_queue import pending_items
         with self.read_only() as conn:
-            if not self.verify_event_chain_tx(conn)["ok"]:
-                raise ValueError("审计事件链损坏，待评分队列不可用")
+            # pending_items owns the chain check. Pin its subsequent reads to that snapshot.
+            conn.execute("BEGIN")
             return pending_items(conn)
 
     def record_value_review_dispatch(

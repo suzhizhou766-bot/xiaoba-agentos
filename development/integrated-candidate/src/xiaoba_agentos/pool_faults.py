@@ -139,6 +139,13 @@ def is_task_scope_failure(code: object) -> bool:
     return isinstance(code, str) and code in TASK_SCOPE_FAILURES
 
 
+def recovery_needs_health(failure):
+    """Only an unambiguously task-scoped failure is exempt from this gate."""
+    return not (isinstance(failure, dict)
+                and is_task_scope_failure(failure.get('failure_class'))
+                and failure.get('external', False) is False)
+
+
 def cooldown(db, node_id, now=None):
     """Read the last three consecutive failures since a verified node test or success.
 

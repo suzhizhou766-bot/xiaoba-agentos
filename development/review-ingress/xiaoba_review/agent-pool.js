@@ -94,7 +94,12 @@
     el('p',node.backend_available?'已接入本机调用器，按节点填写的入口与模型配置派发任务。':'主入口按任务卡中的入口和模型调用；本服务未接入此节点的自动调用器。',root).className='ap-note';
     if(node.execution_mode==='native_interactive_serial')el('p','同一交互会话逐条执行任务卡，过程与回执写入当日Markdown；终端只供查看进度。',root).className='ap-note';
     const readiness=node.readiness||{},labels={cooldown:'连续失败冷却中，重测通过可解除。冻结任务须单独恢复',disabled:'已关闭',removed:'已移除',missing_configuration:'资料待补齐',adapter_required:'调用器待接入',entry_changed_or_unavailable:'入口待核对',entry_unavailable:'入口不存在或不可执行',test_required:'尚未通过当前配置的测试',test_evidence_invalid:'测试证据无效',native_confirmation_required:'等待你确认AGY原生工作区',testing:'正在测试',tested:'测试通过，可直接运行',engine_retired:'内置引擎已退役，请改成 WorkBuddy CLI（CodeBuddy）'};
-    el('p','运行资格：'+(labels[readiness.reason]||'待测试'),root).className='ap-note';
+    const retestHint = readiness.reason === 'test_required' && ({
+      login_check_required: '上次测试报告登录问题。请本人先在对应客户端核实，再决定是否重新测试，可能消耗额度。',
+      runner_changed: '执行器与上次测试不一致，旧结果已失效。请重新测试运行，可能消耗模型额度。',
+      spec_changed: '节点调用设置已变化，旧结果已失效。请重新测试运行，可能消耗模型额度。'
+    })[readiness.retest_reason];
+    el('p','运行资格：'+(retestHint||labels[readiness.reason]||'待测试'),root).className='ap-note';
     if(node.test?.test_id)el('p','最近测试：'+node.test.test_id+' · '+node.test.status,root).className='ap-note';
     if(node.agent_type==='workbuddy')el('p','内置 WorkBuddy 引擎已退役：测试运行和派活都会被拒绝；请把这个节点的类型改成 WorkBuddy CLI（CodeBuddy），入口填 codebuddy 的路径，再测试运行。',root).className='ap-note';
     if(node.entry_warning)el('p',node.entry_warning,root).className='ap-note';

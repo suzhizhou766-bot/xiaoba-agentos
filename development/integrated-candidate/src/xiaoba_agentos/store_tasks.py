@@ -1011,15 +1011,14 @@ class TaskStoreMixin:
             frozen_at = float(task["updated_at"])
             retested = {str(name) for name, at in (retested_nodes or {}).items()
                         if float(at) >= max(frozen_at, cutoff)}
-            from .pool_faults import is_task_scope_failure
+            from .pool_faults import recovery_needs_health
             # Evaluate every failure, not the aggregate freeze reason. A
             # task-level block is not node health evidence, but a separate
             # provider fault (even at the same seat) keeps its original gate.
             # Unknown and contradictory legacy records stay conservative.
             health_required = {
                 str(item["agent"]) for item in frozen_failures if item.get("agent")
-                and not (is_task_scope_failure(item.get("failure_class"))
-                         and item.get("external", False) is False)
+                and recovery_needs_health(item)
             }
             # Allow a healthy third-node substitute to cover a still-unhealthy
             # failed seat; do not require the original failed node itself to heal.
@@ -1238,7 +1237,17 @@ class TaskStoreMixin:
         more = len(rows) > limit
         rows = rows[:limit]
         next_cursor = _frozen_page_cursor(rows[-1]["created_at"], rows[-1]["id"]) if more else None
-        return {"tasks": [dict(row) for row in rows], "total": total, "next_cursor": next_cursor,
+        from .pool_faults import recovery_needs_health
+        tasks = [dict(row) for row in rows]
+        for task in tasks:
+            try:
+                record = json.loads(task.get("freeze_json") or "{}")
+            except (TypeError, ValueError, RecursionError):
+                continue
+            failures = record.get("failures") if isinstance(record, dict) else None
+            if isinstance(failures, list):
+                task["failure_health_required"] = [recovery_needs_health(f) for f in failures]
+        return {"tasks": tasks, "total": total, "next_cursor": next_cursor,
                 "complete": len(rows) == total}
 
     def task_runs(self, task_id: str) -> List[Dict[str, Any]]:

@@ -26,8 +26,8 @@
       "asset": "monitor_review.py",
       "base": "assistant",
       "relative": "工具/小八监看/monitor_core/modules/review.py",
-      "before_sha256": "07d4e48f33d22b584d46eeb74d63b29574e1fedeb70291ec71201399b820f622",
-      "after_sha256": "e4994ea6c9cf2b12276b1454e6544447366a4476d108e1fe9594876388720d65"
+      "before_sha256": "e4994ea6c9cf2b12276b1454e6544447366a4476d108e1fe9594876388720d65",
+      "after_sha256": "6819a339d8450f6f11965b7df2c9af415a5d4c5229180b8475674bcce0d7e7fa"
     },
     {
       "asset": "monitor_review_backend.py",
@@ -68,14 +68,14 @@
       "asset": "server.py",
       "base": "project",
       "relative": "integrations/review-center/server.py",
-      "before_sha256": "bf15085e32e589424b155833b9683b9a2f879a9c8bb1192155e36c3156976946",
+      "before_sha256": "8f08814fd1ec5441e778e785d8124359c7be981513f45f902de55337c6cc04fe",
       "after_sha256": "8f08814fd1ec5441e778e785d8124359c7be981513f45f902de55337c6cc04fe"
     },
     {
       "asset": "xiaoba-monitor.html",
       "base": "assistant",
       "relative": "工具/小八监看/xiaoba-monitor.html",
-      "before_sha256": "3b13f025d2587ef8f50e20427cbd0b3068acefbca5d0f8b7fdcac59d3d851f50",
+      "before_sha256": "8f0f04a12bd9db22d877a2106d16b652543f2a1218f820269b9055ba15fcfbbd",
       "after_sha256": "8f0f04a12bd9db22d877a2106d16b652543f2a1218f820269b9055ba15fcfbbd"
     },
     {
@@ -89,8 +89,8 @@
       "asset": "monitor-review-center.js",
       "base": "assistant",
       "relative": "工具/小八监看/monitor-review-center.js",
-      "before_sha256": "36e9a43fb4db548262f4072aa39c9a741e57b91e883a0e2f6db68ac330e70711",
-      "after_sha256": "1b1c67d254d5220756403d84c360b9f07505f85846d2e026969d6c81927c9e6b"
+      "before_sha256": "1b1c67d254d5220756403d84c360b9f07505f85846d2e026969d6c81927c9e6b",
+      "after_sha256": "34a24666f999a6f835164dd0a7b5ee4b12939d84cd6be85b414f4d54bd1903b2"
     },
     {
       "asset": "monitor_taskcards.py",
@@ -117,7 +117,7 @@
       "asset": "xiaoba_monitor.py",
       "base": "assistant",
       "relative": "工具/小八监看/xiaoba_monitor.py",
-      "before_sha256": "826416501cdd99e98f4a863eefded3ed9f6556e2fb2e0371e1a799c77ff4314c",
+      "before_sha256": "f184fcd24bdfd09332d9c6a839f7b951d30e4bbc3b3f1756d62dc7efee1ca3ae",
       "after_sha256": "f184fcd24bdfd09332d9c6a839f7b951d30e4bbc3b3f1756d62dc7efee1ca3ae"
     },
     {

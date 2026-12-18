@@ -4,6 +4,28 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
+class _WorkerReports:
+    """Log changes at inspection time without confusing a cheap poll with a zero."""
+    def __init__(self):
+        self.last_status = None
+        self.last_roster = None
+
+    def due(self, result, poll_index, heartbeat):
+        key = result.get("status"), result.get("error")
+        roster = result.get("review_nodes")
+        changed = False
+        if isinstance(roster, dict):
+            summary = (roster.get("pool_ready_node_count"), roster.get("selected_pool_vote_count"),
+                       roster.get("route"), roster.get("shortage"),
+                       tuple(node.get("node_id") for node in roster.get("pool_ready_nodes") or ()
+                             if isinstance(node, dict)))
+            changed = summary != self.last_roster
+            self.last_roster = summary
+        emit = changed or key != self.last_status or poll_index % heartbeat == 0
+        self.last_status = key
+        return emit
+
+
 def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -> Optional[int]:
     # Bind live attributes from xiaoba_agentos.cli so test monkeypatches apply verbatim.
     Any = cli.Any
@@ -202,7 +224,7 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
         signal.signal(signal.SIGINT, stop)
         idle_polls = 0
         total_polls = 0
-        last_report_key = None
+        reports = _WorkerReports()
         while not stopping:
             orch = None
             try:
@@ -249,13 +271,16 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
                         result["lease_release_skipped"] = "no_claimed_task"
                 except Exception as release_exc:  # noqa: BLE001
                     result["lease_release_error"] = type(release_exc).__name__
-            total_polls += 1
-            report_key = (result.get("status"), result.get("error"))
             heartbeat = max(1, int(config.worker.get("log_heartbeat_polls", 60)))
+            report_due = reports.due(result, total_polls, heartbeat)
+            total_polls += 1
             quiet_statuses = ("idle", "blocked_configuration", "degraded_health", "worker_error", "awaiting_host", "ask_user", "blocked_review_nodes")
-            if result["status"] not in quiet_statuses or report_key != last_report_key or total_polls % heartbeat == 0:
+            if result["status"] not in quiet_statuses or report_due:
+                if isinstance(result.get("review_nodes"), dict):
+                    result = {**result, "review_nodes_checked": True, "review_nodes_reported_at": time.time()}
+                elif result["status"] == "idle":
+                    result = {**result, "review_nodes_checked": False}
                 print(json.dumps(result, ensure_ascii=False), flush=True)
-                last_report_key = report_key
             if result["status"] in quiet_statuses:
                 idle_polls += 1
                 if args.max_idle_polls and idle_polls >= args.max_idle_polls:

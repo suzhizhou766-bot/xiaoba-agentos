@@ -15,6 +15,7 @@ import os
 import re
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -145,6 +146,14 @@ def parse_manual_receipt(text, assignment_id, card):
     if missing:
         raise ValueError('回执缺项：' + '、'.join(missing) + '。原文保留在粘贴框中，未写入任何任务卡')
     return semantic
+
+
+class ReviewSourceConflict(ValueError):
+    """Do not deliver this pair or suppress unrelated pending deliveries."""
+
+
+class BindingUnavailable(ValueError):
+    """No conclusion about a binding can be drawn from a failed read."""
 
 
 class Conflict(ValueError):
@@ -635,7 +644,9 @@ class ReviewStore:
             resolved.relative_to(self.outbox_root)
         except ValueError as exc:
             raise ValueError('待评分候选必须位于受控 outbox 内') from exc
-        if not resolved.is_file() or resolved.stat().st_size > 1024 * 1024:
+        # is_file() can collapse a temporary stat error into a permanent rejection.
+        info = resolved.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
             raise ValueError('待评分候选不是有效文件或超过大小限制')
         body = resolved.read_bytes()
         if len(body) > 1024 * 1024:
@@ -812,7 +823,12 @@ class ReviewStore:
             duplicate_of = duplicate_reference(duplicate_of)
         request_id = request_id or identifier()
         with self.transaction() as db:
-            subject = self.subject(db, candidate_id)
+            try:
+                subject = self.subject(db, candidate_id)
+            except OSError:
+                if not value_review:
+                    raise
+                raise BindingUnavailable('原材料暂不可读。请检查原件路径和权限，核实后再重试。') from None
             if type(value_review) is not bool:
                 raise ValueError('value_review 必须是专用派工标记')
             pending_value = self._pending_value_item(db, candidate_id)
@@ -905,23 +921,41 @@ class ReviewStore:
                 self.event(db,request_id,'created',{'host':context['host']['id'],'label':selection.get('label')})
         return self.get(request_id)
 
+    @staticmethod
+    def _binding_invalidated(db, request):
+        # An earlier build could change stale back to waiting/pending when
+        # identical bytes reappeared. The event still identifies the old card.
+        if request['state'] == 'stale':
+            return True
+        return db.execute(
+            "SELECT 1 FROM events WHERE task_id=? AND event_type='open_review.binding_invalidated' "
+            "AND json_extract(payload_json,'$.request_id')=? LIMIT 1",
+            (request['candidate_id'], request['id']),
+        ).fetchone() is not None
+
     def fresh(self, db, request):
+        if request['state'] == 'value_discarded' or self._binding_invalidated(db, request):
+            return False
         common = json.loads(request['common'])
         try:
             current = self.subject(db, request['candidate_id'])
-        except (ValueError, OSError):
+            if common.get('validation_binding'):
+                from xiaoba_agentos.validation_evidence import binding
+                record = db.execute("SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round DESC LIMIT 1", (request['candidate_id'],)).fetchone()
+                if not record or binding(dict(record)) != common['validation_binding']:
+                    return False
+        except OSError:
+            # No stale event on an inconclusive read. Abort mutations, including
+            # receipt imports, until the original file can be verified again.
+            raise BindingUnavailable('暂时无法读取原材料，已暂停此项。请核对文件可用性后重试。') from None
+        except ValueError:
             return False
-        if common.get('validation_binding'):
-            from xiaoba_agentos.validation_evidence import binding
-            record = db.execute("SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round DESC LIMIT 1", (request['candidate_id'],)).fetchone()
-            if not record or binding(dict(record)) != common['validation_binding']:
-                return False
         return all(current[key] == common[key] for key in ('candidate_sha256', 'delivery_review', 'body'))
 
     def refresh(self, db, request):
         if request['state']=='value_discarded':return False
         if not self.fresh(db, request):
-            if request['state'] != 'stale':
+            if not self._binding_invalidated(db, request):
                 self.event(db, request['id'], 'binding_invalidated', {'reason': '原卡内容、状态或初审版本变化'})
             db.execute("UPDATE ri_requests SET state='stale' WHERE id=?", (request['id'],))
             db.execute('UPDATE ri_inbox SET current=0 WHERE request_id=?', (request['id'],))
@@ -1228,26 +1262,22 @@ class ReviewStore:
                 task_id, candidate_sha256, request_id, status, reason, conn=db,
             )
 
-    def prepare(self, db, request):
-        if not self.refresh(db, request):
-            return
+    def _receipt_packet(self, db, request):
+        """Rebuild the same current packet for reconciliation and for delivery."""
         assignments = db.execute('SELECT * FROM ri_assignments WHERE request_id=? AND active=1 ORDER BY role', (request['id'],)).fetchall()
         receipts = []
         for assignment in assignments:
             # The newest receipt supersedes prior success, including invalid/incomplete imports.
             receipt = db.execute('SELECT * FROM ri_receipts WHERE assignment_id=? ORDER BY rowid DESC LIMIT 1', (assignment['id'],)).fetchone()
             if not receipt or receipt['status'] != 'valid':
-                db.execute('UPDATE ri_inbox SET current=0 WHERE request_id=?', (request['id'],))
-                db.execute("UPDATE ri_outbox SET status='superseded' WHERE request_id=?", (request['id'],))
-                db.execute("UPDATE ri_requests SET state='waiting_receipts' WHERE id=?", (request['id'],))
-                return
+                return 'waiting_receipts', None
             receipts.append({'receipt': json.loads(receipt['data']), 'digest': receipt['digest'],
                              'identity_basis': receipt['attestation']})
         if len(assignments) != 2 or {a['role'] for a in assignments} != {'dsh', 'peer'}:
-            return
+            return 'invalid_roles', None
         from .agent_pool import independence
         if len({independence(self.source(db, a['source_id'])) for a in assignments}) != 2:
-            raise ValueError('实际来源不独立')
+            raise ReviewSourceConflict('实际来源不独立')
         prior_failures = [json.loads(r['data']) for r in db.execute(
             "SELECT data FROM ri_receipts WHERE request_id=? AND status='valid' ORDER BY rowid", (request['id'],))
             if json.loads(r['data']).get('verdict') == 'FAIL']
@@ -1264,6 +1294,21 @@ class ReviewStore:
                   for r in receipts if 'score' in r['receipt'] and r['receipt']['score'] is not None}
         if scores:
             packet['scores'] = scores
+        return 'ready', packet
+
+    def prepare(self, db, request):
+        if not self.refresh(db, request):
+            return
+        phase, packet = self._receipt_packet(db, request)
+        if phase == 'waiting_receipts':
+            db.execute('UPDATE ri_inbox SET current=0 WHERE request_id=?', (request['id'],))
+            db.execute("UPDATE ri_outbox SET status='superseded' WHERE request_id=?", (request['id'],))
+            db.execute("UPDATE ri_requests SET state='waiting_receipts' WHERE id=?", (request['id'],))
+            return
+        if packet is None:
+            return
+        receipts = packet['reviews']
+        needs_info = packet['needs_info']
         # NEEDS_INFO is a formed business packet (like FAIL): deliver via
         # pending_center/submitted. Never park in waiting_receipts so get()/prepare
         # cannot flip the pause class to external_receipt. Skip value discard.
@@ -1343,22 +1388,116 @@ class ReviewStore:
         return self.replace_reviewer(request_id, source_id, reason, role='peer', channel=channel)
 
 
+    def _ack_matches(self, db, request, awaiting):
+        """Only skip an exact, still valid acknowledgment. Unknown formats fall back."""
+        rid = request['id']
+        _, packet = self._receipt_packet(db, request)
+        if packet is None:
+            return False
+        subject = packet['subject']
+        if not packet['needs_info'] and subject.get('review_type') == 'new_experience':
+            cid = request['candidate_id']
+            if subject.get('value_review') != {'version': 1} or cid in awaiting:
+                return False
+            assessment = self._stored_value_assessment(db, cid, subject['candidate_sha256'])
+            if (not assessment or assessment.get('version') != 2 or assessment.get('decision') == 'discard'
+                    or assessment.get('review_request_id') != rid):
+                return False
+            if not db.execute(
+                "SELECT 1 FROM memory_candidates WHERE task_id=? AND evidence_sha256=? "
+                "AND status IN ('pending_delivery_review','revision_requested')",
+                (cid, subject['candidate_sha256']),
+            ).fetchone():
+                return False
+            packet['value_assessment'] = assessment
+        checksum = digest(packet)
+        packet_id = rid + ':' + checksum
+        if db.execute(
+            "SELECT 1 FROM ri_outbox WHERE request_id=? AND id!=? AND status!='superseded' "
+            "UNION ALL SELECT 1 FROM ri_inbox WHERE request_id=? AND id!=? AND current=1 LIMIT 1",
+            (rid, packet_id, rid, packet_id),
+        ).fetchone():
+            return False
+        return db.execute(
+            "SELECT 1 FROM ri_inbox i JOIN ri_outbox o ON o.id=i.id AND o.request_id=i.request_id "
+            "WHERE i.request_id=? AND i.id=? AND i.current=1 AND o.status='acknowledged' "
+            "AND i.digest=? AND o.digest=i.digest AND i.data=? AND o.data=i.data",
+            (rid, packet_id, checksum, canonical(packet)),
+        ).fetchone() is not None
+
+    def reconcile_for_delivery(self):
+        """Keep delivery bindings current without constructing the interactive state view.
+
+        Only skip settled requests with an unchanged binding and consistent
+        packet state. No results are cached across polls. All mutation paths
+        still re-read the request and check the chain inside the write lock.
+        """
+        changed = []
+        with self.native.read_only() as db:
+            db.execute('BEGIN')
+            # pending_items checks the audit chain before reconstructing the queue.
+            # The same snapshot covers all settled pairs, including new deferrals.
+            from xiaoba_agentos.value_queue import pending_items
+            awaiting = {item['task_id'] for item in pending_items(db)
+                        if item.get('queue_status') == 'awaiting_value_review'}
+            for row in db.execute("SELECT * FROM ri_requests ORDER BY rowid DESC"):
+                if row['state'] == 'value_discarded':
+                    continue
+                if row['state'] == 'stale':
+                    if not db.execute(
+                        "SELECT 1 FROM ri_inbox WHERE request_id=? AND current=1 "
+                        "UNION ALL SELECT 1 FROM ri_outbox WHERE request_id=? AND status!='stale' LIMIT 1",
+                        (row['id'], row['id']),
+                    ).fetchone():
+                        continue
+                if row['state'] == 'submitted':
+                    try:
+                        if self.fresh(db, row) and self._ack_matches(db, row, awaiting):
+                            continue
+                    except (BindingUnavailable, ReviewSourceConflict):
+                        continue
+                changed.append(row['id'])
+        for request_id in changed:
+            with self.transaction() as db:
+                request = db.execute("SELECT * FROM ri_requests WHERE id=?", (request_id,)).fetchone()
+                if request is not None:
+                    try:
+                        self.prepare(db, request)
+                    except (BindingUnavailable, ReviewSourceConflict):
+                        continue
+
     def deliver(self, inbox):
         """Durable outbox retry: no rerunning reviewers and no premature ACK."""
-        with self.transaction() as db:
-            rows = db.execute("SELECT * FROM ri_outbox WHERE status='pending'").fetchall()
+        # This only discovers work. Admission, refresh and ACK stay in the
+        # per-packet transaction below and never trust a stale read.
+        with self.native.read_only() as db:
+            rows = db.execute("SELECT id,request_id FROM ri_outbox WHERE status='pending'").fetchall()
         for row in rows:
             with self.transaction() as db:
                 request = db.execute('SELECT * FROM ri_requests WHERE id=?', (row['request_id'],)).fetchone()
-                if not self.refresh(db, request):
+                try:
+                    if request is None or not self.refresh(db, request):
+                        continue
+                except BindingUnavailable:
                     continue
-                current = db.execute('SELECT status FROM ri_outbox WHERE id=?', (row['id'],)).fetchone()
-                if current['status'] != 'pending':
+                row = db.execute('SELECT * FROM ri_outbox WHERE id=? AND request_id=?',
+                                 (row['id'], row['request_id'])).fetchone()
+                if row is None or row['status'] != 'pending':
                     continue
                 db.execute('SAVEPOINT inbox_delivery')
                 try:
                     # The inbox consumer uses the same transaction, serializing
                     # replacement/invalidation with ACK and original-card binding.
+                    # Recheck current roles, identities and receipt bytes under the
+                    # delivery lock, even when this pass skipped a conflicted pair.
+                    phase, packet = self._receipt_packet(db, request)
+                    # prepare() appends an assessment to the signed packet. Compare
+                    # its receipt/subject fields here and keep the full digest check
+                    # in inbox.accept; never recompute or record another assessment.
+                    stored = json.loads(row['data'])
+                    if (phase != 'ready' or not isinstance(stored, dict)
+                            or any(stored.get(k) != value for k, value in packet.items())):
+                        raise ValueError('当前回执与待投递材料不一致，请核对原请求')
                     inbox.accept(db, dict(row))
                 except (OSError, ValueError) as exc:
                     db.execute('ROLLBACK TO inbox_delivery')
@@ -1375,9 +1514,15 @@ class ReviewStore:
             row = db.execute('SELECT * FROM ri_requests WHERE id=?', (request_id,)).fetchone()
             if row is None:
                 raise ValueError('找不到审查请求')
-            if self.refresh(db, row):
-                self.prepare(db, row)
+            unavailable = False
+            try:
+                self.prepare(db, row)  # prepare rechecks the binding before any change.
+            except BindingUnavailable:
+                unavailable = True
             row = dict(db.execute('SELECT * FROM ri_requests WHERE id=?', (request_id,)).fetchone())
+            if unavailable:
+                # Projection only. Do not mutate the request or its receipt history.
+                row['state'] = 'binding_unavailable'
             row['subject'] = json.loads(row.pop('common'))
             row['assignments'] = [dict(r) for r in db.execute('SELECT * FROM ri_assignments WHERE request_id=? ORDER BY rowid', (request_id,))]
             row['receipts'] = [dict(r) for r in db.execute('SELECT * FROM ri_receipts WHERE request_id=? ORDER BY rowid', (request_id,))]
@@ -1388,7 +1533,8 @@ class ReviewStore:
             for item in row['assignments']:
                 item['card'] = json.loads(item['card'])
                 has_receipt = any(r['assignment_id'] == item['id'] for r in row['receipts'])
-                view = self._manual_view(db, item, item['card'], has_receipt)
+                view = (self._manual_view(db, item, item['card'], has_receipt)
+                        if item['active'] and row['state'] not in ('stale', 'value_discarded', 'binding_unavailable') else None)
                 if view is not None:
                     item['manual'] = view
             row['deliveries'] = [dict(r) for r in db.execute('SELECT id,status,error FROM ri_outbox WHERE request_id=?', (request_id,))]
@@ -1400,9 +1546,13 @@ class ReviewStore:
             ids = [r['id'] for r in db.execute('SELECT id FROM ri_requests ORDER BY rowid DESC')]
             sources = [json.loads(r['data']) for r in db.execute('SELECT data FROM ri_sources')]
         requests = [self.get(key) for key in ids]
+        paused = {r['id'] for r in requests if r['state'] == 'binding_unavailable'}
         with self.transaction() as db:
             packets = [dict(r) for r in db.execute('SELECT * FROM ri_inbox ORDER BY ack_at DESC')]
             for packet in packets:
+                if packet['current'] and packet['request_id'] in paused:
+                    packet['current'] = 0
+                    packet['binding_unavailable'] = True
                 packet['data'] = json.loads(packet['data'])
         return {'sources': sources, 'requests': requests, 'decision_packets': packets}
 
@@ -1579,6 +1729,8 @@ class ReviewStore:
         if assignment is None:
             raise ValueError('找不到任务卡')
         request = db.execute('SELECT * FROM ri_requests WHERE id=?', (assignment['request_id'],)).fetchone()
+        if not assignment['active'] or not self.fresh(db, request):
+            raise ValueError('审查任务卡已失效，不能继续人工交接')
         card = json.loads(assignment['card'])
         info = self._manual_source_info(db, assignment, card)
         if info is None:
@@ -1720,6 +1872,12 @@ class ReviewStore:
                 card = json.loads(row['card'])
                 info = self._manual_source_info(db, row, card)
                 if not info or info['interface'] != 'desktop':
+                    continue
+                request = db.execute('SELECT * FROM ri_requests WHERE id=?', (row['request_id'],)).fetchone()
+                try:
+                    if not request or not self.fresh(db, request):
+                        continue
+                except BindingUnavailable:
                     continue
                 record = self._manual_record(self._manual_events(db, row['id']))
                 if not record['ticket']:

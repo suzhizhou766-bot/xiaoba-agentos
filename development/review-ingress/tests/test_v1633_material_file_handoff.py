@@ -85,12 +85,17 @@ class MaterialFileListTests(unittest.TestCase):
         proof = result["execution_evidence"]["worklog"]
         verify_worklog(self.runner.workspace.path, proof)
         self.assertEqual(index_pages, bool(proof.get("material_indexes")))
+        if index_pages:
+            self.assertEqual(2, len(proof["material_indexes"]))
 
     def test_file_read_only_review_reads_nested_file_and_keeps_root_evidence(self):
         self.run_card(index_pages=False)
 
     def test_long_lists_are_paged_into_bound_readable_file_indexes(self):
-        with patch("xiaoba_review.workday.MATERIAL_INDEX_PAGE_BYTES", 230):
+        # A long test root must not consume the space for the first filename.
+        # Require two pages even when the test runs under a short macOS TMPDIR.
+        page_bytes = 210 + len(str(self.root).encode("utf-8"))
+        with patch("xiaoba_review.workday.MATERIAL_INDEX_PAGE_BYTES", page_bytes):
             self.run_card(index_pages=True)
 
     def test_missing_or_empty_material_is_clear_before_launch(self):

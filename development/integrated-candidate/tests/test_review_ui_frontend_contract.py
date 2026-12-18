@@ -254,19 +254,15 @@ const esc = value => String(value ?? "").replace(/[&<>\"]/g, ch => ({{"&":"&amp;
         self.assertNotIn("尚未关联隔离验证任务", result)
 
     def test_value_queue_keeps_blocked_failed_and_waiting_items_visible_and_retryable(self):
-        helpers = "\n".join(
-            extract_function(self.source, name)
-            for name in ("refreshValueQueue", "dispatchValueReview")
-        )
+        start = self.source.index("let valueQueueBusy=false;")
+        helpers = self.source[start:self.source.index("/* ---- 单条任务交付确认",start)]
         setup = r"""
 const TOKEN = "TEST_PAGE_TOKEN";
-let valueQueueBusy = false;
-const VALUE_DISPATCH_LABEL={not_started:"尚未派工",blocked:"等待审查节点",started:"评分进行中或待续",failed:"评分失败",waiting_receipts:"等待双审回执"};
 const queue = [
   {task_id:"blocked-task",candidate_sha256:"a".repeat(64),dispatch:{status:"blocked",reason:"没有可用审查节点"}},
   {task_id:"failed-task",candidate_sha256:"b".repeat(64),dispatch:{status:"failed",reason:"评分执行失败"}},
   {task_id:"waiting-task",candidate_sha256:"c".repeat(64),dispatch:{status:"waiting_receipts",reason:"尚缺一份回执"}},
-];
+].map(item=>({...item,queue_status:"awaiting_value_review",allowed_actions:["dispatch"]}));
 const postResults = [
   {ok:true,status:200,payload:{ok:true,result:{route:"blocked",reason:"没有可用审查节点"}}},
   {ok:false,status:503,payload:{ok:false,error:"评分执行失败"}},
@@ -342,15 +338,17 @@ async function refresh(){ return null; }
             [item["id"] for item in result["initial"]],
         )
         self.assertEqual(["待价值评分"] * 3, [item["status"] for item in result["initial"]])
-        self.assertEqual(["等待审查节点", "评分失败", "等待双审回执"],
+        self.assertEqual(["派工受阻", "评分失败", "等待双审回执"],
                          [item["dispatch"] for item in result["initial"]])
         self.assertEqual(["重试评分", "重试评分", "继续评分"],
                          [item["button"] for item in result["initial"]])
         self.assertIn("没有可用审查节点", result["initial"][0]["reason"])
-        self.assertTrue(all("仍留在待价值评分队列" in message for message in result["messages"]),
-                        result["messages"])
+        self.assertIn("没有可用审查节点", result["messages"][0])
+        self.assertIn("未能确认评分结果", result["messages"][1])
+        self.assertIn("尚缺一份回执", result["messages"][2])
+        self.assertNotIn("仍留在待价值评分队列", result["messages"][1])
         self.assertEqual(["待价值评分"] * 3, [item["status"] for item in result["afterRetry"]])
-        self.assertEqual(["等待审查节点", "评分失败", "等待双审回执"],
+        self.assertEqual(["派工受阻", "评分失败", "等待双审回执"],
                          [item["dispatch"] for item in result["afterRetry"]])
         self.assertEqual(["重试评分", "重试评分", "继续评分"],
                          [item["button"] for item in result["afterRetry"]])

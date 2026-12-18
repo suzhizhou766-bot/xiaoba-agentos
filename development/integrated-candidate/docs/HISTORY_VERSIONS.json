@@ -599,6 +599,18 @@
       "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
       "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
       "file_disposition": "前驱 v1.6.32。保持数据库结构 7 和已执行部署步骤；历史驳回只做单项核对，不自动移动，不自动安装。"
+    },
+    {
+      "version": "v1.6.34",
+      "release_date": "2026-12-18",
+      "status": "candidate",
+      "summary": "区分材料错误与节点故障，减少空闲写事务，修正清单异常显示，保护失效审查请求并防止同笔评分在刷新时重复提交。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.33。沿用数据库结构 7 和四个已执行部署步骤。保留历史失效和驳回记录，不自动重派或代为批准。"
     }
   ]
 }
