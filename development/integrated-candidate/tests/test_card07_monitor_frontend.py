@@ -49,11 +49,11 @@ class Card07FrontendTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_top_level_item_reason_is_rendered_in_value_queue(self):
-        helper = extract_function(self.source, "refreshValueQueue")
+        start = self.source.index("let valueQueueBusy=false;")
+        helper = self.source[start:self.source.index("async function dispatchValueReview(", start)]
         script = r"""
-const TOKEN="T"; let valueQueueBusy=false;
-const VALUE_DISPATCH_LABEL={not_started:"尚未派工"};
-const queue=[{task_id:"t1",candidate_sha256:"a".repeat(64),reason:"回执缺少必填字段",dispatch:{status:"blocked",reason:"无可用节点"}}];
+const TOKEN="T";
+const queue=[{task_id:"t1",queue_status:"awaiting_value_review",allowed_actions:["dispatch"],candidate_sha256:"a".repeat(64),reason:"回执缺少必填字段",dispatch:{status:"blocked",reason:"无可用节点"}}];
 const fetch=async()=>({ok:true,status:200,json:async()=>({ok:true,items:queue})});
 function el(){return {children:[],textContent:"",className:"",style:{},append(...c){this.children.push(...c)},replaceChildren(...c){this.children=[...c]},addEventListener(){}}}
 const elements={valueReviewRows:el(),valueReviewSummary:el(),valueReviewMessage:el()};
@@ -86,21 +86,32 @@ process.stdout.write(JSON.stringify({a,b,c,d}));
         self.assertEqual(r["d"], 0)
 
     def test_global_badge_refreshes_without_review_tab_and_preserves_complete_snapshot(self):
-        helper = extract_function(self.source, "stageBadgeCount")
-        refresh = extract_function(self.source, "refreshBadge")
-        script = helper + r"""
+        start = self.source.index("const fzTotal = ")
+        end = self.source.index("  }\n", self.source.index("  function readQueues(",start)) + 4
+        reads = self.source[start:end]
+        start = self.source.index("  function stageBadgeCount(")
+        refresh = self.source[start:self.source.index("  function steps(",start)]
+        script = reads + refresh + r"""
 const TOKEN='test'; const document={hidden:false};
-let badgeSnapshot=null,badgeReadSeq=0,badgeLoading=false,shown=[];
 let fail=false, count=2;
-function badge(){ shown.push(stageBadgeCount(badgeSnapshot.state,badgeSnapshot.kept,badgeSnapshot.frozen,0)); }
-async function api(name){ if(fail&&name==='retained') throw Error('unavailable');
- return {items:Array(name==='state'?count:1).fill('test')}; }
-""" + refresh + r"""
-(async()=>{await refreshBadge();count=4;await refreshBadge();fail=true;count=8;await refreshBadge();
-process.stdout.write(JSON.stringify({shown,pending:badgeSnapshot.state.items.length}));})()
+const shown=[], badgeView={}, $=()=>badgeView;
+async function api(name){
+  if(fail&&name==='retained') throw Error('unavailable');
+  if(name==='frozen')return {items:[{id:"f",succeeded:[],failures:[]}],total:1,complete:true};
+  return {items:Array(name==='state'?count:1).fill('test')};
+}
+(async()=>{
+  for (const n of [2,4,8]){
+    count=n; fail=n===8; await refreshBadge(); shown.push(badgeView.textContent);
+  }
+  process.stdout.write(JSON.stringify({shown,pending:badgeSnapshot.state.items.length,
+    stale:badgeStale,title:badgeView.title}));
+})()
 """
         result=self.run_node(script)
-        self.assertEqual([4,6],result['shown'])
+        self.assertEqual([4,6,"…"],result['shown'])
+        self.assertTrue(result['stale'])
+        self.assertIn("读取失败",result['title'])
         self.assertEqual(4,result['pending'])
         self.assertIn('setInterval(refreshBadge, 15000)',self.source)
 

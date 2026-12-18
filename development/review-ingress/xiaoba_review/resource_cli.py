@@ -3,12 +3,15 @@
 Raw stdout/stderr only supplies bounded diagnostic classification and event
 counts. A validated task-card file receipt is the only business result.
 """
+import codecs
+import hashlib
 import json
 import os
 import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -22,7 +25,10 @@ from .resource_agy import (
     REVIEW_RUN_INSTRUCTION, parse_review_receipt
 )
 from .terminal_preview import TerminalPreview
-from .workday import WorkdayReceipts, staged_evidence_map, strip_ref_anchor
+from .workday import (
+    MATERIAL_BYTE_LIMIT, MATERIAL_FILE_LIMIT, WorkdayReceipts, declared_materials,
+    material_inventory, staged_evidence_map, strip_ref_anchor,
+)
 
 
 ANTI_DRIFT = '只执行这张卡；不要检索旧任务记录、其它日期的工作日志或小八源码。'
@@ -32,10 +38,6 @@ WORK_DISPATCH = '读取并执行这张任务卡，在卡内指定的当日Markdo
 STDERR_LIMIT = 64 * 1024
 PREVIEW_LINES = 40
 PREVIEW_BYTES = 64 * 1024
-# 材料总量上限（常量）：单任务最多 10000 个文件、200 MB。
-MATERIAL_FILE_LIMIT = 10000
-MATERIAL_BYTE_LIMIT = 200 * 1024 * 1024
-MATERIAL_SKIP_DIRS = ('.git', '__pycache__')
 # 凭据文件的文件名特征：只认真正存放凭据的文件，名字里带 login 的源码不算。
 MATERIAL_SENSITIVE_NAME = re.compile(
     r'(?i)^(?:\.env(?:\..+)?|\.netrc|\.npmrc|\.pgpass|id_(?:rsa|dsa|ecdsa|ed25519)|'
@@ -43,11 +45,17 @@ MATERIAL_SENSITIVE_NAME = re.compile(
     r'auth\.json|cookies?(?:\.(?:json|txt|sqlite))?)$'
     r'|\.(?:pem|key|p12|pfx|kdbx)$'
     r'|凭据|密码|密钥|口令')
-# 代码和差异文件里常有假密钥夹具和字段名，内容只拦私钥；其它文本按 _sensitive_reason 全量检查。
+# 源码和差异检查高置信凭据形态；文档和配置保留原有的额外检查。
 MATERIAL_CODE_SUFFIXES = frozenset(('.py', '.pyi', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
     '.html', '.css', '.sh', '.zsh', '.bash', '.swift', '.c', '.h', '.go', '.rs', '.java',
     '.diff', '.patch'))
 MATERIAL_PRIVATE_KEY = re.compile(r'-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----\s*[A-Za-z0-9+/=]{16,}')
+MATERIAL_DIFF_SUFFIXES = frozenset(('.diff', '.patch'))
+# Unified diffs may carry the original data as well as the new data.
+MATERIAL_DIFF_PRIVATE_KEY = re.compile(
+    r'(?m)^[ +\-][ \t]*-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[ \t]*\r?\n'
+    r'[ +\-][ \t]*[A-Za-z0-9+/=]{16,}')
+MATERIAL_READ_CHUNK = 64 * 1024
 
 
 class CliWorklogResource:
@@ -280,8 +288,11 @@ class CliWorklogResource:
                 raise InteractiveError('cli_timeout', f'{self.label}调用未在本次测试期限内完成；不会自动重测。')
             if now - last_progress >= self.no_progress_seconds:
                 self._kill_group()
-                raise InteractiveError('cli_no_progress',
+                failure = InteractiveError('cli_no_progress',
                     f'{self.label}调用连续%d秒无可验证结果进展，已停止本次调用。' % self.no_progress_seconds)
+                failure.idle_seconds = int(self.no_progress_seconds)
+                failure.last_progress_at = int(time.time() - (now - last_progress))
+                raise failure
             try: chunk = self._queue.get(timeout=0.05)
             except queue.Empty: chunk = b''
             if chunk is None: self._eof = True
@@ -390,6 +401,8 @@ class CliWorklogResource:
         evidence = self._evidence(call_id)
         failure_class = getattr(exc, 'failure_class', None)
         if failure_class: evidence['failure_class'] = failure_class
+        from xiaoba_agentos.pool_faults import classify_pool
+        evidence['pool_failure_code'] = classify_pool(exc)
         exit_code = getattr(exc, 'exit_code', None)
         if isinstance(exit_code, int): evidence['exit_code'] = exit_code
         return evidence
@@ -412,46 +425,86 @@ class CliWorklogResource:
 
     # -- material staging: every CLI reads copies in its own workspace -------
 
-    @staticmethod
-    def declared_materials(materials):
-        """冻结声明里的文件材料：material_files 全部；evidence_refs 只认绝对路径 ref。
+    declared_materials = staticmethod(declared_materials)
 
-        标签或 URI 形式的 ref（如 test://、task:）不是文件，不当材料处理。
-        """
-        found, seen = [], set()
-        if not isinstance(materials, dict): return found
-
-        def add(path, sha256):
-            if not isinstance(path, str) or not path or path in seen: return
-            seen.add(path)
-            found.append({'path': path, 'sha256': sha256})
-
-        for item in materials.get('material_files') or []:
-            if isinstance(item, dict): add(item.get('path'), item.get('sha256'))
-        for item in materials.get('evidence_refs') or []:
-            if isinstance(item, dict) and isinstance(item.get('ref'), str) and os.path.isabs(item['ref']):
-                add(item['ref'], item.get('sha256'))
-        return found
-
-    def _material_refused(self, source):
-        """凭据类材料拒绝派发，不是静默跳过。"""
+    def _material_refused(self, source, *, byte_limit):
+        """Reject credential material; return size and SHA of the inspected bytes."""
         from xiaoba_agentos.memory import MemoryBridge
+        from xiaoba_agentos.task_context import SensitiveTaskInputError, validate_task_input
+
+        def changed():
+            raise WorkspaceError('material_hash_mismatch', '任务材料在检查时发生变化，请重新声明。')
+
         if MATERIAL_SENSITIVE_NAME.search(source.name):
             raise WorkspaceError('material_sensitive',
-                '任务材料“%s”是凭据类文件，本次不派活。' % source)
+                '任务材料属于凭据类文件，请改用不含凭据的材料；本次不派活。')
+        suffix = source.suffix.lower()
+        is_code = suffix in MATERIAL_CODE_SUFFIXES
         try:
-            with source.open('rb') as stream:
-                content = stream.read()
+            with open(source, 'rb', opener=lambda path, flags: os.open(
+                    path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise WorkspaceError('missing_materials', '任务材料必须是独立普通文件；请重新声明。')
+                size = info.st_size
+                if size > byte_limit:
+                    raise WorkspaceError('material_limit', '任务材料总量超过字节上限，本次不派活。')
+                prefix_size = min(size, MATERIAL_READ_CHUNK)
+                prefix = stream.read(prefix_size)
+                if len(prefix) != prefix_size:
+                    changed()
+                # Recognise tagged Unicode before doing the legacy NUL/binary
+                # distinction. Opaque non-code files retain the media route.
+                if prefix.startswith((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)):
+                    encoding = 'utf-32'
+                elif prefix.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)):
+                    encoding = 'utf-16'
+                elif b'\0' in prefix:
+                    if is_code:
+                        raise WorkspaceError('missing_materials',
+                            '源码或差异材料不是可检查的文本；请提供文本版本。')
+                    hasher = hashlib.sha256(prefix)
+                    remaining = size - prefix_size
+                    while remaining:
+                        chunk = stream.read(min(remaining, MATERIAL_READ_CHUNK))
+                        if not chunk:
+                            changed()
+                        hasher.update(chunk)
+                        remaining -= len(chunk)
+                    if stream.read(1):
+                        changed()
+                    return size, hasher.hexdigest()
+                else:
+                    encoding = 'utf-8'
+                if size == prefix_size:
+                    content = prefix
+                    if stream.read(1):
+                        changed()
+                else:
+                    stream.seek(0)
+                    content = stream.read(size + 1)
+                    if len(content) != size or not content.startswith(prefix):
+                        changed()
         except OSError:
-            raise WorkspaceError('material_missing',
-                '任务材料“%s”读不到，本次不派活。' % source) from None
-        if b'\0' in content[:65536]: return
-        text = content.decode('utf-8', 'replace')
-        found = (MATERIAL_PRIVATE_KEY.search(text) if source.suffix.lower() in MATERIAL_CODE_SUFFIXES
-                 else MemoryBridge._sensitive_reason(text))
+            raise WorkspaceError('material_missing', '已声明材料不可读取；请重新声明。') from None
+
+        text = content.decode(encoding, 'replace')
+        if is_code and '\0' in text:
+            raise WorkspaceError('missing_materials', '源码或差异材料不是可检查的文本；请提供文本版本。')
+        if is_code:
+            found = MATERIAL_PRIVATE_KEY.search(text) or (
+                suffix in MATERIAL_DIFF_SUFFIXES and MATERIAL_DIFF_PRIVATE_KEY.search(text))
+        else:
+            found = MemoryBridge._sensitive_reason(text)
+        if not found:
+            try:
+                validate_task_input(text)
+            except SensitiveTaskInputError:
+                found = True
         if found:
             raise WorkspaceError('material_sensitive',
-                '任务材料“%s”包含凭据或登录资料，本次不派活。' % source)
+                '任务材料可能包含凭据或登录资料，请改用不含凭据的材料；本次不派活。')
+        return size, hashlib.sha256(content).hexdigest()
 
     @staticmethod
     def _readonly_tree(target):
@@ -461,17 +514,19 @@ class CliWorklogResource:
             for name in dirnames:
                 os.chmod(Path(dirpath) / name, 0o555)
 
-    def _stage_materials(self, record, materials, *, deny_video=False):
+    def _stage_materials(self, record, materials, *, deny_video=False, file_groups=None):
         """派活前把声明材料复制进 任务记录/<记录>/材料/，副本只读。
 
-        每份材料都要过：符号链接拒绝、目录跳过 .git/__pycache__、总量上限、
+        每份材料都要过：符号链接拒绝、排除 Git 和缓存元数据、总量上限、
         凭据类拒绝、复制前后 SHA-256 都与冻结值比对。任何一项不过就拒绝派活并写明原因，
         CLI 不会被调用。同一记录重新派发时复用校验过的副本。
         """
-        from xiaoba_agentos.task_context import material_digest
+        from xiaoba_agentos.task_context import material_digest, material_manifest_digest
         declared = self.declared_materials(materials)
         if not declared: return []
         directory = self.workspace.ensure() / '任务记录' / record / '材料'
+        if directory.is_symlink() or directory.parent.is_symlink():
+            raise WorkspaceError('material_symlink', '材料副本目录不是此任务的独立目录，本次不派活。')
         directory.mkdir(mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
         staged, names = [], set()
@@ -484,69 +539,69 @@ class CliWorklogResource:
             if not source.exists():
                 raise WorkspaceError('material_missing',
                     '任务材料“%s”不存在，本次不派活。' % item['path'])
-            files = []
-            if source.is_dir():
-                for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
-                    for name in list(dirnames):
-                        if name in MATERIAL_SKIP_DIRS:
-                            dirnames.remove(name)
-                        elif (Path(dirpath) / name).is_symlink():
-                            raise WorkspaceError('material_symlink',
-                                '任务材料“%s”内含符号链接，本次不派活。' % item['path'])
-                    files.extend(Path(dirpath) / name for name in sorted(filenames))
-            elif source.is_file():
-                files.append(source)
-            else:
-                raise WorkspaceError('material_missing',
-                    '任务材料“%s”不是普通文件或目录，本次不派活。' % item['path'])
-            for path in files:
-                if path.is_symlink():
-                    raise WorkspaceError('material_symlink',
-                        '任务材料“%s”内含符号链接，本次不派活。' % item['path'])
-                if deny_video:
-                    from xiaoba_agentos.media_review_materials import VIDEO_SUFFIXES
-                    if path.suffix.casefold() in VIDEO_SUFFIXES:
-                        raise WorkspaceError('missing_materials',
-                            '视频审查材料必须先经受控入口抽帧；不能向审查 CLI 裸传视频，请补材料或人工核查。')
+            files, _ = material_inventory(
+                source, file_limit=self.material_file_limit-total_files,
+                byte_limit=self.material_byte_limit-total_bytes,
+            )
             total_files += len(files)
-            total_bytes += sum(path.stat().st_size for path in files)
-            if total_files > self.material_file_limit or total_bytes > self.material_byte_limit:
-                raise WorkspaceError('material_limit',
-                    '任务材料总量超过上限（最多 %d 个文件、%d 字节），本次不派活。'
-                    % (self.material_file_limit, self.material_byte_limit))
+            is_directory = source.is_dir()
+            if deny_video:
+                from xiaoba_agentos.media_review_materials import VIDEO_SUFFIXES
+                if any(path.suffix.casefold() in VIDEO_SUFFIXES for path in files):
+                    raise WorkspaceError('missing_materials',
+                        '视频审查材料必须先经受控入口抽帧；不能向审查 CLI 裸传视频，请补材料或人工核查。')
+            inspected = []
             for path in files:
-                self._material_refused(path)
-            if not item.get('sha256') or material_digest(source) != item['sha256']:
+                size, digest = self._material_refused(path, byte_limit=self.material_byte_limit-total_bytes)
+                total_bytes += size
+                inspected.append((path.relative_to(source), digest))
+            # Compare SHA of the bytes checked above, not a second read of the
+            # potentially changed source. Copy/reuse must equal this same SHA.
+            inspected_sha = material_manifest_digest(inspected) if is_directory else inspected[0][1]
+            if not item.get('sha256') or inspected_sha != item['sha256']:
                 raise WorkspaceError('material_hash_mismatch',
-                    '任务材料“%s”与冻结时的 SHA-256 不符，本次不派活。' % item['path'])
+                    '任务材料“%s”与冻结时的 SHA-256 不符，请重新声明并提交；本次不派活。' % item['path'])
             name = source.name
             while name in names:
                 name += '-2'
             names.add(name)
             target = directory / name
+            if target.is_symlink():
+                raise WorkspaceError('material_symlink', '材料副本不能是符号链接，本次不派活。')
             if target.exists():
+                verified, _ = material_inventory(
+                    target, file_limit=self.material_file_limit, byte_limit=self.material_byte_limit)
                 if material_digest(target) != item['sha256']:
                     raise WorkspaceError('material_hash_mismatch',
                         '任务记录里已有的材料副本“%s”与冻结时的 SHA-256 不符，本次不派活。' % name)
-                staged.append(target)
-                continue
-            # 先复制到临时名，校验通过才换成正式名，中断时不留半份副本。
-            temporary = directory / ('.staging-' + uuid.uuid4().hex)
-            if source.is_dir():
-                shutil.copytree(source, temporary,
-                    ignore=shutil.ignore_patterns(*MATERIAL_SKIP_DIRS), symlinks=False)
             else:
-                shutil.copy2(source, temporary)
-            if material_digest(temporary) != item['sha256']:
-                raise WorkspaceError('material_hash_mismatch',
-                    '任务材料“%s”复制后与冻结时的 SHA-256 不符，本次不派活。' % item['path'])
-            if source.is_dir():
-                self._readonly_tree(temporary)
-                os.chmod(temporary, 0o555)
-            else:
-                os.chmod(temporary, 0o444)
-            os.rename(temporary, target)
+                # Copy only the concrete files already included in the frozen
+                # inventory. Do not walk the source a second time to copy extras.
+                temporary = directory / ('.staging-' + uuid.uuid4().hex)
+                if is_directory:
+                    temporary.mkdir(mode=0o700)
+                    for path in files:
+                        dest = temporary / path.relative_to(source)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(path, dest, follow_symlinks=False)
+                else:
+                    shutil.copy2(source, temporary)
+                verified, _ = material_inventory(
+                    temporary, file_limit=self.material_file_limit, byte_limit=self.material_byte_limit)
+                if material_digest(temporary) != item['sha256']:
+                    raise WorkspaceError('material_hash_mismatch',
+                        '任务材料“%s”复制后与冻结时的 SHA-256 不符，本次不派活。' % item['path'])
+                if is_directory:
+                    self._readonly_tree(temporary)
+                    os.chmod(temporary, 0o555)
+                else:
+                    os.chmod(temporary, 0o444)
+                paths = tuple(target / path.relative_to(temporary) for path in verified) if is_directory else (target,)
+                os.rename(temporary, target)
+                verified = paths
             staged.append(target)
+            if file_groups is not None:
+                file_groups.append(verified)
         os.chmod(directory, 0o555)
         return staged
 
@@ -584,15 +639,19 @@ class CliWorklogResource:
                 self.workspace.verify()
                 record = self.workspace.begin(kind, record_id or task_id, payload)
                 materials, media_packet = self._prepare_review_materials(materials) if kind == 'review' else (materials, None)
-                staged = self._stage_materials(record, materials, deny_video=kind == 'review')
+                groups = []
+                staged = self._stage_materials(record, materials, deny_video=kind == 'review', file_groups=groups)
                 if staged_refs_out is not None and staged:
                     staged_refs_out.update(staged_evidence_map(
                         self.declared_materials(materials), staged,
                         workspace_root=directory, record_dir=directory / '任务记录' / record,
+                        file_groups=groups,
                     ))
                 media_readback = self._media_readback(materials, staged, media_packet)
                 ticket = self.workday.prepare(record, task_id, step_code, instruction, materials,
-                    review=kind == 'review', health_only=health_only, staged=staged)
+                    review=kind == 'review', health_only=health_only,
+                    staged=tuple(path for group in groups for path in group),
+                    prime_review_log=kind == 'work' and str(step_code).startswith('REVIEW-'))
                 self._call_id = call_id
                 self._state = 'running'
                 self._start(directory, ticket, timeout, health_only)

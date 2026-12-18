@@ -11,7 +11,9 @@ python3 -B PACKAGE/agentos/scripts/switch_release.py apply --package PACKAGE --p
 python3 -B PACKAGE/agentos/scripts/switch_release.py readback --old-pid OLD_PID
 ```
 
-`plan` 是缺省用法。计划、预检、读回均不写文件、不启停服务、不调用模型；保存 stdout 是调用者自己的输出操作。预检有效期 300 秒，执行前重新检查全部门禁与现场指纹，过期或漂移则零写入拒绝。每次失败后的再执行必须取得新的预检，不复用失效回执。
+`plan` 是缺省用法。计划、预检、读回不会写业务数据、源码或配置，不会启停服务或调用模型。`writes_performed: 0` 指切换程序没有执行发布写入，并非目录物理零写：队列检查和读回自检通过 SQLite 普通只读连接读取已提交数据，SQLite 在 WAL 模式下可能创建或更新 `-wal`、`-shm` 协调文件。不要手动删除这些文件，也不要改用无锁或只读主库头来绕过；见 [SQLite WAL 只读边界](SQLITE_READONLY_BOUNDARY.md)。保存 stdout 是调用者自己的输出操作。
+
+预检有效期 300 秒，执行前重新检查全部门禁与现场指纹。遇到过期或漂移，不执行发布写入；每次失败后的再执行必须取得新的预检，不复用失效回执。
 
 ## 成功与失败
 

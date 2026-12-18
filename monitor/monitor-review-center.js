@@ -3,7 +3,7 @@
    裁决逻辑沿用本机裁决中心：这里只负责展示、起草与提交确认。
    ========================================================= */
 const Tabs = (() => {
-  const views = {overview:$("viewOverview"), review:$("viewReview"), director:$("viewDirector"), stage:$("viewStage"), atlas:$("viewAtlas"), keypool:$("viewKeypool"), taskcards:$("viewTaskcards")};
+  const views = {overview:$("viewOverview"), review:$("viewReview"), director:$("viewDirector"), stage:$("viewStage"), atlas:$("viewAtlas"), keypool:$("viewKeypool"), taskcards:$("viewTaskcards"), guardrails:$("viewGuardrails")};
   const listeners = [];
   let current = "overview";
   function show(name, push=true){
@@ -44,28 +44,71 @@ const ReviewCenter = (() => {
   const stash = ()=>{ try{ localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts)); }catch(e){} };
   const forget = id=>{ delete saved[id]; delete drafts[id]; stash(); };
 
-  async function api(path, body){
+  async function api(path, body, signal){
     const init = {cache:"no-store"};
+    if(signal) init.signal=signal;
     if(body){ init.method="POST"; init.headers={"Content-Type":"application/json","X-Xiaoba-Token":TOKEN}; init.body=JSON.stringify(body); }
     const res = await fetch("api/review/"+path, init);
-    let data; try{ data = await res.json(); }catch(e){ throw new Error("返回内容无法解析（HTTP "+res.status+"）"); }
+    let data; try{data=await res.json();}catch(e){
+      if(signal?.aborted || e?.name==="TimeoutError") throw new Error("清单读取超时，请重试");
+      throw new Error("返回内容无法解析（HTTP "+res.status+"）");
+    }
     if(!res.ok) throw new Error(data && data.error || "连接失败（HTTP "+res.status+"）");
     return data;
   }
 
   let valueQueueBusy=false;
-  const VALUE_DISPATCH_LABEL={needs_info:"待补材料",not_started:"尚未派工",blocked:"等待审查节点",started:"评分进行中或待续",failed:"评分失败",waiting_receipts:"等待双审回执"};
+  const VALUE_DISPATCH_LABEL={needs_info:"待补材料",not_started:"尚未派工",blocked:"派工受阻",started:"评分进行中或待续",failed:"评分失败",waiting_receipts:"等待双审回执"};
+  const valuePending=new Set(), valueButtons=new Map();
+  let valueRefreshAgain=false;
+  const valueKey=item=>JSON.stringify([item.task_id,item.candidate_sha256]);
+  function disableValueActions(){
+    for(const button of valueButtons.values()) button.disabled=true;
+    valueButtons.clear();
+  }
+  function validValueRow(item){
+    if(!item || !Array.isArray(item.allowed_actions)
+       || !Object.hasOwn(VALUE_DISPATCH_LABEL,item.dispatch?.status)) return false;
+    if(item.queue_status==="blocked_event") return item.allowed_actions.length===0;
+    return item.queue_status==="awaiting_value_review" && typeof item.task_id==="string"
+      && item.task_id.trim() && typeof item.candidate_sha256==="string"
+      && /^[0-9a-f]{64}$/.test(item.candidate_sha256);
+  }
+  async function readValueQueue(){
+    const controller=new AbortController();
+    let timer;
+    const timeout=new Promise((_,reject)=>{
+      timer=setTimeout(()=>{
+        reject(new Error("读取超时"));
+        controller.abort();
+      },25000);
+    });
+    async function read(){
+      const response=await fetch("/api/agent-pool/value-review-queue",{cache:"no-store",signal:controller.signal});
+      let data; try{data=await response.json();}catch(e){
+        if(controller.signal?.aborted || e?.name==="TimeoutError") throw new Error("清单读取超时，请重试");
+        throw new Error("返回内容无法解析（HTTP "+response.status+"）");
+      }
+      if(!response.ok || data?.ok!==true) throw new Error(data?.error||"读取失败（HTTP "+response.status+"）");
+      if(!Array.isArray(data.items)||!data.items.every(validValueRow)) throw new Error("队列内容不完整");
+      return data.items;
+    }
+    try{return await Promise.race([read(),timeout]);}
+    finally{clearTimeout(timer);}
+  }
   async function refreshValueQueue(preserveMessage=false){
-    if(valueQueueBusy) return;
+    if(valueQueueBusy){
+      if(preserveMessage===true) valueRefreshAgain=true;
+      return;
+    }
     valueQueueBusy=true;
     try{
-      const response=await fetch("/api/agent-pool/value-review-queue",{cache:"no-store"});
-      let data; try{data=await response.json();}catch(e){throw new Error("返回内容无法解析（HTTP "+response.status+"）");}
-      if(!response.ok || !data.ok) throw new Error(data.error||"读取失败（HTTP "+response.status+"）");
-      const items=Array.isArray(data.items)?data.items:[];
+      const items=await readValueQueue();
+      if(valueRefreshAgain) return; // A write ended during this read. Discard its older view.
+      disableValueActions();
       const rows=$("valueReviewRows"); rows.replaceChildren();
       $("valueReviewSummary").textContent=items.length+" 条待评分";
-      if(!preserveMessage) $("valueReviewMessage").textContent="";
+      if(preserveMessage!==true && !valuePending.size) $("valueReviewMessage").textContent="";
       if(!items.length){ const row=document.createElement("tr"), cell=document.createElement("td"); cell.colSpan=5; cell.className="none"; cell.textContent="当前没有待价值评分候选"; row.append(cell); rows.append(row); return; }
       for(const item of items){
         const row=document.createElement("tr"), idCell=document.createElement("td"), hashCell=document.createElement("td"), statusCell=document.createElement("td"), dispatchCell=document.createElement("td"), actionCell=document.createElement("td");
@@ -75,11 +118,23 @@ const ReviewCenter = (() => {
         // 卡07 C07-03：顶层 item.reason 是未评分/回执缺项的原因，必须与派工状态分开显示。
         if(item.reason){ const why=document.createElement("div"); why.className="foot"; why.textContent=item.reason; statusCell.append(why); }
         if(item.queue_error){ const diag=document.createElement("div"); diag.className="foot"; diag.textContent="诊断："+item.queue_error; statusCell.append(diag); }
-        const dispatch=item.dispatch||{status:"not_started",reason:""};
-        const allowedActions=Array.isArray(item.allowed_actions)?item.allowed_actions:null;
-        dispatchCell.textContent=item.queue_status==="blocked_event"?"事件阻断":(VALUE_DISPATCH_LABEL[dispatch.status]||dispatch.status||"状态未知");
+        const dispatch=item.dispatch, key=valueKey(item);
+        const stale=dispatch.block_code==="binding_invalidated";
+        const running=item.in_progress===true || valuePending.has(key);
+        dispatchCell.textContent=item.queue_status==="blocked_event"?"事件阻断":stale?"原请求已失效":
+          running?"评分处理中":VALUE_DISPATCH_LABEL[dispatch.status];
         if(dispatch.reason){ const reason=document.createElement("div"); reason.className="foot"; reason.textContent=dispatch.reason; dispatchCell.append(reason); }
-        if(item.queue_status==="blocked_event" || (allowedActions && !allowedActions.includes("dispatch") && dispatch.status!=="needs_info")){
+        if(stale){
+          statusCell.textContent="待人工核对";
+          if(dispatch.request_id){
+            const link=document.createElement("a");
+            link.href="/open-review?request="+encodeURIComponent(dispatch.request_id);
+            link.textContent="核对原请求"; actionCell.append(link);
+          }else{actionCell.textContent="待人工核对（不可直接派工）";}
+          row.append(idCell,hashCell,statusCell,dispatchCell,actionCell); rows.append(row);
+          continue;
+        }
+        if(item.queue_status==="blocked_event" || (!running && !item.allowed_actions.includes("dispatch") && dispatch.status!=="needs_info")){
           actionCell.textContent="待人工核对（不可直接派工）";
           row.append(idCell,hashCell,statusCell,dispatchCell,actionCell); rows.append(row);
           continue;
@@ -98,17 +153,30 @@ const ReviewCenter = (() => {
         }
         const button=document.createElement("button"); button.type="button"; button.className="btn primary";
         button.textContent=dispatch.status==="not_started"?"开始评分":dispatch.status==="waiting_receipts"||dispatch.status==="started"?"继续评分":"重试评分";
+        if(running){button.disabled=true; button.textContent="评分中…";}
+        valueButtons.set(key,button);
         button.addEventListener("click",()=>dispatchValueReview(item,button)); actionCell.append(button);
         row.append(idCell,hashCell,statusCell,dispatchCell,actionCell); rows.append(row);
       }
     }catch(error){
-      $("valueReviewSummary").textContent="队列读取失败";
-      $("valueReviewMessage").textContent="待评分状态暂不可读："+String(error.message||error)+"。候选处理结果未作推断。";
-    }finally{valueQueueBusy=false;}
+      if(valueRefreshAgain) return;
+      disableValueActions();
+      $("valueReviewSummary").textContent="队列读取失败，当前数量未知";
+      $("valueReviewMessage").textContent="待评分状态暂不可读："+String(error.message||error)+"。旧列表仅供参考，请刷新后核对。";
+    }finally{
+      valueQueueBusy=false;
+      if(valueRefreshAgain){
+        valueRefreshAgain=false;
+        await refreshValueQueue(true);
+      }
+    }
   }
   async function dispatchValueReview(item,button){
-    if(!item?.task_id || !item?.candidate_sha256 || button.disabled) return;
-    button.disabled=true; const prior=button.textContent; button.textContent="评分中…";
+    const key=valueKey(item);
+    if(valueButtons.get(key)!==button || button.disabled || valuePending.has(key)
+       || !item.allowed_actions.includes("dispatch")) return;
+    valuePending.add(key);
+    button.disabled=true; button.textContent="评分中…";
     $("valueReviewMessage").textContent="正在按 Agent 池审查角色派工。";
     try{
       const response=await fetch("/api/agent-pool/value-review-dispatch",{
@@ -117,17 +185,19 @@ const ReviewCenter = (() => {
       });
       let data; try{data=await response.json();}catch(e){throw new Error("返回内容无法解析（HTTP "+response.status+"）");}
       if(!response.ok || !data.ok) throw new Error(data.error||"派工失败（HTTP "+response.status+"）");
-      const result=data.result||{};
+      const result=data.result;
+      if(!result?.route) throw new Error("未收到派工结果");
       if(result.route==="completed"){
         $("valueReviewMessage").textContent="双审已结算；候选已进入初审，或已按价值规则结束。";
         refresh(true);
       }else{
-        $("valueReviewMessage").textContent=(result.reason||"派工未完成")+" 候选仍留在待价值评分队列。";
+        $("valueReviewMessage").textContent=result.reason||"派工未完成，请核对最新队列。";
       }
     }catch(error){
-      $("valueReviewMessage").textContent="评分派工失败，候选仍留在待价值评分队列："+String(error.message||error);
+      $("valueReviewMessage").textContent="未能确认评分结果，请先核对最新队列和回执。"+String(error.message||error);
     }finally{
-      button.disabled=false; button.textContent=prior;
+      valuePending.delete(key);
+      disableValueActions();
       await refreshValueQueue(true);
     }
   }
@@ -373,8 +443,12 @@ const ReviewCenter = (() => {
   async function loadKept(force){
     if(!TOKEN || keptBusy || (!force && Date.now()-keptAt<60000)) return;
     keptAt = Date.now();
-    try{ kept = await api("retained"); }
-    catch(e){ if(!kept) return; }   // 读不到清单时保持上一次看到的内容，不凭空清空
+    try{
+      const next = await readQueues("retained");
+      if(next?.ok===false || !Array.isArray(next?.items)) throw new Error("保留清单格式错误");
+      kept=next;
+      if(kept.enumerationOk===false) markBadgeStale();
+    }catch(e){ markBadgeStale(); if(!kept) return; }   // 读不到清单时保持上一次看到的内容，不凭空清空
     if(keptAsk && !(kept.items||[]).some(x=>x.path===keptAsk.path)) keptAsk=null;
     renderKept(); if(state) badge(state.items.length);
   }
@@ -393,17 +467,73 @@ const ReviewCenter = (() => {
 
   /* ---- 冻结任务：只列出；恢复必须由用户逐个点选，并在确认框里核对任务编号与冻结哈希。不重试，不批量 ---- */
   let frozen=null, fzAt=0, fzBusy=false, fzJob=null, fzError="";
-  const fzProbe = f=>f.probe==="healthy"? "这一侧现在探测合格" : "恢复前要在 Agent 池给这个节点重新“测试运行”并通过";
+  let fzPage=0, fzTrail=[""], fzRead=0, fzReading="";
+  const fzTotal = data => Number.isSafeInteger(data?.total) && data.total >= 0? data.total : null;
+  function validFrozen(page){
+    if(page?.ok===false || !Array.isArray(page?.items)) return false;
+    if(page.total!=null && (fzTotal(page)===null || page.total<page.items.length)) return false;
+    if(page.count!=null && page.count!==page.items.length) return false;
+    if(page.nextCursor!=null && (typeof page.nextCursor!=="string" || !page.items.length || page.complete===true)) return false;
+    return page.items.every(it=>it && typeof it.id==="string" && it.id &&
+      Array.isArray(it.succeeded) && Array.isArray(it.failures) &&
+      it.failures.every(f=>f && typeof f==="object" && !Array.isArray(f)));
+  }
+  // Bound list navigation and polling as well as the combined badge read.
+  // Mutation requests deliberately keep their original timeout/retry policy.
+  function readQueues(...routes){
+    const read=signal=>routes.length===1 ? api(routes[0],undefined,signal)
+      : Promise.all(routes.map(route=>api(route,undefined,signal)));
+    if(globalThis.AbortSignal?.timeout) return read(AbortSignal.timeout(25000));
+    const controller=globalThis.AbortController? new AbortController() : null;
+    let timer;
+    const timeout=new Promise((_,reject)=>{
+      timer=setTimeout(()=>{ reject(new Error("清单读取超时，请重试")); controller?.abort(); },25000);
+    });
+    return Promise.race([read(controller?.signal),timeout]).finally(()=>clearTimeout(timer));
+  }
+  function renderFrozenNav(total, found){
+    const nav=$("rcFrozenNav");
+    if(!nav) return;  // browser may still have the previous HTML during UI sync
+    const next=frozen?.nextCursor;
+    nav.hidden=total===null || (!next && fzPage===0);
+    const navigating=fzReading==="navigate";
+    $("rcFrozenFirst").disabled=navigating || fzPage===0;
+    $("rcFrozenPrev").disabled=navigating || fzPage===0;
+    $("rcFrozenNext").disabled=navigating || typeof next!=="string" || !next;
+    const status=$("rcFrozenPageStatus");
+    const summary=navigating? "正在读取冻结任务…" : "第 "+(fzPage+1)+" 页 · 本页 "+found+" 条"
+      +(fzError? "（上次读取）" : " · 共 "+total+" 条");
+    if(status.textContent!==summary) status.textContent=summary;
+  }
+  function fzProbe(f){
+    if(f.healthRequired===false){
+      if(f.failureClass==="receipt_reported_blocked") return "任务受阻，请核对材料、权限或范围。这一项无需重测节点。";
+      if(f.failureClass==="worker_seat_stale") return "请核对席位及冻结材料，变更后重新提交。这一项无需重测节点。";
+      return "请核对原始材料，内容有变化时重新声明并提交。这一项无需重测节点。";
+    }
+    if(f.healthRequired!==true) return "旧记录未提供恢复条件，请核对失败原因，以服务端复核为准。";
+    return f.probe==="healthy"? "已有健康记录，恢复时仍需核验时效和运行资格。"
+      : "请核对节点健康与冻结后的测试记录，缺少有效证据时再测试运行。";
+  }
   const fzSides = list=>list.length? list.join("、") : "未记录";
   function renderFrozen(){
     const items=(frozen&&frozen.items)||[], count=$("rcFrozenCount"), warn=$("rcFrozenWarn"), list=$("rcFrozenList");
-    count.textContent = items.length; count.className = "pill num "+(items.length? "warn" : "idle");
-    $("rcFrozenLede").hidden = !items.length;
-    const trouble = fzError? "读不到冻结任务清单："+fzError
-      : frozen && !frozen.complete? "任务较多，冻结任务可能没有列全；请在终端运行 xiaoba status --json 核对" : "";
-    warn.hidden = !trouble; warn.textContent = trouble;
-    if(!frozen){ list.innerHTML = `<li class="none">${fzError? "暂时无法显示。" : "正在读取…"}</li>`; return; }
-    if(!items.length){ list.innerHTML = '<li class="none">现在没有冻结任务。</li>'; return; }
+    const complete = frozen?.complete === true, total = fzTotal(frozen);
+    count.textContent = fzError || !frozen? "—" : total!==null? String(total)
+      : complete? String(items.length) : items.length? items.length+"+" : "—";
+    count.className = "pill num "+(items.length || fzError || (frozen && !complete)? "warn" : "idle");
+    $("rcFrozenLede").hidden = !(items.length || total>0);
+    const trouble = fzError? "读不到最新冻结任务清单："+fzError+(items.length? "。下方保留上次读到的条目。":"")
+      : frozen && total===null && !complete? "清单只检查最近一批任务，较早的冻结任务可能未列出；显示的数量不是总数。" : "";
+    warn.hidden = !trouble;
+    if(warn.textContent!==trouble) warn.textContent=trouble;
+    renderFrozenNav(total, items.length);
+    if(!items.length){
+      const empty = fzError? "暂时无法显示。" : !frozen? "正在读取…"
+        : total>0? "此页当前没有条目，请回到第一页查看最新变化。"
+        : complete || total===0? "现在没有冻结任务。" : "最近一批任务里没有读到冻结条目，无法确认总数。";
+      list.innerHTML = `<li class="none">${empty}</li>`; return;
+    }
     list.innerHTML = items.map((it,i)=>{
       const fails = it.failures.length? it.failures.map(f=>`<b>${esc(f.agent)}</b> 失败${f.failureClass? "（"+esc(f.failureClass)+"）" : ""}：${esc(f.error||"未记录原因")}`+
         `<br>${f.outputBudget? "单轮输出预算耗尽：任务过大，建议拆小后重新提交，而不是原样恢复" : esc(fzProbe(f))}`).join("<br>") : esc(it.problem||"没有记录是哪一侧失败");
@@ -416,15 +546,52 @@ const ReviewCenter = (() => {
         `<button class="btn" type="button" data-fza="${i}" ${it.freezeHash? "" : "disabled"}>放弃</button></div></li>`;
     }).join("");
   }
-  async function loadFrozen(force){
-    if(!TOKEN || fzBusy || (!force && Date.now()-fzAt<30000)) return;
-    fzAt = Date.now();
-    try{ frozen = await api("frozen"); fzError=""; }
-    catch(e){ fzError = e.message==="not found"? "这个功能在监看中心重启后可用" : e.message; }   // 读不到清单时保持上一次看到的内容，不凭空清空
-    renderFrozen(); if(state) badge(state.items.length);
+  async function loadFrozen(force, page=fzPage, cursor=fzTrail[page], trigger=null){
+    const navigate=!!trigger;
+    // An explicit page click may supersede a passive read. A passive read must
+    // never supersede navigation (including refreshes on tab/visibility changes).
+    if(!TOKEN || fzBusy || fzReading==="navigate" ||
+        (!navigate && !force && (fzReading || Date.now()-fzAt<30000))) return;
+    const read=++fzRead, keepFocus=navigate && document.activeElement===trigger;
+    fzAt=Date.now(); fzReading=navigate? "navigate" : "refresh";
+    if(navigate) renderFrozenNav(fzTotal(frozen), frozen?.items.length || 0);
+    let pageChanged=false;
+    try{
+      const result=await readQueues("frozen"+(cursor? "?cursor="+encodeURIComponent(cursor) : ""));
+      if(read!==fzRead) return;
+      if(!validFrozen(result))
+        throw new Error("冻结任务清单格式错误");
+      frozen=result; fzError="";
+      if(navigate){
+        fzTrail=fzTrail.slice(0,page).concat(cursor);
+        fzPage=page; pageChanged=true;
+      }
+    }catch(e){
+      if(read===fzRead){
+        fzError=e?.name==="TimeoutError"? "清单读取超时，请重试"
+          : e?.message==="not found"? "这个功能在监看中心重启后可用" : e?.message||"请稍后重试";
+        markBadgeStale();
+      }
+    }finally{
+      if(read===fzRead){
+        fzReading=""; renderFrozen(); if(state) badge(state.items.length);
+        if(keepFocus && !document.hidden && !$("viewReview")?.hidden && !$("fzDialog")?.open &&
+            (document.activeElement===trigger || document.activeElement===document.body)){
+          // Disable may have blurred the clicked button. Move to the new page
+          // status, or restore the button for retry, without taking focus back
+          // from another control the user selected while waiting.
+          const nav=$("rcFrozenNav");
+          const focus=pageChanged? (nav?.hidden? $("rcFrozenTitle") : $("rcFrozenPageStatus")) : trigger;
+          if(!focus?.disabled) focus?.focus({preventScroll:true});
+        }
+      }
+    }
   }
   function fzPhase(done){ $("fzCancel").hidden=done; $("fzGo").hidden=done; $("fzDone").hidden=!done; $("fzGo").disabled=fzBusy; $("fzCancel").disabled=fzBusy; $("fzClose").disabled=fzBusy; }
   function fzClose(){ if(fzBusy) return; $("fzDialog").close(); fzJob=null; loadFrozen(true); }
+  $("rcFrozenFirst")?.addEventListener("click", e=>loadFrozen(true,0,"",e.currentTarget));
+  $("rcFrozenPrev")?.addEventListener("click", e=>{ if(fzPage>0) loadFrozen(true,fzPage-1,fzTrail[fzPage-1],e.currentTarget); });
+  $("rcFrozenNext")?.addEventListener("click", e=>{ if(frozen?.nextCursor) loadFrozen(true,fzPage+1,frozen.nextCursor,e.currentTarget); });
   $("rcFrozenList").addEventListener("click", ev=>{
     const b = ev.target.closest("button[data-fz],button[data-fza]"); if(!b || fzBusy || !frozen) return;
     const abandon = b.hasAttribute("data-fza");
@@ -450,10 +617,12 @@ const ReviewCenter = (() => {
     $("fzOnly").textContent = `只补跑失败侧（${fzSides(failed)}）。成功侧（${fzSides(it.succeeded)}）的结果与回执保持不变，不会重跑。`;
     const cautions = [];
     if(it.failures.some(f=>f.outputBudget)) cautions.push("这次失败是单轮输出预算耗尽：原样恢复会把同一个过大的任务再发一次，很可能再次超限，建议拆小后重新提交。");
-    if(it.failures.some(f=>!f.outputBudget && f.probe!=="healthy")) cautions.push("失败的节点要在冻结之后重新测试通过，否则这次恢复会被拒绝；先到 Agent 池点“测试运行”。");
+    for(const f of it.failures){
+      if(!f.outputBudget) cautions.push(f.agent+"："+fzProbe(f));
+    }
     if(it.problem) cautions.push(it.problem+"。");
     $("fzCaution").hidden = !cautions.length; $("fzCaution").textContent = cautions.join(" ");
-    $("fzFeedback").textContent = "恢复前由小八复核冻结哈希、成功侧执行回执与失败侧健康，缺任何一项都会拒绝并说明原因。";
+    $("fzFeedback").textContent = "恢复前会复核冻结哈希、成功侧回执及适用的节点健康条件。其他运行资格要求仍然有效。";
     $("fzRaw").hidden = true; $("fzRaw").textContent = "";
     fzPhase(false); $("fzDialog").showModal();
   });
@@ -495,27 +664,50 @@ const ReviewCenter = (() => {
   function stageBadgeCount(st, kept, frozen, n){
     const pending=(st&&Array.isArray(st.items))?st.items.length:(n||0);
     const keptN=(kept&&Array.isArray(kept.items))?kept.items.length:0;
-    const frozenN=(frozen&&Array.isArray(frozen.items))?frozen.items.length:0;
+    const frozenN=Number.isSafeInteger(frozen?.total) && frozen.total>=0? frozen.total
+      : (frozen&&Array.isArray(frozen.items))?frozen.items.length:0;
     return pending+keptN+frozenN;
   }
-  let badgeSnapshot=null, badgeReadSeq=0, badgeLoading=false;
+  let badgeSnapshot=null, badgeReadSeq=0, badgeLoading=false, badgeStale=false;
+  function markBadgeStale(){
+    ++badgeReadSeq; // A global request started before this failure cannot clear it.
+    badgeStale=true;
+    badge();
+  }
   function badge(){
+    if(badgeStale){
+      const b=$("tabBadge");
+      b.hidden=false;
+      b.textContent="…";
+      b.title="待处理总数读取失败，暂时无法确认。"+(badgeSnapshot?
+        "上次成功更新 "+new Date(badgeSnapshot.readAt).toLocaleTimeString("zh-CN",{hour12:false}):"");
+      return;
+    }
     if(!badgeSnapshot) return;
     const b=$("tabBadge"), all=stageBadgeCount(badgeSnapshot.state, badgeSnapshot.kept, badgeSnapshot.frozen, 0);
-    b.hidden=!all; b.textContent=all;
+    const partial=fzTotal(badgeSnapshot.frozen)===null && badgeSnapshot.frozen?.complete !== true;
+    b.hidden=!all && !partial;
+    b.textContent=partial? (all? all+"+" : "…") : all;
+    b.title=partial? "冻结清单未列全，待处理总数未确认" : "";
   }
   async function refreshBadge(){
     if(!TOKEN || document.hidden || badgeLoading) return;
     badgeLoading=true;
     const mine=++badgeReadSeq;
     try{
-      const [nextState,nextKept,nextFrozen]=await Promise.all([api("state"),api("retained"),api("frozen")]);
+      // Bound all three badge reads together. A hung endpoint must not freeze the last count.
+      const [nextState,nextKept,nextFrozen]=await readQueues("state","retained","frozen");
       if(mine!==badgeReadSeq) return;
-      if(![nextState,nextKept,nextFrozen].every(x=>x&&Array.isArray(x.items))) return;
-      badgeSnapshot={state:nextState,kept:nextKept,frozen:nextFrozen};
+      if(![nextState,nextKept].every(x=>x&&x.ok!==false&&Array.isArray(x.items)) ||
+         nextKept.enumerationOk===false || !validFrozen(nextFrozen))
+        throw new Error("待处理清单不完整");
+      badgeSnapshot={state:nextState,kept:nextKept,frozen:nextFrozen,readAt:Date.now()};
+      badgeStale=false;
       badge();
-    }catch(e){ /* Keep the last complete global snapshot if a source is unavailable. */ }
-    finally{ if(mine===badgeReadSeq) badgeLoading=false; }
+    }catch(e){
+      if(mine===badgeReadSeq){ badgeStale=true; badge(); }
+    }
+    finally{ badgeLoading=false; }
   }
   function steps(n){ [1,2,3].forEach(k=>$("rcStep"+k).classList.toggle("on", k===n)); }
 
@@ -1044,8 +1236,9 @@ const ReviewCenter = (() => {
     if(!TOKEN){ unavailable(); return; }
     const mine = ++refreshSeq;   // 卡07：晚到的轮询响应直接丢弃，不覆盖新 state/详情
     try{
-      const next = await api("state");
+      const next = await readQueues("state");
       if(mine!==refreshSeq) return;
+      if(next?.ok===false || !Array.isArray(next?.items)) throw new Error("待审清单格式错误");
       const previous=state, changed=!previous||previous.revision!==next.revision;
       state = next; renderState();
       refreshBadge();
@@ -1082,6 +1275,7 @@ const ReviewCenter = (() => {
       else if(selected && (force||changed) && !submitting && !$("rcDialog").open) await select(selected);
     }catch(e){
       if(mine!==refreshSeq) return;   // 迟到的失败响应也不改写连接状态
+      markBadgeStale();
       setConn("down","连接中断："+e.message+"。当前内容可能已过期，恢复后请刷新核对。");
       $("rcSave").disabled=true; $("rcReview").disabled=submitting || !packet; $("rcSubmit").disabled=submitting || !packet;
     }
@@ -1137,7 +1331,8 @@ const ReviewCenter = (() => {
   document.addEventListener("visibilitychange",()=>{ if(active()){ refresh(true); refreshValueQueue(); } });
   setInterval(()=>{ if(active()) refresh(); }, 5000);
   setInterval(()=>{ if(active()) refreshValueQueue(); }, 15000);
-  // One complete badge projection refreshes on every tab, including overview.
+  // Initialize the frozen count as unknown; refresh the badge on every tab, including overview.
+  renderFrozen();
   refreshBadge();
   setInterval(refreshBadge, 15000);
   document.addEventListener("visibilitychange",refreshBadge);
@@ -1480,3 +1675,114 @@ const TaskCards = (() => {
 })();
 
 Tabs.show(location.hash.slice(1).split("=")[0] || (new URLSearchParams(location.search).get("candidate")? "review" : "overview"), false);
+
+// Read-only release evidence. Opening this view never runs a test or a model.
+(() => {
+  const root=$("viewGuardrails");
+  if(!root)return;
+  const labels={mapped:"有测试映射",partial:"部分覆盖",human_only:"人工评价"};
+  // Mixed release assets and malformed replies must not revive the previous result.
+  const text=x=>typeof x==="string"&&x.trim().length>0;
+  const strings=xs=>Array.isArray(xs)&&xs.every(text);
+  const digest=x=>typeof x==="string"&&/^[a-f0-9]{64}$/.test(x);
+  const line=x=>Number.isSafeInteger(x)&&x>0;
+  function validRule(r,i){
+    if(!r || r.rule_id!=="B"+String(i+1).padStart(2,"0") || !text(r.title) || !text(r.applies_to) ||
+       !text(r.authority_doc) || typeof r.reference_ok!=="boolean" ||
+       !["mapped","partial","human_only"].includes(r.coverage_level) ||
+       !strings(r.known_gaps) || !strings(r.untested_rules) || !strings(r.tests) || !strings(r.invalid_tests) ||
+       !Array.isArray(r.enforcers) || !r.enforcers.every(e=>e&&text(e.path)&&text(e.function)&&(line(e.line)||e.line===null)) ||
+       !r.test_lines || typeof r.test_lines!=="object" || Array.isArray(r.test_lines) ||
+       !r.tests.every(t=>r.invalid_tests.includes(t)||line(r.test_lines[t])) ||
+       !r.invalid_tests.every(t=>r.tests.includes(t)))return false;
+    if(r.reference!==null && (!r.reference || !text(r.reference.section) ||
+       !line(r.reference.line) || !digest(r.reference.sha256)))return false;
+    if(r.reference_ok && (!r.reference || r.invalid_tests.length || r.enforcers.some(e=>!e.line)))return false;
+    if(i===6)return r.coverage_level==="human_only"&&!r.tests.length&&!r.enforcers.length;
+    if([0,3,22,23].includes(i)&&r.coverage_level!=="partial")return false;
+    if(i===15 && !["readiness","NodeRuntime.readiness"].every(f=>r.enforcers.some(e=>e.function===f)))return false;
+    return r.coverage_level!=="human_only"&&r.enforcers.length>0&&(!r.reference_ok||r.tests.length>0);
+  }
+  function validReport(d){
+    return d && d.schema_version===1 && text(d.release) && digest(d.source_sha256) &&
+      ["candidate","release"].includes(d.binding_mode) && text(d.checked_at) && Number.isFinite(Date.parse(d.checked_at)) &&
+      Array.isArray(d.client_limits) && d.client_limits.length>0 && d.client_limits.every(c=>c&&text(c.client)&&text(c.limit)) &&
+      Array.isArray(d.rules) && d.rules.length===24 && d.rules.every(validRule);
+  }
+  let records=[],generation=0;
+  const add=(node,tag,text,cls="")=>{
+    const item=document.createElement(tag); item.textContent=text; if(cls)item.className=cls;
+    node.append(item); return item;
+  };
+  function draw(){
+    const into=$("guardRows"), filter=$("guardScope").value, query=$("guardQuery").value.trim().toLowerCase();
+    into.replaceChildren();
+    const rows=records.filter(row=>{
+      if(filter==="broken"?row.reference_ok:filter!=="all"&&row.coverage_level!==filter)return false;
+      const fields=[row.rule_id,row.title,row.applies_to,row.authority_doc,...row.known_gaps,...row.untested_rules,...row.tests,
+                      ...row.enforcers.map(x=>x.path+" "+x.function)];
+      return !query||fields.join(" ").toLowerCase().includes(query);
+    });
+    $("guardCount").textContent=records.length?"显示 "+rows.length+" / "+records.length+" 条":"";
+    if(records.length && !rows.length)add(into,"p","未找到匹配项，请调整筛选条件。");
+    rows.sort((a,b)=>Number(a.reference_ok)-Number(b.reference_ok));
+    for(const r of rows){
+      const detail=add(into,"details",""), summary=add(detail,"summary","");
+      add(summary,"code",r.rule_id);add(summary,"span",r.title);
+      add(summary,"small",labels[r.coverage_level]||"未核实",r.coverage_level==="partial"?"guard-issue":"");
+      if(!r.reference_ok)add(summary,"b","引用待核","guard-issue");
+      add(detail,"p","适用动作 · "+r.applies_to);
+      add(detail,"p","第二大脑 / "+r.authority_doc+(r.reference?" · "+r.reference.section+" · 第 "+r.reference.line+" 行":" · 无法定位"));
+      if(r.reference)add(detail,"p","原文文件 SHA-256 · "+r.reference.sha256,"guard-proof");
+      if(r.rule_id==="B18"){
+        add(detail,"p","现行治理 · 以上述原文为准，历史测试标签不代表现行模型。");
+        add(detail,"p","节点设置 · 本页未采集，请到 Agent 池查看。");
+        add(detail,"p","单次任务实际模型 · 本页未采集，请核对具体执行回执。");
+      }
+      for(const g of r.known_gaps)add(detail,"p",g,r.rule_id==="B16"&&g.startsWith("DSH")?"":"guard-issue");
+      if(r.untested_rules.length)add(detail,"p","未覆盖项 · "+r.untested_rules.join("、"));
+      for(const loc of r.enforcers){
+        const label=r.rule_id!=="B16"?"核对位置":loc.function==="readiness"?"就绪判定":"调用入口";
+        add(detail,"p",label+" · "+loc.path+" / "+loc.function+(loc.line?" · 第 "+loc.line+" 行":" · 待核"));
+      }
+      if(!r.tests.length){add(detail,"p","没有自动测试，保留人工评价。");continue;}
+      const list=add(detail,"details","","guard-tests");
+      add(list,"summary","查看 "+r.tests.length+" 个测试映射");
+      const ol=add(list,"ol","");
+      for(const name of r.tests){
+        const missing=r.invalid_tests.includes(name);
+        add(add(ol,"li",""),"code",(missing?"待核 · ":"")+name+(missing?"":" · 第 "+r.test_lines[name]+" 行"),missing?"guard-issue":"");
+      }
+    }
+  }
+  async function reload(){
+    const seq=++generation, clients=$("guardClients"), stamp=$("guardStamp");
+    records=[];draw();clients.replaceChildren();clients.hidden=true;
+    stamp.textContent="正在回读活动发布与治理原文…";
+    const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),12000);
+    try{
+      const resp=await fetch("/api/guardrails",{cache:"no-store",signal:ctrl.signal});
+      if(!resp.ok)throw Error("offline");
+      const data=await resp.json();
+      if(seq!==generation)return;
+      if(!validReport(data))throw Error("incomplete");
+      records=data.rules;
+      for(const c of data.client_limits)add(clients,"li",c.client+" · "+c.limit);
+      clients.hidden=false;
+      const n=k=>records.filter(v=>v.coverage_level===k).length;
+      const tests=records.flatMap(r=>r.tests);
+      stamp.textContent=(data.binding_mode==="candidate"?"隔离候选 · ":"活动发布 · ")+data.release+" · 清单 "+data.source_sha256.slice(0,12)+" · "+new Date(data.checked_at).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})+
+        " 核对（北京时间） · 有测试映射 "+n("mapped")+" · 部分覆盖 "+n("partial")+" · 人工评价 "+n("human_only")+
+        " · 测试关联 "+tests.length+" 项（去重 "+new Set(tests).size+" 项） · 引用待核 "+records.filter(r=>!r.reference_ok).length;
+      draw();
+    }catch(_){
+      if(seq!==generation)return;
+      records=[];draw();clients.hidden=true;clients.replaceChildren();
+      stamp.textContent="底线数据不可用，请检查当前发布绑定、测试清单和本机连接。";
+    }finally{clearTimeout(timer);}
+  }
+  $("guardRefresh").addEventListener("click",reload);
+  $("guardQuery").addEventListener("input",draw);$("guardScope").addEventListener("change",draw);
+  Tabs.onChange(name=>{if(name==="guardrails")reload();else generation++;});
+  if(Tabs.current==="guardrails")reload();
+})();

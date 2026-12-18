@@ -45,7 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from xiaoba_agentos.standby_health import EXTERNAL_FAILURES, coverable_health
 
-from create_manifest import projected_files, projected_sources, review_source
+from create_manifest import collect_entries, projected_files, projected_sources, review_source
 from agentos_version import software_version
 from release_tier import TierError, compute_tier
 # C11-01: one shared cleaner for pool-receipt persistence and vote judgement.
@@ -482,7 +482,20 @@ def _validate_acceptance_payload(payload: dict[str, Any], source_root: Path) -> 
     if review_context.get("release_acceptance") is not True:
         raise RuntimeError(
             "验收任务没有显式声明发布验收（review_context.release_acceptance 不是 true）；"
-            "提交时用 scripts/submit_release_acceptance.py 或 submit --release-acceptance")
+            "请通过 scripts/submit_release_acceptance.py 声明轮次和延期台账并完成独立选席预检")
+    if 'release_review' in snapshot:
+        from xiaoba_agentos.review_binding import verify_snapshot, verify_votes, digest
+        plan = snapshot['release_review']
+        try:
+            if plan['source'] != source_manifest_sha256 or digest(snapshot) != task.get('execution_snapshot_hash'):
+                raise ValueError("审查快照或实际审查稿不一致")
+            verify_snapshot(plan, snapshot, task['prompt'])
+            completed = {item['agent_name'] for item in runs or [] if item['status'] == 'completed'}
+            settlement = payload.get('host_settlement') or {}
+            host_id = (settlement.get('receipt') or {}).get('reviewer_id')
+            verify_votes(plan, completed, host_id, payload.get('pool_nodes', []))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("发版审查身份或材料绑定不符") from exc
     if isinstance(payload.get("host_settlement"), dict):
         return _validate_host_acceptance(payload, source_root, task, snapshot, list(runs or []),
                                          payload["host_settlement"], source_manifest_sha256,
@@ -883,6 +896,115 @@ def run_full_tests(source_root: Path, *, parallel_suites: bool = False) -> int:
     return int(ran.group(1))
 
 
+_FOUR_SUITE_COUNTERS = ("tests", "discovered", "executed", "skipped", "errors", "failures")
+
+
+def _verified_test_manifest(source_root: Path) -> str:
+    manifest_path = source_root / "SOURCE_MANIFEST.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise RuntimeError("four-suite gate requires a regular SOURCE_MANIFEST.json")
+    recorded = manifest_path.read_bytes()
+    actual = {"algorithm": "sha256", "files": collect_entries(source_root)}
+    if json.loads(recorded) != actual or manifest_path.read_bytes() != recorded:
+        raise RuntimeError("four-suite gate source does not match SOURCE_MANIFEST.json")
+    return hashlib.sha256(recorded).hexdigest()
+
+
+def _four_suite_repository(source_root: Path) -> Path:
+    """Match the runner's actual inputs to the files projected into the release."""
+    if source_root.name != "integrated-candidate" or source_root.parent.name != "development":
+        raise RuntimeError("four-suite gate requires the canonical development/integrated-candidate tree")
+    repo_root = source_root.parents[1]
+    expected = {
+        "src/xiaoba_review": repo_root / "development/review-ingress/xiaoba_review",
+        "tests/_external_suites/review_ingress": repo_root / "development/review-ingress/tests",
+        "src/xiaoba_architecture_center": repo_root / "development/architecture-center",
+        "src/xiaoba_monitor_shared": repo_root / "monitor",
+    }
+    projected = {target: path for path, target in projected_sources(source_root)}
+    if any(projected.get(target) != path for target, path in expected.items()):
+        raise RuntimeError("four-suite gate cannot bind canonical paths to all four suite projections")
+    return repo_root
+
+
+def _checked_four_suite_rows(report: dict[str, Any], repository: Path, log_dir: Path,
+                             expected_suites: tuple[str, ...], interpreter: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(report, dict) or report.get("source_tree") != str(repository):
+        raise RuntimeError("four-suite result belongs to a different source tree")
+    rows = report.get("suites")
+    if (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
+            or tuple(row.get("suite") for row in rows) != expected_suites):
+        raise RuntimeError("four-suite result does not contain exactly the required suites")
+    evidence = []
+    for row in rows:
+        name = row["suite"]
+        metrics = row.get("metrics")
+        if (type(row.get("exit_code")) is not int or row["exit_code"] != 0
+                or row.get("timed_out") is not False or not isinstance(metrics, dict)
+                or metrics.get("ok") is not True or metrics.get("suite") != name):
+            reason = metrics.get("reason") if isinstance(metrics, dict) else None
+            raise RuntimeError(f"four-suite gate failed: {name} ({reason or 'invalid result'})")
+        if any(type(metrics.get(key)) is not int or metrics[key] < 0 for key in _FOUR_SUITE_COUNTERS):
+            raise RuntimeError(f"four-suite gate rejects invalid counts: {name}")
+        if (metrics["tests"] != metrics["discovered"] or metrics["executed"] < 1
+                or metrics["tests"] != metrics["executed"] + metrics["skipped"]
+                or metrics["errors"] or metrics["failures"]):
+            raise RuntimeError(f"four-suite gate rejects incomplete or failed execution: {name}")
+        if metrics.get("interpreter") != interpreter:
+            raise RuntimeError(f"four-suite gate interpreter mismatch: {name}")
+        log = log_dir / f"{name}-baseline.log"
+        if (row.get("log_path") != str(log) or log.is_symlink() or not log.is_file()
+                or log.stat().st_size == 0 or sha256(log) != row.get("log_sha256")):
+            raise RuntimeError(f"four-suite gate output log hash mismatch: {name}")
+        evidence.append({"suite": name, **{key: metrics[key] for key in _FOUR_SUITE_COUNTERS},
+                         "log_sha256": row["log_sha256"]})
+    counters = ("tests_run", *_FOUR_SUITE_COUNTERS[1:])
+    if (report.get("ok") is not True or report.get("timed_out") != []
+            or any(type(report.get(aggregate)) is not int
+                   or report[aggregate] != sum(row[key] for row in evidence)
+                   for aggregate, key in zip(counters, _FOUR_SUITE_COUNTERS))):
+        raise RuntimeError("four-suite aggregate does not match verified per-suite results")
+    return evidence
+
+
+def run_bound_release_tests(source_root: Path, *, declared_count: int, result: str) -> dict[str, Any]:
+    """Verified non-patch builds run a fresh, manifest-bound four-suite regression.
+
+    A caller's test count is a cross-check, not the evidence. Logs are written
+    only in this invocation's temporary directory; the package keeps just the
+    verified per-suite counts and log hashes. Accepted optional skips are
+    visible separately and never count as executed tests.
+    """
+    from run_parallel_suites import SUITES, run_suites_parallel
+
+    if result != "passed" or type(declared_count) is not int or declared_count < 1:
+        raise RuntimeError("verified non-patch build requires declared passing tests with a positive count")
+    source_root = source_root.resolve()
+    repository = _four_suite_repository(source_root)
+    require_core_python(source_root)
+    python_path = Path(CORE_PYTHON).resolve(strict=True)
+    if python_path != Path(sys.executable).resolve(strict=True):
+        raise RuntimeError("four-suite gate must run with the builder's pinned interpreter")
+    identity = {"path": str(python_path), "version": list(sys.version_info[:3])}
+    python_sha = sha256(python_path)
+    source_sha = _verified_test_manifest(source_root)
+    with tempfile.TemporaryDirectory(prefix="xb-release-suites-") as temporary:
+        log_dir = Path(temporary)
+        report = run_suites_parallel(repository, SUITES, python_exe=str(python_path), log_dir=log_dir)
+        suites = _checked_four_suite_rows(report, repository, log_dir, SUITES, identity)
+    if _verified_test_manifest(source_root) != source_sha or _four_suite_repository(source_root) != repository:
+        raise RuntimeError("four-suite gate source changed during testing")
+    if sha256(python_path) != python_sha:
+        raise RuntimeError("four-suite gate interpreter changed during testing")
+    count = sum(row["tests"] for row in suites)
+    if count != declared_count:
+        raise RuntimeError(f"verified non-patch build: declared test count {declared_count} "
+                           f"differs from the actual full run ({count})")
+    return {"schema_version": 1, "source_manifest_sha256": source_sha,
+            "interpreter": {**identity, "sha256": python_sha},
+            "suites": suites, "count": count, "executed": sum(row["executed"] for row in suites)}
+
+
 def _release_provider_names(acceptance_evidence: Optional[dict[str, Any]]) -> list[str]:
     """W2-I2: derive actual pool/host reviewer identities from acceptance evidence instead of legacy hardcoded names."""
     if isinstance(acceptance_evidence, dict):
@@ -952,6 +1074,7 @@ def _assemble_package(
     tier_record: Optional[dict[str, Any]],
     patch_tier: bool,
     acceptance_evidence: Optional[dict[str, Any]],
+    test_receipt: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """把整包写进 staging，返回将要落盘的 RELEASE.json 内容。不碰目标位置。"""
     agentos_target = staging / "agentos"
@@ -1092,6 +1215,10 @@ def _assemble_package(
         "final_publish_requires_human": True,
         "known_external_issues": list(args.known_external_issue),
     }
+    if test_receipt is not None:
+        if test_receipt["source_manifest_sha256"] != release["agentos_source_manifest_sha256"]:
+            raise RuntimeError("four-suite receipt does not match the assembled release source")
+        release["tests"]["four_suite_receipt"] = test_receipt
     if tier_record is not None:
         release["release_tier"] = tier_record
     (staging / "RELEASE.json").write_text(
@@ -1112,6 +1239,7 @@ def build(args: argparse.Namespace) -> dict:
             "release preflight failed: " + "; ".join(i["message"] for i in syntax_report["issues"])
         )
     acceptance_evidence = None
+    test_receipt = None
     tier_record = release_tier_record(getattr(args, "previous_release", None), source_root)
     patch_tier = tier_record is not None and tier_record["tier"] == "patch"
     if args.acceptance_complete and patch_tier:
@@ -1128,6 +1256,10 @@ def build(args: argparse.Namespace) -> dict:
         )
         if tier_record is None:
             raise RuntimeError("--acceptance-complete requires --previous-release")
+        test_receipt = run_bound_release_tests(source_root, declared_count=args.test_count, result=args.test_result)
+        review_source_sha = acceptance_evidence.get("source_manifest_sha256")
+        if review_source_sha != test_receipt["source_manifest_sha256"]:
+            raise RuntimeError("independent acceptance and four-suite results are bound to different source")
     target = args.target.resolve()
     if target.exists() and any(target.iterdir()):
         raise RuntimeError(f"target must be absent or empty: {target}")
@@ -1138,7 +1270,7 @@ def build(args: argparse.Namespace) -> dict:
     published = False
     try:
         release = _assemble_package(
-            args, source_root, staging, tier_record, patch_tier, acceptance_evidence
+            args, source_root, staging, tier_record, patch_tier, acceptance_evidence, test_receipt
         )
         os.chmod(staging, 0o755)
         os.replace(staging, target)

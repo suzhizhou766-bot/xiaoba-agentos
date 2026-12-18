@@ -4,6 +4,28 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
+class _WorkerReports:
+    """Log changes at inspection time without confusing a cheap poll with a zero."""
+    def __init__(self):
+        self.last_status = None
+        self.last_roster = None
+
+    def due(self, result, poll_index, heartbeat):
+        key = result.get("status"), result.get("error")
+        roster = result.get("review_nodes")
+        changed = False
+        if isinstance(roster, dict):
+            summary = (roster.get("pool_ready_node_count"), roster.get("selected_pool_vote_count"),
+                       roster.get("route"), roster.get("shortage"),
+                       tuple(node.get("node_id") for node in roster.get("pool_ready_nodes") or ()
+                             if isinstance(node, dict)))
+            changed = summary != self.last_roster
+            self.last_roster = summary
+        emit = changed or key != self.last_status or poll_index % heartbeat == 0
+        self.last_status = key
+        return emit
+
+
 def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -> Optional[int]:
     # Bind live attributes from xiaoba_agentos.cli so test monkeypatches apply verbatim.
     Any = cli.Any
@@ -23,7 +45,7 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
     _health_report = cli._health_report
     _install_service = cli._install_service
     _print = cli._print
-    _render_launchagent = cli._render_launchagent
+    _launchagent_text = cli._launchagent_text
     _secure_directory = cli._secure_directory
     _set_agents = cli._set_agents
     _write_worker_state = cli._write_worker_state
@@ -115,9 +137,21 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
         UnixBridge(Path(args.socket) if args.socket else config.runtime_dir / "agentos.sock", store, config).serve_once()
         return 0
     if args.command == "install-plan":
-        path = _render_launchagent(config)
-        _print({"status": "rendered_only", "path": str(path), "next": f"审核后复制到 ~/Library/LaunchAgents/{path.name} 并执行 launchctl bootstrap"})
-        return 0
+        try:
+            rendered = _launchagent_text(config)
+            output = args.output
+            if output is not None:
+                # Explicit export only; never replace an installed or existing file.
+                with output.open("x", encoding="utf-8") as handle:
+                    handle.write(rendered)
+            destination = Path.home() / "Library" / "LaunchAgents" / "com.xiaoba.agentos.plist"
+            _print({"ok": True, "status": "rendered_only", "path": str(output) if output else None,
+                    "destination": str(destination), "plist": rendered,
+                    "next": "核对预览后由本人执行 install-service；预览不会安装或启动服务"}, True)
+            return 0
+        except (OSError, ValueError) as exc:
+            _print({"ok": False, "status": "blocked", "error": str(exc)}, True)
+            return 1
     if args.command == "install-runner":
         try:
             result = _build_runner_app(config)
@@ -144,7 +178,11 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
     if args.command == "demo":
         demo_config = _demo_config(config)
         demo_store = EventStore(demo_config.database_path)
-        demo_store.initialize()
+        try:
+            demo_store.initialize(allow_migration=False)
+        except (OSError, RuntimeError) as exc:
+            _print({"ok": False, "status": "blocked", "error": str(exc)}, True)
+            return 1
         task_id = demo_store.submit(args.prompt, 1)
         result = Orchestrator(demo_config, demo_store).run_once()
         _print({"task_id": task_id, "production_loop": result, "event_chain": demo_store.verify_event_chain(), "database": str(demo_store.path)}, True)
@@ -186,7 +224,7 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
         signal.signal(signal.SIGINT, stop)
         idle_polls = 0
         total_polls = 0
-        last_report_key = None
+        reports = _WorkerReports()
         while not stopping:
             orch = None
             try:
@@ -233,13 +271,16 @@ def dispatch_maintenance_and_ops(cli: Any, config: Any, store: Any, args: Any) -
                         result["lease_release_skipped"] = "no_claimed_task"
                 except Exception as release_exc:  # noqa: BLE001
                     result["lease_release_error"] = type(release_exc).__name__
-            total_polls += 1
-            report_key = (result.get("status"), result.get("error"))
             heartbeat = max(1, int(config.worker.get("log_heartbeat_polls", 60)))
+            report_due = reports.due(result, total_polls, heartbeat)
+            total_polls += 1
             quiet_statuses = ("idle", "blocked_configuration", "degraded_health", "worker_error", "awaiting_host", "ask_user", "blocked_review_nodes")
-            if result["status"] not in quiet_statuses or report_key != last_report_key or total_polls % heartbeat == 0:
+            if result["status"] not in quiet_statuses or report_due:
+                if isinstance(result.get("review_nodes"), dict):
+                    result = {**result, "review_nodes_checked": True, "review_nodes_reported_at": time.time()}
+                elif result["status"] == "idle":
+                    result = {**result, "review_nodes_checked": False}
                 print(json.dumps(result, ensure_ascii=False), flush=True)
-                last_report_key = report_key
             if result["status"] in quiet_statuses:
                 idle_polls += 1
                 if args.max_idle_polls and idle_polls >= args.max_idle_polls:

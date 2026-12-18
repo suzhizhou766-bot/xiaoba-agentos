@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Official parallel 4-suite baseline runner (Plan A2).
 
-Runs core, ingress, architecture, and monitor concurrently in isolated temporary
-working/temp directories without polluting bytecode or leaking PYTHONPATH.
+Runs core, ingress, architecture, and monitor concurrently with separate
+working/temp directories and bounded suite time. This is test isolation,
+not an OS sandbox; only use an isolated candidate and trusted test code.
 """
 from __future__ import annotations
 
@@ -10,7 +11,9 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 SUITES = ("core", "ingress", "architecture", "monitor")
+DEFAULT_TIMEOUT_SECONDS = 900.0
+_RESULT_PREFIX = "__XIAOBA_SUITE_JSON__="
 
 _CHILD_DRIVER = """
 import json, os, sys, unittest
@@ -45,19 +50,75 @@ sys.path[:0] = [
     str(root),
     str(root.parent),
 ]
+interpreter = {'path': os.path.realpath(sys.executable), 'version': list(sys.version_info[:3])}
 suite_obj = unittest.defaultTestLoader.discover(str(root))
+discovered = suite_obj.countTestCases()
 result = unittest.TextTestRunner(verbosity=1).run(suite_obj)
 out = {
     'suite': suite,
+    'interpreter': interpreter,
     'tests': result.testsRun,
+    'discovered': discovered,
+    'executed': result.testsRun - len(result.skipped),
     'skipped': len(result.skipped),
     'errors': len(result.errors),
     'failures': len(result.failures),
-    'ok': result.wasSuccessful(),
+    'ok': (result.wasSuccessful() and discovered == result.testsRun
+           and result.testsRun > len(result.skipped)),
 }
 print('__XIAOBA_SUITE_JSON__=' + json.dumps(out, ensure_ascii=False), flush=True)
 sys.exit(0 if out['ok'] else 1)
 """
+
+
+def _positive_timeout(seconds: float) -> float:
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
+    return seconds
+
+
+def _as_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+def _suite_metrics(stdout: str, suite: str, timed_out: bool) -> dict[str, Any]:
+    metrics = {
+        "suite": suite, "tests": 0, "discovered": 0, "executed": 0,
+        "skipped": 0, "errors": 0, "failures": 0, "ok": False,
+        "reason": "timed_out" if timed_out else "missing_suite_result",
+    }
+    if timed_out:
+        return metrics
+    for line in reversed(stdout.splitlines()):
+        if not line.startswith(_RESULT_PREFIX):
+            continue
+        try:
+            reported = json.loads(line[len(_RESULT_PREFIX):])
+        except ValueError:
+            return dict(metrics, reason="invalid_suite_result")
+        fields = ("tests", "discovered", "executed", "skipped", "errors", "failures")
+        if (not isinstance(reported, dict) or reported.get("suite") != suite
+                or type(reported.get("ok")) is not bool
+                or any(type(reported.get(key)) is not int or reported[key] < 0 for key in fields)):
+            return dict(metrics, reason="invalid_suite_result")
+        metrics.update({key: reported[key] for key in fields})
+        metrics["interpreter"] = reported.get("interpreter")
+        if metrics["tests"] != metrics["executed"] + metrics["skipped"]:
+            metrics["reason"] = "invalid_suite_result"
+        elif metrics["discovered"] != metrics["tests"]:
+            metrics["reason"] = "discovery_mismatch"
+        elif not metrics["tests"]:
+            metrics["reason"] = "empty_suite"
+        elif not metrics["executed"]:
+            metrics["reason"] = "all_tests_skipped"
+        elif not reported["ok"] or metrics["errors"] or metrics["failures"]:
+            metrics["reason"] = "suite_failed"
+        else:
+            metrics.update(ok=True, reason=None)
+        return metrics
+    return metrics
 
 
 def run_one_suite(
@@ -65,7 +126,10 @@ def run_one_suite(
     source_tree: Path,
     suite: str,
     log_dir: Path | None = None,
+    *,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
+    timeout = _positive_timeout(timeout_seconds)
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"xb-{suite[:3]}-") as sandbox:
         sandbox_path = Path(sandbox)
@@ -76,15 +140,38 @@ def run_one_suite(
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["TMPDIR"] = str(tmp_dir)
-        proc = subprocess.run(
+        timed_out = False
+        # The child owns this new process group. A timeout stops the suite
+        # and in-group helpers, never the caller or the running AgentOS.
+        with subprocess.Popen(
             [python_exe, "-B", "-c", _CHILD_DRIVER, str(source_tree), suite],
             cwd=str(cwd_dir),
             env=env,
-            capture_output=True,
-            text=True,
-        )
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as proc:
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as expired:
+                timed_out = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    out, err = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    # A detached helper may still hold a pipe open. Close our
+                    # descriptors instead of waiting for that unrelated group.
+                    out, err = expired.output, expired.stderr
+                    assert proc.stdout is not None and proc.stderr is not None
+                    proc.stdout.close()
+                    proc.stderr.close()
+            exit_code = 124 if timed_out else proc.returncode
     elapsed = round(time.monotonic() - started, 3)
-    combined_log = (proc.stdout or "") + ("\n" if proc.stdout and proc.stderr else "") + (proc.stderr or "")
+    out, err = _as_text(out), _as_text(err)
+    combined_log = out + ("\n" if out and err else "") + err
     log_bytes = combined_log.encode("utf-8")
     log_sha = hashlib.sha256(log_bytes).hexdigest()
     log_file = None
@@ -93,23 +180,13 @@ def run_one_suite(
         target = log_dir / f"{suite}-baseline.log"
         target.write_bytes(log_bytes)
         log_file = str(target)
-    metrics: dict[str, Any] = {
-        "suite": suite,
-        "tests": 0,
-        "skipped": 0,
-        "errors": 0,
-        "failures": 0,
-        "ok": False,
-    }
-    for line in reversed((proc.stdout or "").splitlines()):
-        if line.startswith("__XIAOBA_SUITE_JSON__="):
-            metrics = json.loads(line.split("=", 1)[1])
-            break
     return {
         "suite": suite,
-        "exit_code": proc.returncode,
+        "exit_code": exit_code,
         "elapsed_seconds": elapsed,
-        "metrics": metrics,
+        "timed_out": timed_out,
+        "timeout_seconds": timeout,
+        "metrics": _suite_metrics(out, suite, timed_out),
         "log_sha256": log_sha,
         "log_path": log_file,
     }
@@ -122,14 +199,20 @@ def run_suites_parallel(
     python_exe: str | None = None,
     log_dir: Path | None = None,
     max_workers: int = 4,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
+    if not suites or len(set(suites)) != len(suites) or any(suite not in SUITES for suite in suites):
+        raise ValueError("suites must be a nonempty sequence of distinct known suites")
+    if max_workers < 1:
+        raise ValueError("max_workers must be positive")
+    timeout_seconds = _positive_timeout(timeout_seconds)
     exe = python_exe or sys.executable
     source = source_tree.resolve()
     wall_start = time.monotonic()
     results_by_name: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(suites)))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(suites))) as pool:
         futs = {
-            pool.submit(run_one_suite, exe, source, name, log_dir): name
+            pool.submit(run_one_suite, exe, source, name, log_dir, timeout_seconds=timeout_seconds): name
             for name in suites
         }
         for fut in concurrent.futures.as_completed(futs):
@@ -143,7 +226,10 @@ def run_suites_parallel(
         "source_tree": str(source),
         "wall_elapsed_seconds": wall_elapsed,
         "serial_sum_seconds": serial_sum,
-        "tests_run": sum(int(item["metrics"].get("tests", 0)) for item in ordered),
+        "tests_run": sum(item["metrics"]["tests"] for item in ordered),
+        "discovered": sum(item["metrics"]["discovered"] for item in ordered),
+        "executed": sum(item["metrics"]["executed"] for item in ordered),
+        "timed_out": [item["suite"] for item in ordered if item["timed_out"]],
         "skipped": sum(int(item["metrics"].get("skipped", 0)) for item in ordered),
         "errors": sum(int(item["metrics"].get("errors", 0)) for item in ordered),
         "failures": sum(int(item["metrics"].get("failures", 0)) for item in ordered),
@@ -157,15 +243,21 @@ def main() -> int:
     parser.add_argument("--suite", action="append", choices=SUITES, help="Specific suite(s); default runs all 4")
     parser.add_argument("--log-dir", type=Path, default=None)
     parser.add_argument("--max-workers", type=int, default=4)
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS,
+                        help="Per-suite timeout, including test discovery (default: 900)")
     args = parser.parse_args()
     selected = tuple(args.suite) if args.suite else SUITES
-    report = run_suites_parallel(
-        args.source_tree,
-        selected,
-        python_exe=sys.executable,
-        log_dir=args.log_dir,
-        max_workers=args.max_workers,
-    )
+    try:
+        report = run_suites_parallel(
+            args.source_tree,
+            selected,
+            python_exe=sys.executable,
+            log_dir=args.log_dir,
+            max_workers=args.max_workers,
+            timeout_seconds=args.timeout_seconds,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1
 

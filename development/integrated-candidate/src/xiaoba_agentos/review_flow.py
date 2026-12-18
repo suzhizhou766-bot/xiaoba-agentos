@@ -95,9 +95,10 @@ def publish_approved_candidate(
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """The one publication path: gate, land, settle.
 
-    Opens the store's publication transaction, which takes the write lock and
-    verifies that the final approval still covers this exact evidence *before*
-    any Vault file, catalog line or index byte is written.  The note and index
+    Takes the bounded publication file locks before opening the store write
+    transaction, the same order as formal review and content synchronization.
+    The transaction verifies that final approval still covers the exact evidence
+    *before* any Vault file, catalog line or index byte is written.  The note and index
     are written inside that lock and the database is settled on the same
     connection, so a concurrent re-registration or review cannot slip between
     the check and the settlement, and a refusal leaves the Vault and index
@@ -114,9 +115,10 @@ def publish_approved_candidate(
     bridge = MemoryBridge(config)
     result: Optional[Dict[str, Any]] = None
     try:
-        with store.publication_transaction(task_id, reviewed_sha256) as publication:
-            result = bridge.publish_candidate(task_id, reviewed_sha256)
-            published = publication.settle(result["path"])
+        with bridge._publication_lock():
+            with store.publication_transaction(task_id, reviewed_sha256) as publication:
+                result = bridge._publish_candidate_unlocked(task_id, reviewed_sha256)
+                published = publication.settle(result["path"])
     except PublicationUncertain:
         raise
     except Exception:
@@ -523,10 +525,15 @@ def execute_review(
                             task_id,
                             "rejected_note_archive",
                             [{"task_id": task_id, "error": archive["error"]}],
-                            f"agentos memory-retire {task_id} --reason <reason>",
+                            f"xiaoba memory-rejected-archive {task_id} --plan",
+                            manual_action=True,
                         ),
                         **result,
                         "status": "reconciliation_required",
+                        "recovery_hint": (
+                            "终审驳回已记录。请先按任务编号生成只读归档核对，不重新裁决或执行退役；"
+                            "已有历史笔记不能自动移动。"
+                        ),
                     }
                 )
         try:

@@ -36,10 +36,26 @@
     const nodes=state?.nodes.filter(n=>!n.removed)||[],enabled=nodes.filter(n=>n.enabled).length;
     element('p',state?enabled+' 开启 / '+nodes.length+' 节点 · 本机':'节点服务未连接',column).className='ap-caption';
     if(state && nodes.length===0)element('p','当前开启并通过测试的独立审查节点不足 2 个，这次不派审查。请先添加节点。',column).className='ap-caption';
+    const retest = nodes.filter(n => n.enabled && n.readiness?.reason === 'test_required'
+      && n.readiness.retest_reason === 'runner_changed');
+    if(retest.length) element('p', '执行器已变化，以下节点需重新测试运行（可能消耗额度）：'
+      +retest.map(n=>n.name).join('、'), column).className='ap-caption';
+    function qualification(node){
+      const waiting=node.interface==='tmux' && node.tmux_jobs?.some(j=>j.status==='waiting_user_agent');
+      if(!node.enabled) return waiting?'已关闭 · 等待用户/Agent':'已关闭';
+      if(node.interface==='tmux') return waiting?'等待用户/Agent':'用户在场 · 仅协作';
+      const r=node.readiness;
+      if(r?.reason==='cooldown') return '冷却中 · 可重测';
+      if(r?.ready) return '已测试 · 可直接运行';
+      if(r?.retest_reason==='login_check_required') return '上次测试提示核对登录';
+      if(r?.retest_reason==='runner_changed') return '执行器变化 · 需重测';
+      if(r?.retest_reason==='spec_changed') return '设置变化 · 需重测';
+      return '待测试 / 需接线';
+    }
     for(const node of nodes){
       const card=element('div',undefined,column);card.className='ap-card'+(node.enabled?' ap-enabled':'');card.dataset.nodeId=node.node_id;
-      const main=action(card,'',()=>pool.open(node),'ap-node-main');main.dataset.nodeId=node.node_id;main.setAttribute('aria-label','设置 '+node.name);main.title=node.name+' · '+node.agent+' · '+(node.model||(node.interface==='cli'?(node.agent_type==='dsh'?'由 DSH 桌面配置决定':'由 CLI 当前配置决定'):'模型未登记'));element('strong',node.name,main);element('span',node.model||(node.interface==='cli'?(node.agent_type==='dsh'?'由 DSH 桌面配置决定':'由 CLI 当前配置决定'):'模型未登记'),main);
-      element('span',node.interface==='tmux'?(node.tmux_jobs?.some(j=>j.status==='waiting_user_agent')?'等待用户/Agent':node.enabled?'用户在场 · 仅协作':'已关闭'):node.readiness?.ready?'已测试 · 可直接运行':node.enabled?'待测试 / 需接线':'已关闭',main);
+      const main=action(card,'',()=>pool.open(node),'ap-node-main');main.dataset.nodeId=node.node_id;main.setAttribute('aria-label','设置 '+node.name);main.title=node.name+' · '+node.agent+' · '+(node.model||(node.interface==='cli'?('未登记模型'):'模型未登记'));element('strong',node.name,main);element('span',node.model||(node.interface==='cli'?('未登记模型'):'模型未登记'),main);
+      element('span',qualification(node),main);
       const toggle=action(card,'',()=>pool.toggle(node),'ap-toggle');toggle.dataset.nodeId=node.node_id;toggle.setAttribute('role','switch');toggle.setAttribute('aria-label','启用 '+node.name);toggle.setAttribute('aria-checked',String(node.enabled));toggle.title=node.enabled?'关闭节点':'开启节点';toggle.disabled=!writable;
     }
     action(column,'＋ 添加节点',()=>pool.add(),'ap-add').disabled=!writable;

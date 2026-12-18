@@ -70,7 +70,7 @@
     "local_qoder": {
       "driver": "qoder",
       "selection": "qodercli_settings",
-      "settings_path": "/Users/suzhizhou/.qoder/settings.json"
+      "settings_path": "~/.qoder/settings.json"
     }
   },
   "agents": [

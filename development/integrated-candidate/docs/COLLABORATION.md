@@ -1,4 +1,4 @@
-# v1.6.27 Agent 池分工与审核
+# v1.6.34 Agent 池分工与审核
 
 Assignments 必须且只能包含这次选中的协作节点，每个节点一条。协作节点和审查节点都由用户在 Agent 池设定，没有默认名单，也没有备用补位。同一任务里协作过的节点不能审查；没有协作节点时不排队。
 
@@ -72,3 +72,7 @@ and a `retired` memory can never reach an Agent context even if a Vault file is 
 With `memory.publish_enabled=false` publication fails before any file write, so it cannot
 substitute for human review. Use `agentos memory-receipt <task_id>` to audit the recorded
 approvals and the current promotion state.
+
+## 评分异常
+
+本版的重复提交保护限于价值评分。暂时读不到材料时暂停该项，恢复后核验原绑定。已经失效的请求仅保留审查材料和时间线。两份有效回执仍由独立节点提供，进入初审不代表用户批准。普通任务的交付条件不变。

@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -37,11 +38,96 @@ def file_identity(path):
     except OSError: return {'path':str(resolved),'exists':False,'dev':None,'ino':None}
     return {'path':str(resolved),'exists':True,'dev':int(st.st_dev),'ino':int(st.st_ino)}
 
+def _fast_navigation():
+    """The review note mirrors the queue unless the creative fast track is released.
+
+    Imported lazily on purpose: this asset module must stay importable on its own,
+    and a build without the creative track must behave exactly like the shipped
+    default, i.e. keep writing the dynamic mirror.
+    """
+    try:
+        from ..creative_track import FAST_POLICY_RELEASED
+    except ImportError:
+        return False
+    return FAST_POLICY_RELEASED is True
+
+
+@contextlib.contextmanager
+def publication_lock(runtime):
+    # Same order as MemoryBridge: runtime directory then existing publication lock.
+    deadline = time.monotonic() + 8
+    def take(fd):
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('另一个内容发布或版本切换仍在执行，请稍后重试') from None
+                time.sleep(min(0.05, remaining))
+    fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        take(fd)
+        fd_lock = os.open(runtime / 'memory-publication.lock',
+                          os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            take(fd_lock)
+            yield
+        finally:
+            os.close(fd_lock)
+    finally:
+        os.close(fd)
+
+
 def atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name('.'+path.name+'.'+uuid.uuid4().hex+'.tmp')
     temporary.write_text(text, encoding='utf-8'); os.chmod(temporary, 0o600)
     os.replace(temporary, path)
+
+def regular_digest(folder, name):
+    """Refuse redirects, special files, races and unbounded reads. Never return body text."""
+    if folder.is_symlink() or folder.parent.is_symlink() or Path(name).name != name:
+        return None
+    try:
+        path = folder/name
+        prior = path.lstat()
+        if not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1 or prior.st_size > 4*1024*1024:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(prior, opened):
+                return None
+            data = stream.read(4*1024*1024 + 1)
+            after = path.lstat()
+            if (not os.path.samestat(prior, after) or len(data) != prior.st_size
+                    or prior.st_ctime_ns != after.st_ctime_ns or prior.st_mtime_ns != after.st_mtime_ns):
+                return None
+            return hashlib.sha256(data).hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def unresolved_files(folder, names, pending):
+    """Only a unique, verified triple explains a file outside memory_candidates."""
+    if not isinstance(pending, list) or any(not isinstance(r, dict) for r in pending):
+        return names
+    remaining = []
+    for name in names:
+        path = folder/name
+        rows = [r for r in pending if r.get('task_id') == path.stem or r.get('staged_path') == str(path)]
+        if len(rows) == 1:
+            row = rows[0]
+            expected = row.get('candidate_sha256')
+            if (row.get('queue_status') == 'awaiting_value_review'
+                    and row.get('task_id') == path.stem and row.get('staged_path') == str(path)
+                    and expected and regular_digest(folder, name) == expected):
+                continue
+        remaining.append(name)
+    return remaining
+
 
 class Center:
     def __init__(self, root=ROOT, port=8797, config_path=None):
@@ -112,8 +198,9 @@ class Center:
             candidates=[dict(r) for r in conn.execute('SELECT mc.*,t.prompt FROM memory_candidates mc JOIN tasks t ON t.id=mc.task_id ORDER BY mc.created_at')]
             reviews=[dict(r) for r in conn.execute('SELECT id,task_id,stage,decision,candidate_sha256,created_at FROM memory_reviews ORDER BY created_at')]
             holds=conn.execute("SELECT count(*) FROM constraint_holds WHERE status='pending'").fetchone()[0]
-        known={Path(x['staged_path']).name for x in candidates}
-        orphans=[p.name for p in (self.root/'.runtime/memory-outbox').glob('*.md') if p.name not in known]
+        folder = self.db.parent/'memory-outbox'
+        known = {x['staged_path'] for x in candidates}
+        orphans = [p.name for p in folder.glob('*.md') if str(p) not in known]
         return candidates,reviews,holds,sorted(orphans)
 
     @staticmethod
@@ -166,12 +253,13 @@ class Center:
     def state(self):
         candidates,reviews,holds,orphans=self.snapshot()
         views=self.workflow_views()
+        orphans=unresolved_files(self.db.parent/'memory-outbox', orphans, views.pop('_staging', None))
         for candidate in candidates: candidate['experience_validation']=views.get(candidate['task_id'])
         return {'ok':True,'items':[self.item(x) for x in candidates if x['status'] in PENDING]+[self.item(x) for x in views.get('_formal',[]) if x['status'] not in {'approved','rejected','withdrawn'}],
                 'total':len(candidates),'reviews':reviews[-30:], 'holds':holds,'orphans':orphans,
                 'sync':self.sync_status,'release':self.binding.get('current_release'),
                 'updated':time.strftime('%Y-%m-%d %H:%M:%S'), 'csrf':self.csrf,
-                'revision':digest([(x['task_id'],x['status'],x['updated_at'],x['evidence_sha256']) for x in candidates]+reviews+[views])}
+                'revision':digest([(x['task_id'],x['status'],x['updated_at'],x['evidence_sha256']) for x in candidates]+reviews+[views,orphans])}
 
     def detail(self,task_id):
         for x in self.workflow_views(task_id).get('_formal',[]):
@@ -194,43 +282,70 @@ class Center:
         with self.lock:
             candidates,reviews,holds,orphans=self.snapshot()
             metadata=[{k:x[k] for k in ('task_id','status','evidence_sha256','updated_at')} for x in candidates]
-            fingerprint=digest([metadata,reviews,holds,orphans])
-            if not force and fingerprint==self.last_fingerprint and self.sync_status.get('ok'): return
+            # Pending files require validation even if the last event hash is unchanged.
+            # Cache only the final projection before touching the vault or its index.
+            folder = self.db.parent/'memory-outbox'
+            fingerprint=digest([metadata,reviews,holds,bool(orphans)])
+            if not orphans and not force and fingerprint==self.last_fingerprint and self.sync_status.get('ok'): return
             try:
                 binding=self.verify()
                 views=self.workflow_views()
+                staging = views.pop('_staging', None)
+                orphans = unresolved_files(folder, orphans, staging)
+                projection = digest([metadata, reviews, holds, orphans])
+                if not force and self.sync_status.get('ok') and getattr(self, '_published_view', None) == projection:
+                    self.last_fingerprint = fingerprint
+                    return
                 for candidate in candidates: candidate['experience_validation']=views.get(candidate['task_id'])
                 note=self.vault/'70_复利规则/待审队列.md'; parent=self.vault/'70_复利规则.md'
                 stamp=time.strftime('%Y-%m-%d %H:%M:%S')
                 pending=[x for x in candidates if x['status'] in PENDING]
-                lines=['---','id: "review-queue"','type: "operational-view"','parent: "learning"','status: "active"','authority: false',f'last_verified: "{stamp}"','---','','# 待审队列与裁决回执','',
-                       '这是 AgentOS 数据库的动态导航镜像。审核事实以数据库及完整证据哈希为准；下表不代表长期经验。',
-                       f'[打开小八裁决中心]({self.url}/) · 当前活动版本 {binding["current_release"]}',
-                       f'同步时间：{stamp}；待处理 {len(pending)} 条；全部候选 {len(candidates)} 条。','',
-                       '新候选和审核事件发生后自动同步。候选正文与用户意见只在本机裁决中心查看。方法类初审通过后须完成隔离试验与独立双审，再由用户终审；规则和旧流程候选保留两次人工裁决。终审发布沿用正式敏感检查及索引校验。','',
-                       '## 候选索引','| 候选编号 | 状态 | 完整证据哈希 |','|---|---|---|']
-                for x in candidates:
-                    lines.append(f'| [{x["task_id"]}]({self.url}/?candidate={x["task_id"]}) | {self.item(x)["status_label"]} | `{x["evidence_sha256"]}` |')
-                lines+=['','## 裁决回执','| 回执 ID | 候选编号 | 阶段 / 决定 |','|---|---|---|']
-                for x in reviews:
-                    lines.append(f'| `{x["id"]}` | [{x["task_id"]}]({self.url}/?candidate={x["task_id"]}) | {x["stage"]} / {x["decision"]} |')
-                lines+=['',f'待核查：格式约束暂存 {holds} 条；无数据库记录的候选文件 {len(orphans)} 个。',
-                        '孤儿文件不自动补成候选，不参与裁决。','']
-                lockpath=self.root/'.runtime/memory-publication.lock'
-                with lockpath.open('a') as lock:
-                    fcntl.flock(lock,fcntl.LOCK_EX)
+                if _fast_navigation():
+                    # Only the released creative fast track keeps the queue out of the
+                    # note: there the local UI owns live queue state. In the shipped
+                    # default (fast track closed) the note stays the dynamic mirror, so
+                    # a candidate's status and evidence hash remain readable offline.
+                    lines=['---','id: "review-queue"','type: "operational-view"','parent: "learning"',
+                           'status: "active"','authority: false','---','',
+                           '[打开小八裁决中心的实时待审队列](http://127.0.0.1:8799/#review)','']
+                else:
+                    lines=['---','id: "review-queue"','type: "operational-view"','parent: "learning"','status: "active"','authority: false',f'last_verified: "{stamp}"','---','','# 待审队列与裁决回执','',
+                           '这是 AgentOS 数据库的动态导航镜像。审核事实以数据库及完整证据哈希为准；下表不代表长期经验。',
+                           f'[打开小八裁决中心]({self.url}/) · 当前活动版本 {binding["current_release"]}',
+                           f'同步时间：{stamp}；待处理 {len(pending)} 条；全部候选 {len(candidates)} 条。','',
+                           '新候选和审核事件发生后自动同步。候选正文与用户意见只在本机裁决中心查看。方法类初审通过后须完成隔离试验与独立双审，再由用户终审；规则和旧流程候选保留两次人工裁决。终审发布沿用正式敏感检查及索引校验。','',
+                           '## 候选索引','| 候选编号 | 状态 | 完整证据哈希 |','|---|---|---|']
+                    for x in candidates:
+                        lines.append(f'| [{x["task_id"]}]({self.url}/?candidate={x["task_id"]}) | {self.item(x)["status_label"]} | `{x["evidence_sha256"]}` |')
+                    lines+=['','## 裁决回执','| 回执 ID | 候选编号 | 阶段 / 决定 |','|---|---|---|']
+                    for x in reviews:
+                        lines.append(f'| `{x["id"]}` | [{x["task_id"]}]({self.url}/?candidate={x["task_id"]}) | {x["stage"]} / {x["decision"]} |')
+                    lines+=['',f'待核查：格式约束暂存 {holds} 条；未能核对登记信息的候选文件 {len(orphans)} 个。',
+                            '孤儿文件不自动补成候选，不参与裁决。','']
+                with publication_lock(self.root/'.runtime'):
+                    if any(p.is_symlink() or p.resolve()!=p or
+                           (p.exists() and (not p.is_file() or p.stat().st_nlink!=1)) for p in (note,parent)):
+                        raise RuntimeError('待审导航目标不安全')
                     content=parent.read_text(); link='[[70_复利规则/待审队列]]'
+                    if content.count(link)>1: raise RuntimeError('待审队列父链接重复')
                     if link not in content: atomic(parent,content.rstrip()+'\n- '+link+'\n')
-                    atomic(note,'\n'.join(lines))
+                    navigation='\n'.join(lines)
+                    if not note.exists() or note.read_text()!=navigation:
+                        atomic(note,navigation)
                     script=Path(binding['release_dir'])/'agentos/scripts/build_knowlp_index.py'
-                    args=[sys.executable,str(script),'--vault',str(self.vault),'--graph-dir',str(self.graph)]
-                    for command in [args,args+['--verify']]:
-                        result=subprocess.run(command,capture_output=True,text=True,timeout=60)
-                        if result.returncode: raise RuntimeError('第二大脑索引校验失败：'+result.stderr[-600:])
+                    ledger=self.root/'.runtime/memory-retained/retained-objects.jsonl'
+                    args=[sys.executable,str(script),'--vault',str(self.vault),'--graph-dir',str(self.graph),
+                          '--retained-ledger',str(ledger)]
+                    verify=args+['--verify']
+                    if subprocess.run(verify,capture_output=True,text=True,timeout=60).returncode:
+                        for command in (args,verify):
+                            result=subprocess.run(command,capture_output=True,text=True,timeout=60)
+                            if result.returncode: raise RuntimeError('第二大脑索引校验失败')
                     # Independently confirm the index really contains the canonical page.
                     meta=json.loads((self.graph/'meta_index.json').read_text())
                     if '70_复利规则/待审队列.md' not in json.dumps(meta,ensure_ascii=False):
                         raise RuntimeError('索引缺少待审队列原文引用')
+                self._published_view=projection
                 self.last_fingerprint=fingerprint
                 self.sync_status={'ok':True,'state':'synced','at':stamp,'pending':len(pending),'note':str(note),'index_sha256':hashlib.sha256((self.graph/'meta_index.json').read_bytes()).hexdigest()}
             except Exception as exc:

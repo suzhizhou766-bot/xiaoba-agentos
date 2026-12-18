@@ -16,8 +16,14 @@ import time
 import unittest
 import urllib.request
 
-CORE = Path('/Users/suzhizhou/Documents/小八AgentOS/xiaoba-agentos/development/integrated-candidate')
-INGRESS = CORE.parent / 'review-ingress/xiaoba_review'
+# Test the core paired with this candidate, never a different local checkout.
+HERE = Path(__file__).resolve()
+if HERE.parent.parts[-3:] == ('src', 'xiaoba_monitor_shared', 'tests'):
+    CORE = HERE.parents[3]
+    INGRESS = CORE / 'src/xiaoba_review'
+else:
+    CORE = HERE.parents[2] / 'development/integrated-candidate'
+    INGRESS = CORE.parent / 'review-ingress/xiaoba_review'
 PYTHON = '/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14'
 MONITOR = Path(__file__).resolve().parents[1]
 
@@ -31,7 +37,8 @@ def release_fixture(root):
     release = root / 'releases/vtest'
     project = release / 'agentos'
     ignore = shutil.ignore_patterns('__pycache__', '*.pyc')
-    shutil.copytree(CORE / 'src', project / 'src', ignore=ignore)
+    shutil.copytree(CORE / 'src', project / 'src',
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'xiaoba_review'))
     shutil.copytree(INGRESS, project / 'src/xiaoba_review', ignore=ignore)
     for name in ('README.md', 'pyproject.toml', '.gitignore', 'CAPABILITY.json'):
         shutil.copy2(CORE / name, project / name)

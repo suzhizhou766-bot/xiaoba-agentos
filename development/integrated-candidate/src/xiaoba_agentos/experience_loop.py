@@ -565,6 +565,15 @@ def record_delivery(store, value, *, authority=None):
         if decision == 'withdraw':
             delivery['withdraws_delivery_event_id'] = latest['event_id']
         delivery_id = store._append_event_tx(conn, None, "task.delivery_recorded", delivery)
+        # Receipt provenance remains distinct from approval to publish a method.
+        real = value.get("real_task") or {}
+        if decision == "accept" and real.get("creative_use_sha256"):
+            from .creative_track import FAST_POLICY_RELEASED
+            if FAST_POLICY_RELEASED:
+                store._append_event_tx(conn, None, "memory.fast_track_basis", {
+                    "delivery_event": delivery_id, "input_sha256": delivery["input_sha256"],
+                    "task": value["real_task_id"], "application_sha256": real["creative_use_sha256"],
+                    "channel": authority.channel})
         for candidate_id in sorted({a["candidate_id"] for a in pending}):
             candidate_applications = [a for a in pending if a["candidate_id"] == candidate_id]
             attach_delivery_tx(store, conn, candidate_id, delivery_id, candidate_applications)

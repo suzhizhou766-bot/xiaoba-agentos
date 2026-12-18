@@ -1,9 +1,12 @@
 """W4-P3: EventStore task submission, lease lifecycle, agent runs, health, and freeze/resume methods."""
 from __future__ import annotations
 
+import base64
+import binascii
 import fcntl
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import time
@@ -15,6 +18,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional
 from zoneinfo import ZoneInfo
 
 from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
+from .task_context import validate_task_input
 from .store_common import (
     LeaseLostError,
     _canonical,
@@ -41,6 +45,41 @@ from .store_common import (
 )
 
 
+# A single status policy shared by the read projection and the transactional
+# resume/abandon gates. Historical auto-repair uses the second value.
+FROZEN_TASK_STATUSES = ("frozen_paused", "resume_ready")
+FROZEN_TASK_PAGE_LIMIT = 100
+_FROZEN_CURSOR_MAX = 768
+_FROZEN_DETAILS_LIMIT = 64 * 1024
+
+
+def _frozen_task_id(value: str) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 128 and all(ord(ch) >= 32 and ch != "\x7f" for ch in value)
+
+
+def _frozen_page_cursor(created_at: float, task_id: str) -> str:
+    token = json.dumps([1, created_at, task_id], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.urlsafe_b64encode(token).decode("ascii").rstrip("=")
+
+
+def _decode_frozen_page_cursor(cursor: str) -> tuple[float, str]:
+    try:
+        if not isinstance(cursor, str) or not 0 < len(cursor) <= _FROZEN_CURSOR_MAX:
+            raise ValueError
+        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        token = json.loads(raw)
+        if not isinstance(token, list) or len(token) != 3 or type(token[0]) is not int or token[0] != 1:
+            raise ValueError
+        _, created, task_id = token
+        if type(created) not in (int, float) or not math.isfinite(created) or not _frozen_task_id(task_id):
+            raise ValueError
+        if _frozen_page_cursor(created, task_id) != cursor:
+            raise ValueError
+        return float(created), task_id
+    except (ValueError, TypeError, UnicodeError, OverflowError, binascii.Error):
+        raise ValueError("冻结任务分页游标无效，请回到第一页。") from None
+
+
 class TaskStoreMixin:
     def submit(
         self,
@@ -54,6 +93,16 @@ class TaskStoreMixin:
         provenance: Optional[Dict[str, Any]] = None,
     ) -> str:
         snapshot = snapshot or {"prompt": prompt}
+        # New-task backstop for SDK callers as well as the CLI. Limit this
+        # policy to the raw prompt and explicitly supplied context, never to
+        # historical snapshots or unrelated derived evidence/metadata.
+        context = snapshot.get("task_context")
+        if isinstance(context, dict):
+            context = context.get("text")
+        validate_task_input(prompt, context=context if isinstance(context, str) else "")
+        snapshot_prompt = snapshot.get("prompt")
+        if isinstance(snapshot_prompt, str) and snapshot_prompt != prompt:
+            validate_task_input(snapshot_prompt)
         snapshot_json = _canonical(snapshot)
         snapshot_hash = hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
         with self.connect() as conn:
@@ -72,10 +121,12 @@ class TaskStoreMixin:
                     # back.  A key reused for different content is a caller bug,
                     # not a retry, and must never be answered with a task that
                     # froze different input.
+                    ordinary_intake_replay = idempotency_key.startswith("intake:")
                     if (
                         existing["prompt"] != prompt
-                        or _submitted_content(json.loads(existing["execution_snapshot_json"] or "{}"))
-                        != _submitted_content(snapshot)
+                        or _submitted_content(json.loads(existing["execution_snapshot_json"] or "{}"),
+                                              ordinary_intake_replay=ordinary_intake_replay)
+                        != _submitted_content(snapshot, ordinary_intake_replay=ordinary_intake_replay)
                     ):
                         raise ValueError(
                             f"idempotency key {idempotency_key!r} is already used by a task "
@@ -83,6 +134,13 @@ class TaskStoreMixin:
                         )
                     return str(existing["id"])
             now = time.time()
+            if 'release_review' in snapshot:
+                from .review_binding import review_seats, require, verify_snapshot
+                plan = snapshot['release_review']
+                verify_snapshot(plan, snapshot, prompt)
+                current = review_seats(conn, list(plan['pool']), plan['authors'],
+                                       plan['executors'], plan['work_task_id'], plan['host'])
+                require(all(plan[k] == v for k, v in current.items()), '入队时审查资格发生变化')
             task_id = str(uuid.uuid4())
             # `strategy_version` is kept on the row as history only. Strategy
             # evolution was retired on 2026-10-11, so every new task records the
@@ -140,7 +198,17 @@ class TaskStoreMixin:
                 if not moved:
                     continue
                 interrupted = conn.execute("UPDATE agent_runs SET status='interrupted',error=?,finished_at=? WHERE task_id=? AND status='running'", ("worker lease expired; run outcome is unknown", now, row["id"])).rowcount
-                self._append_event_tx(conn, row["id"], "task.lease_recovered", {"interrupted_runs": interrupted})
+                task = conn.execute("SELECT * FROM tasks WHERE id=?", (row["id"],)).fetchone()
+                exhausted = task["attempts"] >= task["max_attempts"]
+                self._append_event_tx(conn, row["id"], "task.lease_recovered", {
+                    "interrupted_runs": interrupted, "attempt": task["attempts"],
+                    "max_attempts": task["max_attempts"],
+                    "next_status": "frozen_paused" if exhausted else "retry",
+                })
+                if exhausted:
+                    # The UPDATE above acquired the write lock and fenced stale recovery.
+                    # Nothing can observe the intermediate retry row before it is frozen.
+                    self._freeze_exhausted_lease_tx(conn, task, now)
                 recovered += 1
             return recovered
 
@@ -274,9 +342,21 @@ class TaskStoreMixin:
             # value captured before the wait can produce a lease that is
             # already expired by the time this method returns.
             now = time.time()
-            row = conn.execute("SELECT * FROM tasks WHERE status IN ('pending','retry') AND run_after<=?" + (" AND id=?" if task_id else "") + " ORDER BY priority DESC, created_at ASC LIMIT 1", (now,task_id) if task_id else (now,)).fetchone()
-            if not row:
-                return None
+            sql = (
+                "SELECT * FROM tasks WHERE status IN ('pending','retry') AND run_after<=?"
+                + (" AND id=?" if task_id else "")
+                + " ORDER BY priority DESC, created_at ASC LIMIT 1"
+            )
+            while True:
+                row = conn.execute(sql, (now, task_id) if task_id else (now,)).fetchone()
+                if not row:
+                    return None
+                if row["attempts"] < row["max_attempts"]:
+                    break
+                # An older release may have left an exhausted row queued. Only
+                # normalize it when selected for a new lease; leave ordinary
+                # dispatch waits (e.g. host backfill) to the scheduler.
+                self._freeze_exhausted_lease_tx(conn, row, now)
             attempts = row["attempts"] + 1
             lease_until = now + lease_seconds
             conn.execute("UPDATE tasks SET status='running',attempts=?,lease_until=?,updated_at=? WHERE id=?", (attempts, lease_until, now, row["id"]))
@@ -293,11 +373,44 @@ class TaskStoreMixin:
                 conn.execute("BEGIN IMMEDIATE")
                 if not self._lease_live_tx(conn, task_id, expected_attempt):
                     raise LeaseLostError("task lease lost before agent run")
+                binding = (metadata or {}).get("seat_binding")
+                if binding is not None:
+                    from .pool_dispatch import pool_source_fingerprint
+                    from .pool_faults import stale_worker_seat
+
+                    row = conn.execute(
+                        "SELECT execution_snapshot_hash, execution_snapshot_json FROM tasks WHERE id=?", (task_id,)
+                    ).fetchone()
+                    source_row = conn.execute("SELECT data FROM ri_sources WHERE id=?", (agent_name,)).fetchone()
+                    root_row = conn.execute(
+                        "SELECT payload_json FROM events WHERE event_type='agent_pool.workspace_bound' ORDER BY rowid DESC LIMIT 1"
+                    ).fetchone()
+                    try:
+                        source = json.loads(source_row[0]) if source_row else {}
+                        node = source.get("node") or {}
+                        root = json.loads(root_row[0])["root"] if root_row else self.path.parent / "agent-workspaces"
+                        exact = {key: value for key, value in binding.items() if key != "sha256"}
+                        if (binding["version"] != 1 or binding["task_id"] != task_id or binding["node_id"] != agent_name
+                                or binding["attempt"] != expected_attempt or binding["snapshot_sha256"] != row[0]
+                                or hashlib.sha256(row[1].encode()).hexdigest() != row[0]
+                                or binding["sha256"] != hashlib.sha256(_canonical(exact).encode()).hexdigest()
+                                or not node.get("enabled") or node.get("removed")
+                                or node.get("test_running") or node.get("interface") != "cli"
+                                or binding["workspace_sha256"] != hashlib.sha256(str(root).encode()).hexdigest()
+                                or binding["pool_source_sha256"] != pool_source_fingerprint(source)):
+                            raise ValueError("stale binding")
+                    except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError):
+                        raise stale_worker_seat() from None
             conn.execute(
                 "INSERT INTO agent_runs(id,task_id,agent_name,status,created_at) VALUES(?,?,?,?,?)",
                 (run_id, task_id, agent_name, "running", time.time()),
             )
             payload = {"agent": agent_name, "run_id": run_id}
+            if metadata and "pool_source_ref" in metadata:
+                from .pool_faults import cooldown
+                if cooldown(conn, agent_name):
+                    from .adapters import PermanentAdapterError
+                    raise PermanentAdapterError("节点冷却中，请在监看中心复核后测活")
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name='ri_sources'").fetchone():
                 source = conn.execute('SELECT data FROM ri_sources WHERE id=?',(agent_name,)).fetchone()
                 if source:
@@ -347,6 +460,8 @@ class TaskStoreMixin:
             )
             receipt_path = self.path.parent / 'receipts' / row['task_id'] / (run_id+'.json')
             receipt_reference = {}
+            from .pool_faults import LABELS
+            pool_detail = {"pool_failure_code": failure_class} if failure_class in LABELS else {}
             receipt_sha256 = _view_file_sha256(receipt_path)
             if receipt_sha256:
                 receipt_reference = {'receipt_path':str(receipt_path), 'receipt_file_sha256':receipt_sha256}
@@ -354,7 +469,7 @@ class TaskStoreMixin:
                 conn,
                 row["task_id"],
                 "agent.finished",
-                {"agent": row["agent_name"], "run_id": run_id, "status": status, "latency_ms": latency_ms, **receipt_reference,
+                {"agent": row["agent_name"], "run_id": run_id, "status": status, "latency_ms": latency_ms, **receipt_reference, **pool_detail,
                  "receipt_sha256": hashlib.sha256(
                      json.dumps({'output':output,'status':status},ensure_ascii=False,sort_keys=True,
                                 separators=(',',':'),allow_nan=False).encode()).hexdigest()},
@@ -622,83 +737,144 @@ class TaskStoreMixin:
                     raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before freeze")
             if task["status"] in {"completed", "failed"}:
                 raise ValueError("terminal task cannot be frozen")
-            runs = conn.execute(
-                """SELECT id,agent_name,status,output,latency_ms,failure_class,error,finished_at
-                   FROM agent_runs WHERE task_id=? ORDER BY created_at""",
-                (task_id,),
-            ).fetchall()
-            completed = [
-                {
-                    "run_id": row["id"],
-                    "agent": row["agent_name"],
-                    "output_sha256": hashlib.sha256(str(row["output"] or "").encode()).hexdigest(),
-                    "latency_ms": row["latency_ms"],
-                    "finished_at": row["finished_at"],
-                }
-                for row in runs if row["status"] == "completed" and row["output"]
-            ]
-            provider_events = [
-                {
-                    "sequence": int(row["sequence"]),
-                    "event_id": row["event_id"],
-                    "event_hash": row["event_hash"],
-                }
-                for row in conn.execute(
-                    """SELECT sequence,event_id,event_hash FROM events
-                       WHERE task_id=? AND event_type='agent.provider_attempt'
-                       ORDER BY sequence""",
-                    (task_id,),
-                )
-            ]
-            payload = {
-                "version": 2,
-                "task_id": task_id,
-                "execution_snapshot_hash": task["execution_snapshot_hash"],
-                "resume_generation": int(task["resume_generation"] or 0),
-                "completed_runs": completed,
-                "execution_receipts": receipts or [],
-                "provider_attempt_events": provider_events,
-                "failures": failures,
-                "failure_class": failure_class,
-                "frozen_at": now,
-            }
-            payload_json = _canonical(payload)
-            freeze_hash = hashlib.sha256(payload_json.encode()).hexdigest()
-            error = "; ".join(
-                f"{item.get('agent', 'unknown')}: {item.get('error', 'unknown')}" for item in failures
-            )[:4000]
-            if expected_attempt is not None:
-                changed = conn.execute(
-                    """UPDATE tasks SET status='frozen_paused',freeze_json=?,freeze_hash=?,failure_class=?,
-                           last_error=?,lease_until=NULL,updated_at=?
-                       WHERE id=? AND status='running' AND attempts=? AND lease_until>?""",
-                    (payload_json, freeze_hash, failure_class, error, now, task_id, int(expected_attempt), now),
-                ).rowcount
-                if changed != 1:
-                    raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before freeze")
-            else:
-                conn.execute(
-                    """UPDATE tasks SET status='frozen_paused',freeze_json=?,freeze_hash=?,failure_class=?,
-                           last_error=?,lease_until=NULL,updated_at=? WHERE id=?""",
-                    (payload_json, freeze_hash, failure_class, error, now, task_id),
-                )
-            self._append_event_tx(
-                conn,
-                task_id,
-                "task.frozen",
-                {
-                    "freeze_hash": freeze_hash,
-                    "execution_snapshot_hash": task["execution_snapshot_hash"],
-                    "completed_agents": [item["agent"] for item in completed],
-                    "failure_class": failure_class,
-                },
+            return self._freeze_task_tx(
+                conn, task, now, failure_class=failure_class, failures=failures,
+                receipts=receipts, expected_attempt=expected_attempt, extra_events=extra_events,
+                on_frozen_events=on_frozen_events,
             )
-            for event_type, event_payload in (extra_events or ()):
+
+    def _freeze_exhausted_lease_tx(self, conn, task, now: float) -> Dict[str, Any]:
+        """Bound automatic attempts without discarding this task's evidence."""
+        reason = (
+            f"任务租约尝试次数已用完（{task['attempts']}/{task['max_attempts']}），"
+            "已暂停；核对任务后可按冻结哈希显式恢复"
+        )
+        return self._freeze_task_tx(
+            conn, task, now, failure_class="lease_attempt_budget_exhausted",
+            # This is a Worker failure, not evidence that a node is unhealthy.
+            failures=[{"error": reason}], capture_receipts=True,
+            extra_events=[("task.lease_attempt_budget_exhausted", {
+                "attempts": task["attempts"], "max_attempts": task["max_attempts"],
+                "prior_status": task["status"],
+            })],
+        )
+
+    def _recovery_receipt_hashes(self, task_id: str, completed: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        # Receipts are relative to runtime_dir, i.e. the parent of the DB.
+        root = self.path.parent / "receipts"
+        directory = root / task_id
+        if Path(task_id).name != task_id or task_id in {".", ".."} or root.is_symlink() or directory.is_symlink():
+            return []
+        receipts = []
+        for item in completed:
+            run_id = str(item["run_id"])
+            if Path(run_id).name != run_id or run_id in {".", ".."}:
+                continue
+            path = directory / f"{run_id}.json"
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue  # Historical runs can have DB evidence only.
+                digest = hashlib.sha256()
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+            except OSError:
+                # An inaccessible receipt must not leave the task endlessly
+                # runnable. Keep its database output and normal receipt gates.
+                continue
+            receipts.append({"agent": item["agent"], "run_id": run_id,
+                             "name": path.name, "sha256": digest.hexdigest()})
+        return receipts
+
+    def _freeze_task_tx(
+        self, conn, task, now: float, *, failure_class, failures, receipts=None,
+        expected_attempt=None, extra_events=None, on_frozen_events=None, capture_receipts=False,
+    ) -> Dict[str, Any]:
+        """Persist the freeze record on the caller's existing write transaction."""
+        task_id = task["id"]
+        runs = conn.execute(
+            """SELECT id,agent_name,status,output,latency_ms,failure_class,error,finished_at
+               FROM agent_runs WHERE task_id=? ORDER BY created_at""",
+            (task_id,),
+        ).fetchall()
+        completed = [
+            {
+                "run_id": row["id"],
+                "agent": row["agent_name"],
+                "output_sha256": hashlib.sha256(str(row["output"] or "").encode()).hexdigest(),
+                "latency_ms": row["latency_ms"],
+                "finished_at": row["finished_at"],
+            }
+            for row in runs if row["status"] == "completed" and row["output"]
+        ]
+        if capture_receipts:
+            receipts = self._recovery_receipt_hashes(task_id, completed)
+        provider_events = [
+            {
+                "sequence": int(row["sequence"]),
+                "event_id": row["event_id"],
+                "event_hash": row["event_hash"],
+            }
+            for row in conn.execute(
+                """SELECT sequence,event_id,event_hash FROM events
+                   WHERE task_id=? AND event_type='agent.provider_attempt'
+                   ORDER BY sequence""",
+                (task_id,),
+            )
+        ]
+        payload = {
+            "version": 2,
+            "task_id": task_id,
+            "execution_snapshot_hash": task["execution_snapshot_hash"],
+            "resume_generation": int(task["resume_generation"] or 0),
+            "completed_runs": completed,
+            "execution_receipts": receipts or [],
+            "provider_attempt_events": provider_events,
+            "failures": failures,
+            "failure_class": failure_class,
+            "frozen_at": now,
+        }
+        if capture_receipts:
+            payload["lease_budget"] = {
+                "attempts": task["attempts"], "max_attempts": task["max_attempts"],
+            }
+        payload_json = _canonical(payload)
+        freeze_hash = hashlib.sha256(payload_json.encode()).hexdigest()
+        error = "; ".join(
+            f"{item.get('agent', 'unknown')}: {item.get('error', 'unknown')}" for item in failures
+        )[:4000]
+        if expected_attempt is not None:
+            changed = conn.execute(
+                """UPDATE tasks SET status='frozen_paused',freeze_json=?,freeze_hash=?,failure_class=?,
+                       last_error=?,lease_until=NULL,updated_at=?
+                   WHERE id=? AND status='running' AND attempts=? AND lease_until>?""",
+                (payload_json, freeze_hash, failure_class, error, now, task_id, int(expected_attempt), now),
+            ).rowcount
+            if changed != 1:
+                raise LeaseLostError(f"task {task_id!r} Worker attempt or live lease was lost before freeze")
+        else:
+            conn.execute(
+                """UPDATE tasks SET status='frozen_paused',freeze_json=?,freeze_hash=?,failure_class=?,
+                       last_error=?,lease_until=NULL,updated_at=? WHERE id=?""",
+                (payload_json, freeze_hash, failure_class, error, now, task_id),
+            )
+        self._append_event_tx(
+            conn,
+            task_id,
+            "task.frozen",
+            {
+                "freeze_hash": freeze_hash,
+                "execution_snapshot_hash": task["execution_snapshot_hash"],
+                "completed_agents": [item["agent"] for item in completed],
+                "failure_class": failure_class,
+            },
+        )
+        for event_type, event_payload in (extra_events or ()):
+            self._append_event_tx(conn, task_id, event_type, event_payload)
+        if on_frozen_events is not None:
+            for event_type, event_payload in on_frozen_events(freeze_hash):
                 self._append_event_tx(conn, task_id, event_type, event_payload)
-            if on_frozen_events is not None:
-                for event_type, event_payload in on_frozen_events(freeze_hash):
-                    self._append_event_tx(conn, task_id, event_type, event_payload)
-            return {"task_id": task_id, "status": "frozen_paused", "freeze_hash": freeze_hash, **payload}
+        return {"task_id": task_id, "status": "frozen_paused", "freeze_hash": freeze_hash, **payload}
 
     @staticmethod
     def _verify_frozen_record_integrity(task: sqlite3.Row) -> Dict[str, Any]:
@@ -739,11 +915,13 @@ class TaskStoreMixin:
         `resume_ready` row left behind by the retired auto-repair. Neither ever
         resumes itself, and neither resumes without the caller presenting the
         freeze hash. Every recorded hash is re-verified before anything moves, and
-        the failed side must hold a real `healthy` probe that is still enabled and
-        still inside the configured window: an old healthy row is not capacity
-        that exists now. `enabled_names` and `health_max_age_seconds` are required
-        so no caller can get the looser check by omitting them. An Agent-pool node
-        has no probe row; it counts only when retested after this freeze.
+        a failed side with a node-scoped or unknown fault must hold a real
+        `healthy` probe that is still enabled and inside the configured window.
+        A known task-scoped block needs no new node test just because the task
+        froze; the Worker still validates current seat and input bindings.
+        `enabled_names` and `health_max_age_seconds` are required so callers
+        cannot skip the health gate. When the gate applies to a pool node with
+        no probe row, an attested test after the freeze can clear it.
         """
         now = time.time()
         allowed = {str(name) for name in enabled_names}
@@ -753,7 +931,7 @@ class TaskStoreMixin:
             task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if not task:
                 raise KeyError(task_id)
-            if task["status"] not in {"frozen_paused", "resume_ready"}:
+            if task["status"] not in FROZEN_TASK_STATUSES:
                 raise ValueError("task is not frozen")
             if not expected_freeze_hash:
                 raise ValueError("explicit freeze hash is required")
@@ -833,10 +1011,19 @@ class TaskStoreMixin:
             frozen_at = float(task["updated_at"])
             retested = {str(name) for name, at in (retested_nodes or {}).items()
                         if float(at) >= max(frozen_at, cutoff)}
+            from .pool_faults import recovery_needs_health
+            # Evaluate every failure, not the aggregate freeze reason. A
+            # task-level block is not node health evidence, but a separate
+            # provider fault (even at the same seat) keeps its original gate.
+            # Unknown and contradictory legacy records stay conservative.
+            health_required = {
+                str(item["agent"]) for item in frozen_failures if item.get("agent")
+                and recovery_needs_health(item)
+            }
             # Allow a healthy third-node substitute to cover a still-unhealthy
             # failed seat; do not require the original failed node itself to heal.
             uncovered = {
-                name for name in failed_agents
+                name for name in health_required
                 if current.get(name) != "healthy" and name not in retested
             }
             completed_agents = {str(item.get("agent")) for item in completed.values()}
@@ -921,7 +1108,7 @@ class TaskStoreMixin:
             task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if not task:
                 raise KeyError(task_id)
-            if task["status"] not in {"frozen_paused", "resume_ready"}:
+            if task["status"] not in FROZEN_TASK_STATUSES:
                 raise ValueError("task is not frozen")
             if not expected_freeze_hash:
                 raise ValueError("explicit freeze hash is required")
@@ -1011,6 +1198,57 @@ class TaskStoreMixin:
     def list_tasks(self, limit: int = 20) -> List[Dict[str, Any]]:
         with self.read_only() as conn:
             return [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,))]
+
+    def frozen_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Exact, read-only preflight; the mutating command still rechecks under its transaction."""
+        if not _frozen_task_id(task_id):
+            raise ValueError("冻结任务编号无效。")
+        with self.read_only() as conn:
+            row = conn.execute(
+                "SELECT id,status,freeze_hash FROM tasks WHERE id=? AND status IN (?,?)",
+                (task_id, *FROZEN_TASK_STATUSES),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def frozen_task_page(self, limit: int = 25, cursor: Optional[str] = None) -> Dict[str, Any]:
+        """Current-state keyset page. Count and rows share a read-only snapshot."""
+        if type(limit) is not int or not 1 <= limit <= FROZEN_TASK_PAGE_LIMIT:
+            raise ValueError(f"冻结任务每页数量必须在 1 到 {FROZEN_TASK_PAGE_LIMIT} 之间。")
+        after = _decode_frozen_page_cursor(cursor) if cursor is not None else None
+        # Both SELECTs use the status prefix of idx_tasks_ready. LIMIT applies to
+        # the eligible states, never to the history of unrelated tasks. Refuse a
+        # pathological query instead of returning a partial list as a true zero.
+        with self.read_only() as conn:
+            deadline = time.monotonic() + 4
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
+            conn.execute("BEGIN")
+            total = conn.execute("SELECT COUNT(*) FROM tasks WHERE status IN (?,?)",
+                                 FROZEN_TASK_STATUSES).fetchone()[0]
+            keyset = " AND (created_at,id) < (?,?)" if after else ""
+            rows = conn.execute(
+                """SELECT id,status,created_at,updated_at,substr(prompt,1,512) AS prompt,
+                          freeze_hash,failure_class,resume_generation,
+                          CASE WHEN length(CAST(freeze_json AS BLOB))<=? THEN freeze_json END AS freeze_json,
+                          length(CAST(freeze_json AS BLOB))>? AS details_limited
+                   FROM tasks WHERE status IN (?,?)""" + keyset +
+                " ORDER BY created_at DESC,id DESC LIMIT ?",
+                (_FROZEN_DETAILS_LIMIT, _FROZEN_DETAILS_LIMIT, *FROZEN_TASK_STATUSES, *(after or ()), limit + 1),
+            ).fetchall()
+        more = len(rows) > limit
+        rows = rows[:limit]
+        next_cursor = _frozen_page_cursor(rows[-1]["created_at"], rows[-1]["id"]) if more else None
+        from .pool_faults import recovery_needs_health
+        tasks = [dict(row) for row in rows]
+        for task in tasks:
+            try:
+                record = json.loads(task.get("freeze_json") or "{}")
+            except (TypeError, ValueError, RecursionError):
+                continue
+            failures = record.get("failures") if isinstance(record, dict) else None
+            if isinstance(failures, list):
+                task["failure_health_required"] = [recovery_needs_health(f) for f in failures]
+        return {"tasks": tasks, "total": total, "next_cursor": next_cursor,
+                "complete": len(rows) == total}
 
     def task_runs(self, task_id: str) -> List[Dict[str, Any]]:
         with self.read_only() as conn:

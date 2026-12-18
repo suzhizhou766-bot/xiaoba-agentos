@@ -167,19 +167,32 @@ class TmuxTests(fixtures.FixtureMixin, unittest.TestCase):
         import threading
         module = object.__new__(OpenReviewModule)
         delivered = threading.Event()
+        recovered = threading.Event()
+        calls = []
         class Pool:
             class tmux:
                 @staticmethod
-                def collect():raise RuntimeError('boom')
+                def collect():
+                    calls.append('collect')
+                    raise RuntimeError('boom')
         class Store:
-            def state(self):pass
-            def deliver(self,inbox):delivered.set()
+            def reconcile_for_delivery(self):
+                calls.append('reconcile')
+            def deliver(self,inbox):
+                calls.append('deliver')
+                delivered.set()
+            def recover_pending_references(self):
+                calls.append('recover')
+                recovered.set()
         class Log:
             def log(self,*a,**k):pass
         module.pool=Pool;module.store=Store();module.inbox=None;module.backends=self.pool.backends
         module.stopping=threading.Event();module.thread=None;module.ctx=Log()
         module.start()
-        try:self.assertTrue(delivered.wait(5))
+        try:
+            self.assertTrue(delivered.wait(5))
+            self.assertTrue(recovered.wait(5))
+            self.assertEqual(['collect', 'reconcile', 'deliver', 'recover'], calls[:4])
         finally:module.stop()
 
     def test_partial_receipt_is_waiting_not_error(self):

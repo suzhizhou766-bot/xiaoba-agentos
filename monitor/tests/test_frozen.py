@@ -34,7 +34,8 @@ def fetch(method, url, headers=None, body=None, timeout=5):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, dict(response.headers), response.read()
     except urllib.error.HTTPError as exc:
-        return exc.code, dict(exc.headers), exc.read()
+        with exc:
+            return exc.code, dict(exc.headers), exc.read()
 
 
 HASH_A, HASH_B = "a" * 64, "b" * 64
@@ -46,12 +47,19 @@ import json, sys, time
 plan = json.load(open(%(plan)r, encoding="utf-8"))
 open(%(calls)r, "a").write(json.dumps(sys.argv[1:]) + "\\n")
 args = sys.argv[3:]
-if args[0] == "status":
-    limit = int(args[args.index("--limit") + 1])
+if args[0] == "task-frozen-list":
     out = dict(plan["status"])
-    if "tasks" in out:
-        out["tasks"] = out["tasks"][:limit]
-    print(json.dumps(out)); sys.exit(0)
+    if "database_schema" in out:
+        print(json.dumps(out)); sys.exit(1)
+    rows = [row for row in out["tasks"] if row["status"] in ("frozen_paused", "resume_ready")]
+    task_id = next((arg.partition("=")[2] for arg in args if arg.startswith("--task-id=")), None)
+    if task_id:
+        result = {"ok": True, "task": next((row for row in rows if row["id"] == task_id), None)}
+    else:
+        limit = int(args[args.index("--limit") + 1])
+        result = {"ok": True, "tasks": rows[:limit], "total": len(rows), "complete": len(rows)<=limit,
+                  "next_cursor": "cGFnZTI" if len(rows)>limit else None, "agent_health": out["agent_health"]}
+    print(json.dumps(result)); sys.exit(0)
 time.sleep(plan.get("sleep", 0))
 if plan.get("garbage"):
     sys.stderr.write(plan["garbage"]); sys.exit(2)
@@ -105,12 +113,8 @@ class FrozenTests(unittest.TestCase):
     def setUp(self):
         self.frozen.cli = self.script
 
-    def arrange(self, tasks, resume=None, code=0, counts=None, health=None, **extra):
-        if counts is None:
-            counts = {}
-            for item in tasks:
-                counts[item["status"]] = counts.get(item["status"], 0) + 1
-        status = {"summary": {"tasks": counts}, "tasks": tasks,
+    def arrange(self, tasks, resume=None, code=0, health=None, **extra):
+        status = {"tasks": tasks,
                   "agent_health": [{"agent_name": k, "status": v} for k, v in (health or {}).items()]}
         self.plan.write_text(json.dumps(dict({"status": status, "resume": resume or {}, "code": code}, **extra)), encoding="utf-8")
         self.calls_file.write_text("", encoding="utf-8")
@@ -145,11 +149,12 @@ class FrozenTests(unittest.TestCase):
         self.assertNotIn("成功侧的输出正文".encode("utf-8"), body)          # 任务产出与冻结记录原文不下发给页面
         self.assertNotIn(b"freeze_json", body)
         # 用的是与 Worker 相同的那份配置，而且只是读状态
-        self.assertEqual(self.calls(), [["--config", str(self.root / "agentos.json"), "status", "--json", "--limit", "50"]])
+        self.assertEqual(self.calls(), [["--config", str(self.root / "agentos.json"), "task-frozen-list", "--json", "--limit", "25"]])
 
     def test_listing_is_empty_when_nothing_is_frozen(self):
         self.arrange([dict(task(ID_A), status="completed")])
-        self.assertEqual(self.listing()[1], {"ok": True, "items": [], "count": 0, "complete": True})
+        self.assertEqual(self.listing()[1], {"ok": True, "items": [], "count": 0, "complete": True,
+                                               "total": 0, "nextCursor": None})
 
     def test_listing_marks_output_budget_and_missing_probe_and_unreadable_record(self):
         budget = [{"agent": "dsh_review", "error": "output limit", "failure_class": "output_limit", "output_limit_exhausted": True}]
@@ -160,14 +165,12 @@ class FrozenTests(unittest.TestCase):
         self.assertIn("读不出来", items[1]["problem"])
         self.assertEqual(items[1]["frozenAt"], 1791000001.0)
 
-    def test_listing_widens_once_and_says_so_when_still_incomplete(self):
-        filler = [dict(task("t%d" % i), status="completed") for i in range(60)]
-        self.arrange(filler + [task(ID_A)])                                # 冻结的那条排在最近 50 条之外
+    def test_listing_reads_one_bounded_page(self):
+        self.arrange([task("fixture-%d" % i) for i in range(26)])
         code, data, _ = self.listing()
-        self.assertEqual((data["count"], data["complete"]), (1, True))
-        self.assertEqual([call[-1] for call in self.calls()], ["50", "1000"])
-        self.arrange([task(ID_A)], counts={"frozen_paused": 2})            # 汇总说有 2 条，只读到 1 条
-        self.assertEqual(self.listing()[1]["complete"], False)
+        self.assertEqual((code, data["count"], data["complete"], data["total"]), (200, 25, False, 26))
+        self.assertEqual(data["nextCursor"], "cGFnZTI")
+        self.assertEqual([call[-1] for call in self.calls()], ["25"])
 
     def test_listing_failure_is_reported_not_shown_as_empty(self):
         self.frozen.cli = self.root / "no-such-entry"

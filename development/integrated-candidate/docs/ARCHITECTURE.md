@@ -1,4 +1,4 @@
-# v1.6.27 当前架构
+# v1.6.34 当前架构
 
 宿主 → 受发布校验保护的 CLI → 审计路由/冻结任务 → Agent 池里这次选中的独立节点 → 确定性裁判 → 用户交付初审 → 用户终审 → 正式经验与索引复验。
 
@@ -43,3 +43,7 @@ Worker、候选、双审、冻结恢复、审计链与可回滚发布的职责�
 - **CLI 与核心引擎模块化**：`xiaoba_agentos/cli.py` 按四类命令组拆分为 `cli_groups/{parser_spec,daily_ops,memory_ops,maintenance_ops}.py`；`Orchestrator.run_once()` 拆分为四个生命周期阶段方法；`EventStore` 按事件链 / 任务状态 / 记忆裁决拆分为 `store_{common,events,tasks,memory}.py`，`xiaoba_review/review_store.py` 作为接入层唯一写边界权威模块（`xiaoba_review/store.py` 为同对象模块别名）。
 - **监看前端脚本拆出**：`monitor/xiaoba-monitor.html` 中超千行的 Key 池拓扑与裁决中心脚本已原样拆出为同源外链 `monitor/monitor-keypool.js` 与 `monitor/monitor-review-center.js`，由 `SystemModule` 精确白名单路由与严格同源 CSP 放行。
 - **`monitor_core/lifecycle.py` 显式冻结**：`monitor/monitor_core/lifecycle.py` 涉及进程托管、PID 锁与守护重启，为防止非必要运维风险，**现阶段显式冻结（零改动）**，待未来进程托管需求变更时再专项规划。
+
+## 评分与维护
+
+评分按来源任务及候选正文摘要确定请求。页面刷新保留进行中状态，同进程的派工入口按数据库和请求编号互斥。跨进程仍依赖原有的席位占用和回执校验。读取暂时失败不产生失效事件。确认变化后，原请求即使恢复旧正文也不得再次投递。空闲维护先读取并核对状态，需变更的项目在事务内再次校验。

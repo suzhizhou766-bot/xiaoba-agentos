@@ -76,6 +76,11 @@ _MONITOR_UI_PROJECTIONS: tuple[tuple[str, str], ...] = (
     ("monitor_core/taskcards.py", "src/xiaoba_agentos/review_ui_assets/monitor_taskcards.py"),
     ("monitor_core/modules/taskcards.py", "src/xiaoba_agentos/review_ui_assets/monitor_taskcards_routes.py"),
     ("monitor_core/web.py", "src/xiaoba_agentos/review_ui_assets/monitor_web.py"),
+    # 三期 3A(2) + 9878(1) 合并口径: the three newly managed monitor modules are projected
+    # like the other 14 (17 projections for the 20-item managed install set).
+    ("monitor_core/modules/backends.py", "src/xiaoba_agentos/review_ui_assets/monitor_backends.py"),
+    ("monitor_core/modules/portal.py", "src/xiaoba_agentos/review_ui_assets/monitor_portal.py"),
+    ("monitor_core/modules/sfx.py", "src/xiaoba_agentos/review_ui_assets/monitor_sfx.py"),
     ("xiaoba-monitor.html", "src/xiaoba_agentos/review_ui_assets/xiaoba-monitor.html"),
     ("xiaoba_monitor.py", "src/xiaoba_agentos/review_ui_assets/xiaoba_monitor.py"),
     ("monitor-keypool.js", "src/xiaoba_agentos/review_ui_assets/monitor-keypool.js"),

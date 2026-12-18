@@ -43,10 +43,10 @@ class UnifiedReviewFlowTest(unittest.TestCase):
 
             published = root / "vault" / "AgentOS" / f"{task_id}.md"
             with patch("xiaoba_agentos.review_flow.MemoryBridge") as bridge_class:
-                bridge_class.return_value.publish_candidate.return_value = {"path": str(published)}
+                bridge_class.return_value._publish_candidate_unlocked.return_value = {"path": str(published)}
                 final = dispatch(self._packet(task_id, sha, "final", "approve"), store, config)
             self.assertTrue(final["ok"], final)
-            bridge_class.return_value.publish_candidate.assert_called_once_with(task_id, sha)
+            bridge_class.return_value._publish_candidate_unlocked.assert_called_once_with(task_id, sha)
             candidate = store.get_memory_candidate(task_id)
             self.assertEqual("published", candidate["status"])
             self.assertEqual(str(published), candidate["published_path"])
@@ -61,7 +61,7 @@ class UnifiedReviewFlowTest(unittest.TestCase):
             published = root / "vault" / "AgentOS" / f"{task_id}.md"
             archive = root / "vault" / "archive" / f"{task_id}.md"
             with patch("xiaoba_agentos.review_flow.MemoryBridge") as bridge_class:
-                bridge_class.return_value.publish_candidate.return_value = {"path": str(published)}
+                bridge_class.return_value._publish_candidate_unlocked.return_value = {"path": str(published)}
                 dispatch(self._packet(task_id, sha, "final", "approve"), store, config)
                 bridge_class.return_value.retire_candidate.return_value = {"archive_path": str(archive)}
                 retired = dispatch(self._packet(task_id, sha, "final", "retire"), store, config)
@@ -75,7 +75,7 @@ class UnifiedReviewFlowTest(unittest.TestCase):
             config, store, task_id, sha = self._staged(root)
             dispatch(self._packet(task_id, sha, "delivery", "approve"), store, config)
             with patch("xiaoba_agentos.review_flow.MemoryBridge") as bridge_class:
-                bridge_class.return_value.publish_candidate.side_effect = RuntimeError("vault offline")
+                bridge_class.return_value._publish_candidate_unlocked.side_effect = RuntimeError("vault offline")
                 final = dispatch(self._packet(task_id, sha, "final", "approve"), store, config)
             self.assertFalse(final["ok"])
             self.assertIn("memory_publication", final["error"])

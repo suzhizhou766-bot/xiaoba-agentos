@@ -136,6 +136,7 @@ class Finding1ManifestProjectionTests(unittest.TestCase):
                 "monitor_review_backend.py", "monitor_system.py", "monitor_taskcards.py", "monitor_taskcards_routes.py",
                 "monitor_web.py", "workflow_query.py", "review_action.py",
                 "server.py", "xiaoba-monitor.html", "xiaoba_monitor.py", "monitor-keypool.js", "monitor-review-center.js",
+                "monitor_backends.py", "monitor_portal.py", "monitor_sfx.py",
             },
             set(TARGETS),
         )

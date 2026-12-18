@@ -57,6 +57,10 @@ def readiness(db, source, adapter_for):
     if missing_fields(node):return {'ready':False,'reason':'missing_configuration'}
     if node.get('interface') == 'tmux':return {'ready':False,'reason':'tmux_collaborator_only'}
     if node.get('test_running'):return {'ready':False,'reason':'testing'}
+    from xiaoba_agentos.pool_faults import cooldown
+    blocked = cooldown(db, source['reviewer_id'])
+    if blocked:
+        return blocked
     adapter=adapter_for(source)
     # 卡 45：内置 WorkBuddy 引擎已退役。旧节点数据不动，这里只报退役原因。
     if getattr(adapter,'retired_message',None):return {'ready':False,'reason':WORKBUDDY_RETIRED_CODE}
@@ -66,8 +70,16 @@ def readiness(db, source, adapter_for):
     try:identity=adapter.resource_identity()
     except (OSError,ValueError,AttributeError,TypeError):return {'ready':False,'reason':'entry_unavailable'}
     test=node.get('test',{})
-    if test.get('status')!='passed' or test.get('spec_digest')!=digest(spec(source)) or test.get('runner_digest')!=digest(identity):
-        return {'ready':False,'reason':'test_required'}
+    if test.get('status') != 'passed':
+        if (test.get('status') == 'failed' and test.get('reason') == 'cli_not_logged_in'
+                and test.get('spec_digest') == digest(spec(source))
+                and test.get('runner_digest') == digest(identity)):
+            return {'ready': False, 'reason': 'test_required', 'retest_reason': 'login_check_required'}
+        return {'ready': False, 'reason': 'test_required'}
+    if test.get('spec_digest') != digest(spec(source)):
+        return {'ready': False, 'reason': 'test_required', 'retest_reason': 'spec_changed'}
+    if test.get('runner_digest') != digest(identity):
+        return {'ready': False, 'reason': 'test_required', 'retest_reason': 'runner_changed'}
     if not isinstance(test.get('execution_evidence'),dict) or digest(test['execution_evidence'])!=test.get('evidence_digest'):
         return {'ready':False,'reason':'test_evidence_invalid'}
     event=db.execute("SELECT payload_json FROM events WHERE event_id=? AND event_type='agent_pool.test_finished'",(test.get('event_id'),)).fetchone()

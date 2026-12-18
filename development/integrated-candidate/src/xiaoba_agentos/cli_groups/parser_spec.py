@@ -76,8 +76,14 @@ CLI_COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("memory-revision-resubmit", "重新提交退回后的正式经验修订稿"),
             ("memory-formal-call", "登记正式经验调用事件"),
             ("memory-retrieve", "只读检索已发布正式经验"),
+            ("memory-fast-preview", "只读归集已验收成品及应用证据并查重，不授权入库"),
+            ("memory-fast-status", "只读查看创作修订与待恢复操作"),
+            ("memory-fast-review", "创作经验本人确认（待 B11 政策生效）"),
+            ("memory-fast-undo", "仅撤销指定最新创作修订"),
+            ("memory-fast-resume", "继续完成已经确认的修订"),
             ("memory-receipt", "查看经验候选审核与发布回执"),
             ("memory-retire", "用户退役已发布经验并归档"),
+            ("memory-rejected-archive", "只读核对已终审驳回的历史笔记和归档残留"),
             ("memory-rename-notes", "将纯编号经验笔记重命名为可读标题"),
             ("memory-retained-list", "列出待用户处理的留存原件"),
             ("memory-retained-resolve", "按用户指令处理单条留存原件"),
@@ -97,6 +103,7 @@ CLI_COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("workday-read", "读取共用工作日台账位置"),
             ("workday-record", "登记原产物路径与哈希入台账队列"),
             ("workday-rebuild", "从 SQLite 重建共用工作日台账"),
+            ("task-frozen-list", "只读分页列出当前冻结任务"),
             ("task-resume", "按冻结哈希恢复被冻结任务"),
             ("task-abandon", "放弃冻结任务并保留历史记录"),
             ("task-cancel", "取消尚未开始的排队任务"),
@@ -185,6 +192,12 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_record.add_argument('--task-id')
     for field in ('node','agent','model','kind','status'):
         ledger_record.add_argument('--'+field, required=True)
+    frozen_list = sub.add_parser("task-frozen-list", help="只读分页列出当前冻结任务")
+    frozen_list.add_argument("--json", action="store_true")
+    frozen_list.add_argument("--limit", type=int, default=25)
+    frozen_filter = frozen_list.add_mutually_exclusive_group()
+    frozen_filter.add_argument("--cursor", help="从上一次返回的 next_cursor 继续")
+    frozen_filter.add_argument("--task-id", help="按精确编号查询单个当前冻结任务")
     task_resume = sub.add_parser("task-resume")
     task_resume.add_argument("task_id")
     task_resume.add_argument("--freeze-hash", required=True)
@@ -358,6 +371,14 @@ def build_parser() -> argparse.ArgumentParser:
     memory_retire = sub.add_parser("memory-retire")
     memory_retire.add_argument("task_id")
     memory_retire.add_argument("--reason", required=True)
+    rejected_archive = sub.add_parser("memory-rejected-archive", help="只读生成一项历史归档核对单，不重新裁决")
+    rejected_archive.add_argument("task_id", nargs="?", help="只核对一个完整任务 ID，或选用 --list")
+    rejected_mode = rejected_archive.add_mutually_exclusive_group()
+    rejected_mode.add_argument("--plan", action="store_true", help="默认只读预览，不提供自动写入")
+    rejected_mode.add_argument("--list", action="store_true", help="分页列出历史驳回归档线索，不打开原笔记")
+    rejected_archive.add_argument("--limit", type=int, help="列表每页 1–50 条，默认 20 条")
+    rejected_archive.add_argument("--after-rowid", type=int, help="仅列表：继续上页 next_after_rowid")
+    rejected_archive.add_argument("--expect-plan-sha256", help="只读复验上次计划的对象、回执和本机路径绑定")
     memory_rename = sub.add_parser(
         "memory-rename-notes",
         help="把按整串编号命名的已发布经验笔记改成可读名字（标题 + 编号前 8 位）",
@@ -388,7 +409,8 @@ def build_parser() -> argparse.ArgumentParser:
     review_packet.add_argument("path", help="JSON 裁决包路径，使用 - 从标准输入读取")
     publish_memory = sub.add_parser("publish-memory")
     publish_memory.add_argument("--task-id")
-    sub.add_parser("install-plan")
+    install_plan = sub.add_parser("install-plan")
+    install_plan.add_argument("--output", type=Path, help="可选：仅将预览导出到尚不存在的文件")
     sub.add_parser("install-runner")
     install_service = sub.add_parser("install-service")
     install_service.add_argument(
@@ -426,6 +448,15 @@ def build_parser() -> argparse.ArgumentParser:
     knowledge_retrieve.add_argument("query")
     memory_retrieve = sub.add_parser("memory-retrieve")
     memory_retrieve.add_argument("query")
+    memory_retrieve.add_argument("--business", action="store_true", help="回读正式经验和实战打法")
+    sub.add_parser("memory-fast-preview")
+    sub.add_parser("memory-fast-status")
+    sub.add_parser("memory-fast-review")
+    undo = sub.add_parser("memory-fast-undo")
+    undo.add_argument("note")
+    undo.add_argument("revision")
+    resume = sub.add_parser("memory-fast-resume")
+    resume.add_argument("operation")
     retained_list = sub.add_parser(
         "memory-retained-list",
         help="list every retained original object the self-check can still find",
@@ -487,7 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
     for cmd_name in (
         "capability-verify", "handoff-status", "receipt-log",
         "show", "review-list", "review-packet", "repair-status",
-        "memory-value-list", "memory-retrieve", "memory-retained-list",
+        "memory-value-list", "memory-retrieve", "memory-fast-preview", "memory-fast-status",
+        "memory-retained-list", "memory-rejected-archive",
         "memory-trial-status", "memory-trial-match", "memory-pending-index",
         "memory-pending-read", "task-delivery-view", "memory-advice-view",
         "skill-verify", "skill-list", "skill-match",

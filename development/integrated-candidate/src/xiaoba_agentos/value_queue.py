@@ -7,6 +7,8 @@ import hashlib
 import math
 import re
 import sqlite3
+import threading
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 
@@ -243,6 +245,36 @@ def assessment_tx(conn: sqlite3.Connection, task_id: str, payload: Dict[str, Any
     return EventStore._append_event_tx(conn, task_id, "memory.value_assessed", normalized)
 
 
+_STALE_REASON = "原审查请求已失效，请人工核对材料与初审版本，勿重复派发旧卡。"
+_IN_FLIGHT = set()
+_FLIGHT_LOCK = threading.Lock()
+
+
+def dispatch_in_progress(store, request_id):
+    with _FLIGHT_LOCK:
+        return (str(store.path), request_id) in _IN_FLIGHT
+
+
+@contextmanager
+def value_dispatch_guard(store, request_id):
+    """Coalesce overlapping calls in one process. Never hold a DB lock across I/O.
+
+    The existing per-assignment claims and valid-receipt checks inside the
+    backend's write transaction remain authoritative across processes.
+    """
+    key = (str(store.path), request_id)
+    with _FLIGHT_LOCK:
+        admitted = key not in _IN_FLIGHT
+        if admitted:
+            _IN_FLIGHT.add(key)
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _FLIGHT_LOCK:
+                _IN_FLIGHT.discard(key)
+
+
 def dispatch_status_tx(
     conn: sqlite3.Connection,
     task_id: str,
@@ -252,9 +284,17 @@ def dispatch_status_tx(
     task_id = _task_id(task_id)
     normalized = _dispatch_payload(payload)
     _require_task(conn, task_id)
-    if not any(item["task_id"] == task_id and item["candidate_sha256"] == normalized["candidate_sha256"]
-               for item in pending_items(conn)):
+    pending = next((item for item in pending_items(conn)
+                    if item["task_id"] == task_id
+                    and item["candidate_sha256"] == normalized["candidate_sha256"]
+                    and item.get("queue_status") == "awaiting_value_review"), None)
+    if pending is None:
         raise ValueError("候选已不在待价值评分队列，拒绝更新派工状态")
+    # A stale transition may have committed since the UI/worker last read the queue.
+    if pending["dispatch"].get("block_code") == "binding_invalidated":
+        raise ValueError(_STALE_REASON)
+    if normalized["status"] == "started" and pending["dispatch"]["status"] == "needs_info":
+        raise ValueError("该候选待补材料，不能再次派工")
     from .store import EventStore
 
     return EventStore._append_event_tx(conn, task_id, "memory.value_review_dispatch", normalized)
@@ -363,10 +403,15 @@ def assessment_from_review_request_tx(
         if (receipt is None or receipt["request_id"] != request_id or receipt["status"] != "valid"
                 or not isinstance(receipt["attestation"], str) or not receipt["attestation"].strip()):
             raise ValueError("两份有效且已核对来源的价值评分回执尚未齐备")
+        from .value_scoring import ConflictingValueReceipt, duplicate_fields, loads_value_json
         try:
-            data = json.loads(receipt["data"])
+            data = loads_value_json(receipt["data"])
+        except ConflictingValueReceipt:
+            raise
         except (TypeError, ValueError) as exc:
             raise ValueError("价值审查回执损坏") from exc
+        if not isinstance(data, dict):
+            raise ValueError("价值审查回执损坏")
         if hashlib.sha256(_canonical(data).encode("utf-8")).hexdigest() != receipt["digest"]:
             raise ValueError("价值审查回执摘要无效")
         for key in (
@@ -387,9 +432,10 @@ def assessment_from_review_request_tx(
         if any(contains_non_answer_markers(text) or detect_reasoning_leak(text)
                for text in (data['findings'], data['applicability'])):
             raise ValueError("价值审查回执违反 B19")
-        duplicate = data.get("duplicate_of")
-        if duplicate is not None and (not isinstance(duplicate, str) or len(duplicate) > 512):
-            raise ValueError("价值审查重复项标识无效")
+        try:
+            duplicate = duplicate_fields(data)
+        except ValueError as exc:
+            raise ValueError("价值审查重复项标识无效") from exc
         if not all(any(
                 (isinstance(item, str) and item == ref.get("ref"))
                 or (isinstance(item, dict) and item.get("ref") == ref.get("ref")
@@ -586,6 +632,14 @@ def pending_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
 
     # Only acknowledged, current packets from this exact scoring request can
     # override the historical dispatch label. Older databases may lack ri_inbox.
+    invalidated = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ri_requests'").fetchone():
+        invalidated.update(tuple(row) for row in conn.execute("""
+            SELECT id,candidate_id FROM ri_requests WHERE state='stale'
+            UNION
+            SELECT json_extract(payload_json,'$.request_id'),task_id FROM events
+            WHERE event_type='open_review.binding_invalidated'
+        """))
     needs_info = set()
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ri_inbox'").fetchone():
         needs_info.update(tuple(row) for row in conn.execute("""
@@ -672,6 +726,11 @@ def pending_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
             elif key in assessment_errors:
                 item["queue_status"] = "blocked_event"
                 item["queue_error"] = assessment_errors[key]["queue_error"]
+            elif (value_dispatch_request_id(task_id, candidate_sha256), task_id) in invalidated:
+                # Read-time projection only: no synthetic dispatch events or automatic restart.
+                item["dispatch"] = dict(item["dispatch"], status="blocked",
+                                        request_id=value_dispatch_request_id(task_id, candidate_sha256),
+                                        block_code="binding_invalidated", reason=_STALE_REASON)
             elif (value_dispatch_request_id(task_id, candidate_sha256), task_id, candidate_sha256) in needs_info:
                 item["dispatch"] = dict(item["dispatch"], status="needs_info",
                                         reason="两份评分回执已齐，有审查员要求补充材料。")
@@ -764,6 +823,10 @@ def _run_value_review_request(store, review_store, backends, pool, item, request
             review_type="new_experience",
             value_review=True,
         )
+    if request.get("state") == "stale":
+        return {"status": "blocked", "block_code": "binding_invalidated", "reason": _STALE_REASON}
+    if request.get("state") == "binding_unavailable":
+        return {"status": "blocked", "reason": "暂时无法读取原材料，请核实文件可用性后重试。"}
     receipts = request["receipts"]
     for assignment in request["assignments"]:
         if not assignment["active"]:
@@ -783,7 +846,8 @@ def _run_value_review_request(store, review_store, backends, pool, item, request
         ),
         None,
     )
-    if pending and pending["dispatch"]["status"] == "needs_info":
+    if pending and (pending["dispatch"]["status"] == "needs_info"
+                    or pending["dispatch"].get("block_code") == "binding_invalidated"):
         return pending["dispatch"]
     if pending:
         return {
@@ -819,6 +883,18 @@ def dispatch_value_review_item(
     if item["dispatch"]["status"] == "needs_info":
         return {"ok": False, "task_id": candidate_id, "candidate_sha256": sha, "request_id": request_id,
                 "status": "needs_info", "reason": item["dispatch"]["reason"]}
+    if item["dispatch"].get("block_code") == "binding_invalidated":
+        return {"ok": False, "task_id": candidate_id, "candidate_sha256": sha, "request_id": request_id,
+                "status": "blocked", "reason": _STALE_REASON}
+    with value_dispatch_guard(store, request_id) as admitted:
+        if not admitted:
+            return {"ok": False, "task_id": candidate_id, "candidate_sha256": sha, "request_id": request_id,
+                    "status": "started", "reason": "本次评分正在处理，请等待结果。"}
+        return _dispatch_admitted(config, store, item, request_id, runner)
+
+
+def _dispatch_admitted(config, store, item, request_id, runner):
+    candidate_id, sha = item["task_id"], item["candidate_sha256"]
     record_value_dispatch_event(store, candidate_id, sha, request_id, "started", "")
     try:
         outcome = (
@@ -828,6 +904,9 @@ def dispatch_value_review_item(
         )
         status = str((outcome or {}).get("status") or "failed")
         reason = str((outcome or {}).get("reason") or "")[:512]
+        if (outcome or {}).get("block_code") == "binding_invalidated":
+            return {"ok": False, "task_id": candidate_id, "candidate_sha256": sha,
+                    "request_id": request_id, "status": "blocked", "reason": _STALE_REASON}
         if status == "needs_info":
             return {"ok": False, "task_id": candidate_id, "candidate_sha256": sha,
                     "request_id": request_id, "status": status, "reason": reason}

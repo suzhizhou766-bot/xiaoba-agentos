@@ -142,7 +142,7 @@ function harness(initial) {
     static now() { return now; }
   }
   const context = vm.createContext({
-    document, $: el,
+    document, $: el, AbortSignal,
     esc: input => String(input ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
     Date: FixtureDate,
     location: { hash: '#review', search: '' }, URLSearchParams,

@@ -130,8 +130,8 @@ class MemoryStoreMixin:
     def value_review_queue(self) -> List[Dict[str, Any]]:
         from .value_queue import pending_items
         with self.read_only() as conn:
-            if not self.verify_event_chain_tx(conn)["ok"]:
-                raise ValueError("审计事件链损坏，待评分队列不可用")
+            # pending_items owns the chain check. Pin its subsequent reads to that snapshot.
+            conn.execute("BEGIN")
             return pending_items(conn)
 
     def record_value_review_dispatch(
@@ -1246,7 +1246,7 @@ class MemoryStoreMixin:
                 for row in conn.execute(
                     """SELECT task_id,status,published_path
                        FROM memory_candidates
-                       WHERE status IN ('published','revalidation_required','retired')
+                       WHERE status IN ('published','revalidation_required','retired','final_rejected')
                        ORDER BY task_id"""
                 )
             ]

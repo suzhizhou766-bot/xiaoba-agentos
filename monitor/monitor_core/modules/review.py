@@ -10,6 +10,9 @@
 对这一个文件调用 `xiaoba memory-retained-resolve`。是否处理、处理哪一个，始终由用户在页面上逐个决定，
 监看中心不会自己发起，也不会批量处理。
 
+冻结任务同样只走已安装的 CLI：用只读 state filter 分页，恢复和放弃始终由用户逐个确认。
+FrozenModule 放在此受管文件中，使普通 UI 同步即可更新该模块；旧 frozen.py 不需要覆盖。
+
 监看中心负责它的生命周期：
   - 监看中心启动时把它拉起来并持续看护（退出自动重启，反复失败则熔断报障）；
   - 它只监听本机一个每次临时分配的内部端口，没有自己的网页；旧的 8797 地址不再存在；
@@ -483,3 +486,219 @@ class ReviewModule(Module):
         out.update({"total": data.get("total"), "holds": data.get("holds"), "release": data.get("release"),
                     "updated": data.get("updated"), "syncState": sync.get("state"), "syncAt": sync.get("at")})
         return out
+
+
+_FREEZE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_FROZEN_CURSOR_RE = re.compile(r"[a-zA-Z0-9_-]{1,768}")
+_FROZEN_PAGE_SIZE = 25
+
+# 命令行拒绝恢复时给出的英文原因，换成给人看的说法；认不出的原样显示。顺序即匹配顺序。
+_FROZEN_REFUSALS = (
+    ("no current healthy probe", "needs_probe",
+     "失败的节点还没有在冻结之后重新测试通过。请先到 Agent 池给它点“测试运行”，通过后再回来恢复"),
+    ("explicit freeze hash is required", "hash_mismatch", "没有带上冻结哈希"),
+    ("freeze hash mismatch", "hash_mismatch", "冻结哈希与当前记录不一致，任务可能已被重新冻结，请刷新后核对"),
+    ("task is not frozen", "not_frozen", "这个任务已经不在冻结状态"),
+    ("receipt", "evidence_gap", "证据缺口：成功侧的执行回执缺失，或与冻结时不一致"),
+    ("snapshot", "evidence_gap", "证据缺口：执行快照在冻结期间发生了变化"),
+    ("Agent run is missing", "evidence_gap", "证据缺口：成功侧的运行记录缺失"),
+    ("output hash", "evidence_gap", "证据缺口：成功侧的输出与冻结时不一致"),
+    ("Provider attempt event", "evidence_gap", "证据缺口：事件记录与冻结时不一致"),
+    ("frozen task record", "evidence_gap", "证据缺口：冻结记录本身损坏或被改动"),
+)
+
+
+
+class FrozenModule(Module):
+    id, title, kind = "frozen", "冻结任务", "service"
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        settings = ctx.config["review"]
+        # 已安装并自带发布校验的小八入口；与裁决模块用的是同一个
+        self.cli = Path(settings.get("cli") or (Path.home() / ".agents/skills/xiaoba-agentos/scripts/xiaoba"))
+        self.config_path = cfg.agentos_config_path(ctx.config)   # 默认跟随 Worker，见 config.agentos_config_path
+        self._resume_lock = threading.Lock()
+
+    def routes(self):
+        return [
+            Route("GET", "/api/review/frozen", self.listing, "read"),
+            Route("POST", "/api/review/frozen/resume", self.resume, "write"),
+            Route("POST", "/api/review/frozen/abandon", self.abandon, "write"),
+        ]
+
+    # ---- 调用小八入口 ----
+    def _cli(self, args, timeout=90):
+        """用与 Worker 相同的配置调用已安装的小八入口，返回 (退出码, 解析后的 JSON 或 None, 出错说明)。"""
+        if not self.cli.is_file():
+            return None, None, "找不到已安装的小八入口：%s" % self.cli
+        try:
+            done = subprocess.run([str(self.cli), "--config", str(self.config_path)] + list(args),
+                                  capture_output=True, text=True, timeout=timeout, cwd=str(Path.home()))
+        except subprocess.TimeoutExpired:
+            return None, None, "小八入口在 %d 秒内没有返回" % timeout
+        except OSError as exc:
+            return None, None, "无法运行小八入口：%s" % short(exc, 120)
+        try:
+            data = json.loads(done.stdout)
+        except ValueError:
+            return done.returncode, None, short(done.stderr or done.stdout or "命令没有返回内容", 300)
+        return done.returncode, (data if isinstance(data, dict) else None), ""
+
+    # ---- 只读页／单项 ----
+    def _frozen_read(self, options):
+        code, data, error = self._cli(["task-frozen-list", "--json", *options], timeout=20)
+        if code == 0 and isinstance(data, dict) and data.get("ok") is True:
+            return 200, data
+        if isinstance(data, dict):
+            if data.get("error_code") == "invalid_page":
+                return 400, {"ok": False, "error": short(data.get("error"), 160)}
+            if isinstance(data.get("database_schema"), dict):
+                error = "小八的数据库需要先迁移，暂时读不到任务"
+            elif data.get("error_code") == "query_unavailable":
+                error = "暂时无法读取冻结任务，请稍后重新查询。"
+        elif code == 2:
+            error = "当前小八入口未返回冻结分页，请核对小八和监看中心是否已同步升级。"
+        return 502, {"ok": False, "error": error or "小八入口没有返回冻结任务清单"}
+
+    @staticmethod
+    def _item(task, health):
+        try:
+            frozen = json.loads(task.get("freeze_json") or "{}")
+        except (ValueError, TypeError, RecursionError):
+            frozen = None
+        readable = isinstance(frozen, dict) and bool(frozen)
+        frozen = frozen if readable else {}
+        def elements(key):
+            value = frozen.get(key)
+            return value if isinstance(value, list) else []
+
+        failures = []
+        gates = task.get("failure_health_required")
+        entries = elements("failures")
+        classified = isinstance(gates, list) and len(gates) == len(entries)
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            agent = str(entry.get("agent") or "")
+            failures.append({
+                "agent": agent or "未知", "failureClass": str(entry.get("failure_class") or ""),
+                "error": short(entry.get("error"), 300),
+                "outputBudget": entry.get("output_limit_exhausted") is True,
+                # 探测记录与本项是否要求探测分开显示，恢复时由核心重验。
+                "probe": health.get(agent) or "none",
+                **({"healthRequired": gates[index]}
+                   if classified and type(gates[index]) is bool else {}),
+            })
+        completed = [str(run.get("agent")) for run in elements("completed_runs")
+                     if isinstance(run, dict) and run.get("agent")]
+        receipts = [r for r in elements("execution_receipts") if isinstance(r, dict)]
+        task_id = str(task["id"])
+        return {
+            "id": task_id, "shortId": task_id[:8], "title": short(task.get("prompt"), 80) or "（没有标题）",
+            "status": task.get("status"), "legacy": task.get("status") == "resume_ready",
+            "frozenAt": frozen.get("frozen_at") or task.get("updated_at"),
+            "failureClass": str(task.get("failure_class") or frozen.get("failure_class") or ""),
+            "failures": failures, "succeeded": completed,
+            "hasReceipt": bool(receipts), "receipts": len(receipts),
+            "freezeHash": str(task.get("freeze_hash") or ""),
+            "resumeGeneration": int(task.get("resume_generation") or 0),
+            "problem": ("冻结回执详情超出页面展示上限，原记录仍保留；操作时小八仍会校验"
+                        if task.get("details_limited") else
+                        "" if readable else "冻结记录读不出来，命令行多半会拒绝恢复"),
+        }
+
+    def listing(self, req):
+        limit = req.param("limit", str(_FROZEN_PAGE_SIZE))
+        cursor = req.param("cursor")
+        if (not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100
+                or cursor and not _FROZEN_CURSOR_RE.fullmatch(cursor)
+                or any(len(req.query.get(name, [])) > 1 for name in ("limit", "cursor"))):
+            return 400, {"ok": False, "error": "冻结任务分页参数无效；请回到第一页。"}
+        options = ["--limit", limit]
+        if cursor:
+            options += ["--cursor", cursor]
+        code, data = self._frozen_read(options)
+        if code != 200:
+            return code, data
+        rows, total, after = data.get("tasks"), data.get("total"), data.get("next_cursor")
+        health_rows = data.get("agent_health")
+        if (not isinstance(rows, list) or len(rows) > int(limit) or type(total) is not int or total < len(rows)
+                or type(data.get("complete")) is not bool or data["complete"] != (len(rows) == total)
+                or not isinstance(health_rows, list) or
+                any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in rows)
+                or after is not None and (not isinstance(after, str) or not _FROZEN_CURSOR_RE.fullmatch(after)
+                                          or not rows or data["complete"])):
+            return 502, {"ok": False, "error": "小八入口返回的冻结任务分页不完整，暂时不能确认任务数量。"}
+        health = {str(row.get("agent_name")): str(row.get("status")) for row in health_rows
+                  if isinstance(row, dict)}
+        items = [self._item(row, health) for row in rows]
+        return 200, {"ok": True, "items": items, "count": len(items), "complete": data["complete"],
+                     "total": total, "nextCursor": after}
+
+    # ---- 恢复：一次一个，必须带页面上显示的那个冻结哈希 ----
+    @staticmethod
+    def _refusal(result, error):
+        raw = str(result.get("error") or "") if isinstance(result, dict) else ""
+        for key, kind, label in _FROZEN_REFUSALS:
+            if key in raw:
+                return kind, label
+        if isinstance(result, dict) and raw and raw.strip("'\"") == str(result.get("task_id") or ""):
+            return "not_found", "小八里找不到这个任务"
+        return "blocked", short(raw or error or "命令行拒绝了这次恢复", 300)
+
+    def abandon(self, req):
+        """放弃一个冻结任务：同样一次一个、带页面上显示的冻结哈希，由命令行结束任务。"""
+        return self._act(req, "task-abandon", "放弃",
+                         lambda result: result.get("status") == "failed" and result.get("abandoned") is True)
+
+    def resume(self, req):
+        return self._act(req, "task-resume", "恢复", lambda result: result.get("status") == "retry")
+
+    def _act(self, req, command, verb, succeeded):
+        body = req.json()
+        task_id, freeze_hash = body.get("taskId"), body.get("freezeHash")
+        if any(key in body for key in ("items", "tasks", "taskIds")) or isinstance(task_id, (list, dict)):
+            return 400, {"ok": False, "error": "一次只能%s一个任务" % verb}
+        if (not isinstance(task_id, str) or not 0 < len(task_id) <= 128
+                or any(ord(ch) < 32 or ch == "\x7f" for ch in task_id)):
+            return 400, {"ok": False, "error": "请求无效：需要指明一个任务"}
+        if not isinstance(freeze_hash, str) or not _FREEZE_HASH_RE.fullmatch(freeze_hash):
+            return 400, {"ok": False, "error": "请求无效：需要带上页面上显示的冻结哈希"}
+        if not self._resume_lock.acquire(blocking=False):   # 前一个没结束不接下一个
+            return 409, {"ok": False, "kind": "busy", "error": "上一个操作还没有结束，请等它返回后再操作"}
+        try:
+            code, current = self._frozen_read(["--task-id="+task_id])
+            if code != 200:
+                return code, current
+            # Direct read by the exact task id, independent of the visible page.
+            # The write command revalidates status, hash and evidence atomically.
+            if "task" not in current or current["task"] is not None and (
+                    not isinstance(current["task"], dict) or current["task"].get("id") != task_id):
+                return 502, {"ok": False, "error": "小八入口没有返回所指明的冻结任务。"}
+            target = current["task"]
+            if target is None:
+                return 409, {"ok": False, "kind": "not_frozen", "error": "这个任务已不在冻结清单里，请刷新后再看"}
+            if str(target.get("freeze_hash") or "") != freeze_hash:
+                return 409, {"ok": False, "kind": "hash_mismatch",
+                             "error": "冻结哈希与当前记录不一致，任务可能已被重新冻结，请刷新后核对"}
+            task_arg = target["id"]
+            argv = ([command, "--freeze-hash", freeze_hash, "--", task_arg] if task_arg.startswith("-")
+                    else [command, task_arg, "--freeze-hash", freeze_hash])
+            code, result, error = self._cli(argv, timeout=120)
+            ok = code == 0 and isinstance(result, dict) and succeeded(result)
+            self.ctx.log(self.id, "frozen task %s by user: %s" % (command, "done" if ok else "refused"),
+                         "info" if ok else "warning", task=task_id[:8])
+            if ok and command == "task-abandon":
+                return 200, {"ok": True, "status": "failed", "taskId": task_id, "abandoned": True, "result": result}
+            if ok:
+                return 200, {"ok": True, "status": "retry", "taskId": task_id,
+                             "resumeGeneration": result.get("resume_generation"),
+                             "resumedFrom": result.get("resumed_from"),
+                             "outputBudgetExhausted": result.get("output_budget_exhausted") is True,
+                             "warning": result.get("warning") or "", "result": result}
+            kind, label = self._refusal(result, error)
+            return 409, {"ok": False, "kind": kind, "error": "没有%s：%s" % (verb, label), "result": result,
+                         "detail": "" if result else short(error, 300)}
+        finally:
+            self._resume_lock.release()

@@ -61,6 +61,16 @@ def assessment_projection(conn, task_id):
     return out
 
 
+def staging_rows(conn):
+    # Return metadata only. pending_items verifies the chain and excludes consumed events.
+    from xiaoba_agentos.value_queue import pending_items
+    try:
+        return [{k: row.get(k) for k in ("task_id", "staged_path", "candidate_sha256", "queue_status")}
+                for row in pending_items(conn)]
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None  # Never hide an unmatched file on incomplete evidence.
+
+
 def main():
     request=json.load(sys.stdin)
     result=subprocess.run([request['verifier'],'--config',request['config_path']],capture_output=True,text=True,timeout=45)
@@ -87,11 +97,14 @@ def main():
             delivery = pending_tasks(store)
         return {'ok': True, 'delivery': delivery}
     with store.read_only() as conn:
+        conn.execute('BEGIN')
         if request.get('task_id'):
             rows=conn.execute('SELECT * FROM memory_candidates WHERE task_id=?',(request['task_id'],)).fetchall()
         else:
             rows=conn.execute("SELECT * FROM memory_candidates WHERE status IN ('pending_delivery_review','revision_requested','delivery_approved','pending_final_review','publication_failed','revalidation_required')").fetchall()
         items={}
+        if not request.get('task_id'):
+            items['_staging'] = staging_rows(conn)
         for row in rows:
             summary = trial_summary(conn, row)
             # 卡07 C07-03：附加价值分/暂停投影，按动态节点身份展示，不覆盖旧 experience_validation。

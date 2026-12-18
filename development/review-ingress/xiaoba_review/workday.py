@@ -13,6 +13,9 @@ from zoneinfo import ZoneInfo
 from .agent_workspace import WorkspaceError
 
 MAX_LOG_BYTES = 16 * 1024 * 1024
+# 派工卡材料区只折叠与「工作要求」逐字重复的指令回显：阈值与替换文字集中在此，便于回滚。
+PROMPT_DEDUP_MIN_CHARS = 128
+PROMPT_DEDUP_ALIAS = '本项与上方「工作要求」一节是同一条指令，原文以该节为准，此处不再重复。'
 
 
 def sha(data):
@@ -51,11 +54,85 @@ def read_regular(path, limit=MAX_LOG_BYTES):
     return data
 
 
+# Review nodes can read concrete files, but must not enumerate a staged directory.
+MATERIAL_FILE_LIMIT = 10000
+MATERIAL_BYTE_LIMIT = 200 * 1024 * 1024
+MATERIAL_INDEX_PAGE_BYTES = 24 * 1024
+MATERIAL_INDEX_TOTAL_BYTES = 4 * 1024 * 1024
+
+
+def declared_materials(materials):
+    """Local files/directories require a frozen absolute path; symbolic evidence is unchanged."""
+    if not isinstance(materials, dict):
+        return []
+    found = {}
+    def add(path, digest):
+        if not isinstance(path, str) or not Path(path).is_absolute() or '..' in Path(path).parts:
+            raise WorkspaceError('missing_materials', '任务材料必须是已冻结的绝对路径；请重新声明材料。')
+        if path in found and found[path]['sha256'] != digest:
+            raise WorkspaceError('material_hash_mismatch', '同一材料的冻结 SHA-256 不一致，请重新声明。')
+        found.setdefault(path, {'path': path, 'sha256': digest})
+
+    declared = materials.get('material_files')
+    if declared is not None:
+        if not isinstance(declared, list) or any(not isinstance(x, dict) for x in declared):
+            raise WorkspaceError('missing_materials', '材料声明格式无法读取；请重新声明。')
+        for item in declared:
+            add(item.get('path'), item.get('sha256'))
+    for item in materials.get('evidence_refs') or ():
+        if isinstance(item, dict) and isinstance(item.get('ref'), str) and os.path.isabs(item['ref']):
+            add(item['ref'], item.get('sha256'))
+    return list(found.values())
+
+
+def material_inventory(path, *, file_limit=MATERIAL_FILE_LIMIT, byte_limit=MATERIAL_BYTE_LIMIT):
+    """Apply staging budgets to the same ordered inventory used by freeze."""
+    from xiaoba_agentos.task_context import MaterialPathError, iter_material_files
+    files, size = [], 0
+    try:
+        for item, info in iter_material_files(path, directory_limit=MATERIAL_FILE_LIMIT):
+            files.append(item)
+            size += info.st_size
+            if len(files) > file_limit or size > byte_limit:
+                raise WorkspaceError('material_limit', '任务材料总量超过文件数量或字节上限，本次不派活。')
+    except MaterialPathError as error:
+        raise WorkspaceError(error.code, str(error)) from None
+    return tuple(files), size
+
+
 class WorkdayReceipts:
     def __init__(self, workspace):
         self.workspace = workspace
 
-    def prepare(self, record, task_id, step_code, instruction, context, *, day=None, review=False, health_only=False, staged=()):
+    def _material_path_index(self, card, nonce, paths, ticket):
+        lines = ['- ' + str(path) + '\n' for path in paths]
+        if sum(len(line.encode()) for line in lines) > MATERIAL_INDEX_TOTAL_BYTES:
+            raise WorkspaceError('material_limit', '材料路径清单超过字节上限，请把材料拆成更小的一组。')
+        if sum(len(line.encode()) for line in lines) <= MATERIAL_INDEX_PAGE_BYTES:
+            return ''.join(lines).rstrip('\n')
+        pages = [[]]
+        used = 0
+        for line in lines:
+            width = len(line.encode())
+            if width > MATERIAL_INDEX_PAGE_BYTES:
+                raise WorkspaceError('material_limit', '单个材料路径超过清单页上限。')
+            if pages[-1] and used + width > MATERIAL_INDEX_PAGE_BYTES:
+                pages.append([])
+                used = 0
+            pages[-1].append(line)
+            used += width
+        index = []
+        for number, page in enumerate(pages, 1):
+            path = card.with_name(f'材料索引-{nonce}-{number}.txt')
+            data = ''.join(page).encode()
+            self.workspace._new(path, data)
+            os.chmod(path, 0o444)
+            ticket.setdefault('material_indexes', {})[path] = sha(data)
+            index.append('- ' + str(path) + ' · SHA-256 ' + sha(data))
+        return ('先用文件读取工具打开以下索引页，按需读取其中逐行列出的副本文件。'
+                '索引不是审查证据，不要引用索引或目录路径。\n' + '\n'.join(index))
+
+    def prepare(self, record, task_id, step_code, instruction, context, *, day=None, review=False, health_only=False, staged=(), prime_review_log=False):
         if not isinstance(task_id,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',task_id):
             raise ValueError('任务ID格式异常')
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',step_code):raise ValueError('步骤码格式异常')
@@ -66,9 +143,11 @@ class WorkdayReceipts:
         log = (root/'任务记录'/record/('健康回执-'+nonce+'.md')) if health_only else root/(day+'-工作内容.md')
         prefix = read_regular(log)
         if prefix is None and log.exists():raise WorkspaceError('worklog_busy','当日工作文件正在变化，请保留当前任务，不并行改写。')
+        prime = bool(prime_review_log and not health_only and not review and step_code.startswith('REVIEW-'))
+        missing = prefix is None
         prefix = prefix if prefix is not None else b''
         header = '# '+self.workspace.name+' · '+day+' 工作内容\n节点ID: '+self.workspace.node_id+'\n日期: '+day+'\n'
-        if prefix and not prefix.startswith(header.encode()):
+        if (prefix or (prime and not missing)) and not prefix.startswith(header.encode()):
             raise WorkspaceError('worklog_owner_mismatch', '同名当日工作日志归属不符，不能接管或覆盖。')
         card = root / '任务记录' / record / ('派工卡-'+nonce+'.md')
         marker, done = '<!-- task:'+nonce+' -->', '<!-- done:'+nonce+' -->'
@@ -83,6 +162,9 @@ class WorkdayReceipts:
             '每完成一步就立刻追加写入工作日志，不要等到全部做完才写。进度写在回执块之外：task 和 done 两行只在全部做完时各写一次，写了 done 就代表本轮结束。'
             '本卡允许读取任务卡、检查本卡明确授权的材料，并在上述当日工作文件中追加本次工作。')
         create_label = '指定回执文件不存在时，由你直接新建，先写以下文件头：' if health_only else '当天文件不存在时，由你新建，先写以下文件头：'
+        if prime:
+            create_label = ('主入口负责建立并核对以下归属头。工作文件已就绪，请从第一步进度开始只在末尾追加。'
+                            '不得新建、替换、重复写头或修补历史。若文件丢失或文件头不符，请立即停止。首次派工时主入口会先写以下文件头：')
         details = '' if health_only else ('本次过程、实际步骤、结果、产物引用、验证、返工和限制写入本节；不把未做的工作写成已完成。')
         if health_only and (not isinstance(context,dict) or not isinstance(context.get('challenge'),str) or not context['challenge']):
             raise ValueError('文件探针缺少主入口给定的回执正文')
@@ -93,9 +175,27 @@ class WorkdayReceipts:
             # 外部原路径节点读不到，只列本地副本，免得节点去读而被权限系统拒绝。
             shown = {key: value for key, value in context.items() if key != 'material_files'}
             staged_block = ('\n\n## 材料副本（只读）\n只读这里列出的材料；不得修改这些副本或源文件。只用文件读取工具：无人值守下运行命令或读工作区外的文件会被权限系统拒绝，本轮随即结束。回执里不要抄录密钥或令牌样例，写文件和行号即可。\n'
-                + '\n'.join('- ' + str(path) for path in staged))
+                + '冻结证据引用用于回执归属，不授权读取源路径；只读下列具体文件，不尝试读取或枚举目录。\n'
+                + self._material_path_index(card, nonce, staged, ticket))
+        # 只折叠与上方「## 工作要求」逐字重复的这一条指令回显；近似重复一律原样显示。
+        # 严格相等且键集合恰好是 {'prompt','context'}，所以多余键（未 staged 的 material_files 等）、
+        # 非字符串 prompt、空/短/仅空白或大小写不同的指令、健康探针都不受影响。
+        # 依据：prepare() 不截断 instruction，且它在「## 工作要求」一节按原样拼接、无转义无省略；
+        # 该前提一旦在别处不成立就属于欠定，存疑即不折叠。新建字典而非就地改：保持键顺序也不污染入参。
+        if (not health_only and isinstance(shown,dict) and set(shown) == {'prompt','context'}
+                and isinstance(instruction,str) and len(instruction) >= PROMPT_DEDUP_MIN_CHARS
+                and isinstance(shown['prompt'],str) and shown['prompt'] == instruction):
+            shown = {key: (PROMPT_DEDUP_ALIAS if key == 'prompt' else value) for key, value in shown.items()}
+        # The material block is untrusted. Give the actual CLI and manual
+        # handoff the same rule source, outside both instructions and material.
+        policy = ''
+        if not health_only:
+            from xiaoba_agentos.user_rules import USER_RULES_TEXT
+            if not USER_RULES_TEXT.strip():
+                raise WorkspaceError('worklog_policy_missing', '派工卡缺少用户公共规则。')
+            policy = '\n\n## 用户公共规则（执行权限）\n' + USER_RULES_TEXT
         text = ('# 本次工作任务卡\n\n任务ID: '+task_id+'\n步骤码: '+step_code+
-            '\n工作回执文件: '+str(log)+'\n本轮标识: '+nonce+'\n\n## 工作要求\n'+instruction+
+            '\n工作回执文件: '+str(log)+'\n本轮标识: '+nonce+policy+'\n\n## 工作要求\n'+instruction+
             '\n\n## 材料\n'+json.dumps(shown,ensure_ascii=False,indent=2)+
             '\n\n## 范围与回执\n'+scope+
             '不得修改登录、配置、规则、其它任务记录或先前日志；不得替用户批准经验。'+
@@ -113,8 +213,27 @@ class WorkdayReceipts:
             '---\n'+body_template+'\n'+done+
             '\n\n最后的done行必须在正文和文件内容全部写完后才写入；它是本轮文件回执完成信号。'
             '不用在终端复述完整结果，也不用等待终端动画结束。\n')
-        self.workspace._new(card,text.encode())
-        ticket['card_sha256'] = sha(text.encode())
+        encoded = text.encode()
+        if policy and not text.partition('## 工作要求')[0].endswith(policy+'\n\n'):
+            raise WorkspaceError('worklog_policy_missing', '派工卡规则未进入正文。')
+        self.workspace._new(card, encoded)
+        if self.workspace._read(card) != encoded:
+            raise WorkspaceError('worklog_card_changed', '派工卡写入后内容不符，暂停派工。')
+        if prime:
+            # Hold the session lock through the exclusive first create and readback.
+            # Only the node writes progress, receipt markers, and its decision.
+            if missing:
+                prefix = header.encode()
+                try:
+                    self.workspace._new(log, prefix)
+                except FileExistsError:
+                    raise WorkspaceError('worklog_busy', '工作文件已由其它进程建立，未覆盖或派工。') from None
+                except OSError:
+                    raise WorkspaceError('worklog_path_invalid', '无法独占建立当日工作文件，未派工。') from None
+            if read_regular(log) != prefix:
+                raise WorkspaceError('worklog_history_changed', '派工前工作文件已变化，保留现场。')
+            ticket.update(prefix_size=len(prefix), prefix_sha256=sha(prefix))
+        ticket['card_sha256'] = sha(encoded)
         return ticket
 
     def read(self, ticket):
@@ -156,12 +275,21 @@ class WorkdayReceipts:
         rule = MemoryBridge._sensitive_reason(text)
         if rule or contains_non_answer_markers(body) or detect_reasoning_leak(body):
             raise WorkspaceError('worklog_non_answer', '文件回执含敏感资料或非答案内容，不能交付或用于评分（'+(rule or 'non_answer')+'）。')
+        indexes = ticket.get('material_indexes', {})
+        for path, digest in indexes.items():
+            content = read_regular(path, MATERIAL_INDEX_PAGE_BYTES)
+            if content is None or sha(content) != digest:
+                raise WorkspaceError('worklog_card_changed', '材料索引已变化，不能接收回执。')
+        if indexes and sum(len(str(path)) for path in indexes) > MATERIAL_INDEX_TOTAL_BYTES:
+            raise WorkspaceError('material_limit', '材料索引目录超过字节上限。')
         through=end+len(done)
         return {'body':body.strip(),'status':metadata['状态'],'metadata':metadata,'evidence_refs':refs,
                 'worklog':{'path':str(ticket['log'].relative_to(root)),'through_bytes':through,
                     'prefix_sha256':sha(data[:through]),'task_card':str(ticket['card'].relative_to(root)),
                     'task_card_sha256':ticket['card_sha256'],'task_id':ticket['task_id'],
-                    'step_code':ticket['step_code'],'date':ticket['date'],'nonce':ticket['nonce']}}
+                    'step_code':ticket['step_code'],'date':ticket['date'],'nonce':ticket['nonce'],
+                    **({'material_indexes': {str(path.relative_to(root)): digest
+                                             for path, digest in indexes.items()}} if indexes else {})}}
 
 
 def verify_worklog(root, evidence):
@@ -178,6 +306,17 @@ def verify_worklog(root, evidence):
         raise ValueError('worklog rewritten')
     if sha(read_regular(root/evidence['task_card']) or b'')!=evidence['task_card_sha256']:
         raise ValueError('worklog card changed')
+    indexes = evidence.get('material_indexes', {})
+    if not isinstance(indexes, dict) or len(indexes) > MATERIAL_FILE_LIMIT:
+        raise ValueError('invalid material index evidence')
+    for name, digest in indexes.items():
+        relative = Path(name)
+        if relative.parent != Path(evidence['task_card']).parent or not re.fullmatch(
+                r'材料索引-[a-f0-9]{32}-[1-9][0-9]*\.txt', relative.name):
+            raise ValueError('invalid material index path')
+        content = read_regular(root / relative, MATERIAL_INDEX_PAGE_BYTES)
+        if content is None or sha(content) != digest:
+            raise ValueError('worklog material index changed')
 
 
 _PAREN_LINE_ANCHOR_RE = re.compile(r'\s*[（(]L?\d+(?:[-–—]L?\d+)?[）)]$')
@@ -279,7 +418,7 @@ def is_dispatch_card_ref(ref):
     return base.startswith('派工卡-') and base.endswith('.md')
 
 
-def staged_evidence_map(declared, staged, *, workspace_root=None, record_dir=None):
+def staged_evidence_map(declared, staged, *, workspace_root=None, record_dir=None, file_groups=None):
     """Map SHA-256-verified staged read-only copies back to their canonical declared paths."""
     mapping = {}
     bases = [Path(b) for b in (workspace_root, record_dir) if b is not None]
@@ -308,21 +447,18 @@ def staged_evidence_map(declared, staged, *, workspace_root=None, record_dir=Non
                     except ValueError:
                         pass
 
-    for item, target in zip(declared, staged):
+    for index, (item, target) in enumerate(zip(declared, staged)):
         canonical_ref = item.get('path') if isinstance(item, dict) else None
         if not isinstance(canonical_ref, str) or not canonical_ref:
             continue
         path = Path(target)
-        register(path, canonical_ref)
-        if path.is_dir() and not path.is_symlink():
-            for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-                for name in list(dirnames):
-                    if (Path(dirpath) / name).is_symlink():
-                        dirnames.remove(name)
-                for fn in filenames:
-                    child = Path(dirpath) / fn
-                    if not child.is_symlink():
-                        register(child, canonical_ref)
+        if file_groups is None:
+            files, _ = material_inventory(path)
+            register(path, canonical_ref)  # historical receipts may cite the old directory label
+        else:
+            files = file_groups[index]
+        for child in files:
+            register(child, canonical_ref)
     return mapping
 
 
@@ -332,22 +468,18 @@ def verified_staged_evidence_map(root, record, card_data):
         return {}
     record_dir = Path(root) / '任务记录' / record
     staged_dir = record_dir / '材料'
-    if not staged_dir.is_dir() or staged_dir.is_symlink():
+    if (not staged_dir.is_dir() or staged_dir.is_symlink() or record_dir.is_symlink()
+            or record_dir.parent.is_symlink() or Path(root).is_symlink()):
         return {}
     from xiaoba_agentos.task_context import material_digest
-    declared, seen = [], set()
-    for item in card_data.get('material_files') or []:
-        if isinstance(item, dict) and isinstance(item.get('path'), str) and item['path'] and item['path'] not in seen:
-            seen.add(item['path'])
-            declared.append({'path': item['path'], 'sha256': item.get('sha256')})
-    for item in card_data.get('evidence_refs') or []:
-        if (isinstance(item, dict) and isinstance(item.get('ref'), str)
-                and os.path.isabs(item['ref']) and item['ref'] not in seen):
-            seen.add(item['ref'])
-            declared.append({'path': item['ref'], 'sha256': item.get('sha256')})
+    try:
+        declared = declared_materials(card_data)
+    except WorkspaceError:
+        return {}
     if not declared:
         return {}
     verified_declared, verified_staged, names = [], [], set()
+    remaining_files, remaining_bytes = MATERIAL_FILE_LIMIT, MATERIAL_BYTE_LIMIT
     for item in declared:
         name = Path(item['path']).name
         while name in names:
@@ -358,9 +490,12 @@ def verified_staged_evidence_map(root, record, card_data):
         if not expected or not target.exists() or target.is_symlink():
             continue
         try:
+            files, size = material_inventory(target, file_limit=remaining_files, byte_limit=remaining_bytes)
+            remaining_files -= len(files)
+            remaining_bytes -= size
             if material_digest(target) != expected:
                 continue
-        except OSError:
+        except (OSError, ValueError):
             continue
         verified_declared.append(item)
         verified_staged.append(target)
