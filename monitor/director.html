@@ -393,6 +393,64 @@ html.embedded,html.see-through{background:transparent}html.embedded body,html.se
 
 </style>
 <script src="/stage/workspace/ocean-material.js?v=f983d00c110c" defer></script>
+<style id="v7-liquid-glass">
+:root,:root[data-theme="dark"],:root:not([data-theme="light"]){
+  --bg:#07090e;--panel:rgba(18,22,32,.86);--panel-2:rgba(255,255,255,.065);
+  --ink:#f4f6fb;--txt:#f4f6fb;--text:#f4f6fb;--muted:#9aa6be;--sub:#9aa6be;
+  --accent:#60a5fa;--acc:#60a5fa;--acc2:#a78bfa;--accent-soft:rgba(96,165,250,.18);--acc-soft:var(--accent-soft);
+  --line:rgba(255,255,255,.12);--hair:rgba(255,255,255,.08);
+  --glass:linear-gradient(152deg,rgba(255,255,255,.10),rgba(255,255,255,.036));
+  --edge:rgba(255,255,255,.16);--spec:rgba(255,255,255,.30);--spec2:rgba(255,255,255,.09);
+  --drop:rgba(0,0,0,.62);--drop2:rgba(0,0,0,.28);
+  --chip:rgba(255,255,255,.075);--chip-hi:rgba(255,255,255,.14);--lens:rgba(255,255,255,.20);--well:rgba(255,255,255,.055);
+  --blur:blur(26px) saturate(160%);
+  --wall:radial-gradient(50% 48% at 18% 8%,rgba(30,96,180,.42) 0%,transparent 62%),radial-gradient(46% 48% at 84% 10%,rgba(102,58,178,.32) 0%,transparent 62%),radial-gradient(52% 48% at 72% 90%,rgba(14,130,150,.28) 0%,transparent 64%),linear-gradient(165deg,#0b0f19 0%,#07090f 55%,#05070c 100%);
+  --font-sys:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB",sans-serif;
+  color-scheme:dark;
+}
+:root[data-theme="light"]{
+  --bg:#eef2f7;--panel:rgba(255,255,255,.88);--panel-2:rgba(255,255,255,.68);
+  --ink:#0d1321;--txt:#0d1321;--text:#0d1321;--muted:#4d5a70;--sub:#4d5a70;
+  --accent:#0066e6;--acc:#0066e6;--acc2:#7c3aed;--accent-soft:rgba(0,102,230,.11);--acc-soft:var(--accent-soft);
+  --line:rgba(15,23,42,.09);--hair:rgba(15,23,42,.06);
+  --glass:linear-gradient(150deg,rgba(255,255,255,.82),rgba(255,255,255,.52));
+  --edge:rgba(255,255,255,.85);--spec:rgba(255,255,255,.98);--spec2:rgba(255,255,255,.56);
+  --drop:rgba(15,23,42,.13);--drop2:rgba(15,23,42,.06);
+  --chip:rgba(15,23,42,.05);--chip-hi:rgba(15,23,42,.09);--lens:rgba(255,255,255,.90);--well:rgba(15,23,42,.042);
+  --wall:radial-gradient(56% 52% at 14% 6%,rgba(169,214,255,.72) 0%,transparent 62%),radial-gradient(48% 52% at 86% 4%,rgba(214,200,255,.58) 0%,transparent 60%),radial-gradient(54% 48% at 78% 92%,rgba(178,238,228,.56) 0%,transparent 64%),linear-gradient(160deg,#f7f9fc 0%,#eaf0f7 52%,#f1f4f9 100%);
+  color-scheme:light;
+}
+body{background:var(--wall);background-attachment:fixed;color:var(--ink);font-family:var(--font-sys);max-width:none;width:100%;padding:14px 18px 28px;margin:0}
+body.v7-embedded{background:transparent!important;padding:12px 14px 26px}
+header,.card,.out,.recipe,.saved-panel,.ref-panel,.director-upgrade .card{
+  background:var(--glass)!important;border:1px solid var(--edge)!important;border-radius:22px;
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  box-shadow:inset 0 1px .5px var(--spec),inset 0 0 0 .5px var(--spec2),0 18px 42px -22px var(--drop)!important;
+}
+.btn.primary,button.primary,.task-chip.on,.model-chip.on,.modelbar button.on,.seg button.on,.card .no{
+  background:linear-gradient(135deg,#1a73e8,#0058cc)!important;color:#fff!important;border-color:rgba(255,255,255,.35)!important;
+}
+:root[data-theme="dark"] .btn.primary,:root[data-theme="dark"] button.primary,:root[data-theme="dark"] .task-chip.on,:root[data-theme="dark"] .model-chip.on,:root[data-theme="dark"] .modelbar button.on,:root[data-theme="dark"] .seg button.on,:root[data-theme="dark"] .card .no{
+  background:linear-gradient(135deg,#60a5fa,#3b82f6)!important;color:#071324!important;
+}
+body.v7-embedded>header{display:none}
+.director-upgrade,.director-grid,main,.layout,.wrap{max-width:none!important;width:100%!important}
+</style>
+<script id="v7-theme-sync">
+(()=>{
+  const apply=t=>{
+    const r=document.documentElement;
+    if(t==="light"||t==="dark"){r.dataset.theme=t;r.style.colorScheme=t;}
+    else{const d=matchMedia("(prefers-color-scheme:dark)").matches;r.dataset.theme=d?"dark":"light";r.style.colorScheme=d?"dark":"light";}
+  };
+  apply(new URLSearchParams(location.search).get("theme"));
+  if(window.self!==window.top){document.addEventListener("DOMContentLoaded",()=>document.body.classList.add("v7-embedded"),{once:true});}
+  window.addEventListener("message",e=>{
+    if(e.origin!==location.origin||!e.data||typeof e.data!=="object")return;
+    if(e.data.type==="xiaoba-theme"||"theme" in e.data)apply(e.data.theme);
+  });
+})();
+</script>
 </head>
 <body>
 

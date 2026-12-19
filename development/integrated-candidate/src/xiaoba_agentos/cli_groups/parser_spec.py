@@ -75,6 +75,7 @@ CLI_COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("memory-revision-submit", "提交正式经验修订稿"),
             ("memory-revision-resubmit", "重新提交退回后的正式经验修订稿"),
             ("memory-formal-call", "登记正式经验调用事件"),
+            ("memory-formal-reuse-record", "一步登记直办完成、正式调用与复用应用（自动算正文哈希，不代为验收）"),
             ("memory-retrieve", "只读检索已发布正式经验"),
             ("memory-fast-preview", "只读归集已验收成品及应用证据并查重，不授权入库"),
             ("memory-fast-status", "只读查看创作修订与待恢复操作"),
@@ -311,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     revoke_basis = sub.add_parser("memory-validation-basis-revoke", help="用户本人撤回明确版本的核验依据；不得由Agent代作决定")
     revoke_basis.add_argument("task_id")
     revoke_basis.add_argument("--receipt", required=True, help="绑定basis版本、用户决定来源、原因和幂等键的JSON")
-    for name in ("memory-application-record", "memory-delivery-record", "task-result-register", "task-delivery", "memory-revision-submit", "memory-revision-resubmit", "memory-formal-call"):
+    for name in ("memory-application-record", "memory-delivery-record", "task-result-register", "task-delivery", "memory-revision-submit", "memory-revision-resubmit", "memory-formal-call", "memory-formal-reuse-record"):
         command = sub.add_parser(name, help="登记实际应用或真实用户交付事件，不批准经验")
         command.add_argument("--receipt", required=True)
         if name in {"memory-delivery-record", "task-delivery"}:

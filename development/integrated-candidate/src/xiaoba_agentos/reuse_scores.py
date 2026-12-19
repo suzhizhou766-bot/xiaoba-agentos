@@ -153,6 +153,133 @@ def snapshot_tx(conn):
     }
 
 
+def _read_regular_markdown_sha256(path: Path) -> str:
+    """Open published Markdown without following symlinks and hash bounded bytes via the same fd."""
+    import os
+    import stat
+
+    if path.suffix.lower() != '.md':
+        raise ValueError('formal source must be a Markdown (.md) file')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ValueError('formal source must be a readable regular file') from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('formal source must be a regular file')
+        if st.st_size > MAX_FORMAL_SOURCE_BYTES:
+            raise ValueError(f'formal source exceeds {MAX_FORMAL_SOURCE_BYTES}-byte limit (same as retrieval)')
+        chunks = []
+        total = 0
+        with os.fdopen(fd, 'rb', closefd=False) as handle:
+            while True:
+                chunk = handle.read(min(65536, MAX_FORMAL_SOURCE_BYTES - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FORMAL_SOURCE_BYTES:
+                    raise ValueError(f'formal source exceeds {MAX_FORMAL_SOURCE_BYTES}-byte limit (same as retrieval)')
+                chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return hashlib.sha256(b''.join(chunks)).hexdigest()
+
+
+def _reject_forbidden_keys(obj, forbidden):
+    if isinstance(obj, dict):
+        hit = forbidden & set(obj)
+        if hit:
+            raise ValueError('formal reuse record cannot self-accept or include delivery decisions')
+        for val in obj.values():
+            _reject_forbidden_keys(val, forbidden)
+    elif isinstance(obj, list):
+        for item in obj:
+            _reject_forbidden_keys(item, forbidden)
+
+
+def record_formal_reuse_bundle(store, value):
+    """One-step registration of direct completion + formal call + formal reuse application.
+
+    Auto-computes the published Markdown SHA-256 from disk via a single O_NOFOLLOW fd and
+    rejects mismatches, non-Markdown targets, extra keys, or unpublished sources.
+    Never calls task-delivery and never self-accepts.
+    """
+    from .delivery import register_direct
+    from .experience_loop import _application_files, record_application
+    from .formal_review import record_call
+
+    if not isinstance(value, dict):
+        raise ValueError('formal reuse receipt must be a JSON object')
+    forbidden = {'user_decision', 'delivery_decision', 'accept', 'self_accept', 'self_accepted', 'decision'}
+    _reject_forbidden_keys(value, forbidden)
+    allowed_keys = {
+        'version', 'source_task_id', 'candidate_id', 'source_sha256', 'candidate_sha256',
+        'real_task', 'artifact', 'result', 'execution_evidence', 'application_location',
+        'steps_applied', 'deviations', 'conditions_checked', 'reuse_assessment', 'method_claims',
+    }
+    extra_keys = set(value) - allowed_keys
+    if extra_keys:
+        raise ValueError(f'unsupported fields in formal reuse receipt: {sorted(extra_keys)}')
+    source_task_id = value.get('source_task_id') or value.get('candidate_id')
+    if not isinstance(source_task_id, str) or not source_task_id.strip():
+        raise ValueError('source_task_id is required')
+    source_task_id = source_task_id.strip()
+    for field in ('real_task', 'artifact', 'result', 'conditions_checked', 'reuse_assessment'):
+        if not isinstance(value.get(field), dict):
+            raise ValueError(f'{field} must be a JSON object')
+    if not isinstance(value.get('execution_evidence'), list) or not 1 <= len(value['execution_evidence']) <= 8:
+        raise ValueError('actual application requires 1..8 execution evidence files')
+    with store.read_only() as conn:
+        row = conn.execute('SELECT * FROM memory_candidates WHERE task_id=?', (source_task_id,)).fetchone()
+        source = dict(row) if row else {}
+    if source.get('status') != 'published' or not source.get('published_path'):
+        raise ValueError('formal source is not currently published')
+    sha = _read_regular_markdown_sha256(Path(source['published_path']))
+    for supplied_key in ('source_sha256', 'candidate_sha256'):
+        supplied = value.get(supplied_key)
+        if supplied is not None and supplied != sha:
+            raise ValueError('formal source version changed')
+    real_task = value['real_task']
+    app_payload = {
+        'candidate_id': source_task_id,
+        'candidate_sha256': sha,
+        'real_task': dict(real_task),
+        'artifact': dict(value['artifact']),
+        'execution_evidence': list(value['execution_evidence']),
+        'application_location': value.get('application_location'),
+        'steps_applied': value.get('steps_applied'),
+        'deviations': value.get('deviations'),
+        'conditions_checked': dict(value['conditions_checked']),
+        'reuse_assessment': dict(value['reuse_assessment']),
+    }
+    if 'method_claims' in value:
+        app_payload['method_claims'] = value['method_claims']
+    # Validate all evidence files before writing any event so errors leave zero partial rows.
+    _application_files(app_payload)
+    direct_payload = {
+        'version': int(value.get('version', 1)),
+        'real_task': {k: real_task.get(k) for k in ('id', 'workspace', 'authorization_ref', 'description')},
+        'artifact': value['artifact'],
+        'result': value['result'],
+    }
+    direct_event = register_direct(store, direct_payload)
+    call_event = record_call(store, source_task_id, sha)
+    application = record_application(store, app_payload)
+    return {
+        'ok': True,
+        'source_task_id': source_task_id,
+        'source_sha256': sha,
+        'direct_event': direct_event,
+        'formal_call': call_event,
+        'application': application,
+        'self_accepted': False,
+        'review_url': 'http://127.0.0.1:8799/#review',
+        'next_step': '请打开监看中心交付验收页，由本人核对成品后点击「接受此版本」完成永久计分',
+    }
+
+
 def ledger_check(store):
     with store.read_only() as conn:
         from .store import EventStore

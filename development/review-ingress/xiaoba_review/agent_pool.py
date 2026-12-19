@@ -224,7 +224,11 @@ class AgentPool:
             # reviewed could never be edited again.
             # A stale request can never settle and its card can never run again.
             if request and request['state'] == 'waiting_receipts' and self.store.fresh(db,request):
-                raise Conflict('该节点仍有未结算的审查指派，请等本次审查结束再修改')
+                req_id = row['request_id']
+                raise Conflict(
+                    f'该节点仍有未结算的审查指派（请求 {req_id}），'
+                    f'请打开 /open-review?request={req_id} 更换审查节点，或等本次审查结束再修改'
+                )
         if state.get('interface') == 'tmux':
             from .resource_tmux import ACTIVE
             if any(job['status'] in ACTIVE and job['node_id'] == node_id for job in self.tmux.jobs(db).values()):
