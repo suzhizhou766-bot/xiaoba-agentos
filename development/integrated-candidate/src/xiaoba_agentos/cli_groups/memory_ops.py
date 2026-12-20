@@ -31,7 +31,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
     sys = cli.sys
     terminal_reregistration_error = cli.terminal_reregistration_error
 
-    if args.command in {"memory-pending-index", "memory-pending-read", "memory-application-record", "memory-delivery-record", "task-result-register", "task-delivery", "task-delivery-view", "memory-validation-basis-propose", "memory-validation-basis-revoke", "memory-revision-submit", "memory-revision-resubmit", "memory-formal-call"}:
+    if args.command in {"memory-pending-index", "memory-pending-read", "memory-application-record", "memory-delivery-record", "task-result-register", "task-delivery", "task-delivery-view", "memory-validation-basis-propose", "memory-validation-basis-revoke", "memory-revision-submit", "memory-revision-resubmit", "memory-formal-call", "memory-formal-reuse-record"}:
         from ..experience_loop import pending_index, read_pending, record_application, record_delivery
         try:
             if not store.schema_status()["ok"]:
@@ -74,6 +74,9 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 elif args.command == "memory-formal-call":
                     from ..formal_review import record_call
                     result = record_call(store, value['source_task_id'], value['source_sha256'])
+                elif args.command == "memory-formal-reuse-record":
+                    from ..reuse_scores import record_formal_reuse_bundle
+                    result = record_formal_reuse_bundle(store, value)
                 elif args.command == "memory-validation-basis-revoke":
                     from ..validation_basis import revoke_basis
                     result = revoke_basis(store, args.task_id, value)

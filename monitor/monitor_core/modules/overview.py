@@ -518,6 +518,7 @@ UNRECORDED_EXECUTOR = "未记录执行者"
 UNRECORDED_TIME = "未记录"
 LEDGER_RESULT_LABELS = {
     "completed": "已完成",
+    "direct_completed": "直办已完成",
     "failed": "失败",
     "abandoned": "已放弃",
     "cancelled": "已取消",
@@ -621,6 +622,104 @@ def _unique_names(raw_list, node_names):
     return out
 
 
+# 仅登记经过实测确认的同层模型改名等价关系；严禁跨档位（如 Neon 与 Hydrogen）合并。
+MODEL_DISPLAY_ALIASES = {
+    "Gemini 4 Hydrogen (XHigh)": "Gemini Hydrogen (XHigh)",
+}
+
+
+def _row_sort_ts(value):
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0.0
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        try:
+            dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=SHANGHAI_ZONE)
+            return dt.timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _direct_completed_ledger_rows(con, day, day_start, day_end, existing_task_ids, problems):
+    """Project same-day task.direct_completed events by Shanghai bounds, deduped against all tasks."""
+    if not exists_table(con, "events"):
+        return []
+    ecols = set(r[1] for r in con.execute("PRAGMA table_info(events)"))
+    if not {"event_type", "created_at", "payload_json"} <= ecols:
+        return []
+    order = "sequence ASC" if "sequence" in ecols else "rowid ASC"
+    latest_by_id = {}
+    invalid_count = 0
+    try:
+        for r in con.execute(
+            "SELECT created_at, payload_json FROM events "
+            "WHERE event_type='task.direct_completed' ORDER BY " + order
+        ):
+            eat, eraw = r[0], r[1]
+            sort_ts = _row_sort_ts(eat)
+            if sort_ts <= 0.0:
+                invalid_count += 1
+                continue
+            if not (day_start <= sort_ts < day_end):
+                continue
+            if not eraw:
+                invalid_count += 1
+                continue
+            try:
+                payload = json.loads(eraw)
+            except (ValueError, TypeError):
+                invalid_count += 1
+                continue
+            if not isinstance(payload, dict):
+                invalid_count += 1
+                continue
+            real_task = payload.get("real_task")
+            if not isinstance(real_task, dict):
+                invalid_count += 1
+                continue
+            rt_id = str(real_task.get("id") or "").strip()
+            if not rt_id or rt_id in existing_task_ids:
+                continue
+            completed_at = _ts_shanghai(eat)
+            desc = real_task.get("description") or rt_id
+            latest_by_id[rt_id] = (
+                sort_ts,
+                {
+                    "task_id": rt_id[:8],
+                    "title": short(desc),
+                    "status": "direct_completed",
+                    "result_status": "direct_completed",
+                    "result_label": LEDGER_RESULT_LABELS["direct_completed"],
+                    "executor": ["宿主直办"],
+                    "executor_text": "宿主直办",
+                    "completed_at": completed_at,
+                    "completed_at_text": completed_at if completed_at else UNRECORDED_TIME,
+                    "attempts": None,
+                    "max_attempts": None,
+                    "attempts_text": "—",
+                    "progress": LEDGER_RESULT_LABELS["direct_completed"],
+                    "created": completed_at,
+                    "error": None,
+                },
+            )
+    except sqlite3.Error as exc:
+        problems.append("直办台账读取跳过：" + type(exc).__name__)
+    if invalid_count:
+        problems.append(f"直办完成事件结构无效，已跳过 {invalid_count} 条")
+    return list(latest_by_id.values())
+
+
 def today_ledger(con, day=None, limit=200):
     """今日台账：真实结果、执行者（缺失写未记录执行者）、完成时间（缺完成证据写未记录）、尝试次数单列。只读。
 
@@ -659,16 +758,20 @@ def today_ledger(con, day=None, limit=200):
             (day_start, day_end, day + "%", limit))
         cols = [d[0] for d in cursor.description]
         rows = cursor.fetchall()
-        if not rows:
-            return _op_available([], problems)
-
         task_dicts = [dict(zip(cols, r)) for r in rows]
         task_ids = [str(d.get(t_id)) for d in task_dicts]
-        placeholders = ",".join("?" * len(task_ids))
-        node_names = _load_pool_node_names(con, problems)
+        existing_task_ids = set(task_ids)
+        try:
+            for (all_tid,) in con.execute("SELECT %s FROM tasks" % t_id):
+                if all_tid is not None:
+                    existing_task_ids.add(str(all_tid))
+        except sqlite3.Error as exc:
+            problems.append("全量任务去重查询跳过：" + type(exc).__name__)
+        placeholders = ",".join("?" * len(task_ids)) if task_ids else ""
+        node_names = _load_pool_node_names(con, problems) if task_ids else {}
 
         run_executors = {}
-        if exists_table(con, "agent_runs"):
+        if task_ids and exists_table(con, "agent_runs"):
             acols = [r[1] for r in con.execute("PRAGMA table_info(agent_runs)")]
             a_name = pick(acols, "agent_name", "agent")
             a_task = pick(acols, "task_id")
@@ -691,7 +794,7 @@ def today_ledger(con, day=None, limit=200):
         authored_events = {}
         participant_executors = {}
         event_executors = {}
-        if exists_table(con, "events"):
+        if task_ids and exists_table(con, "events"):
             ecols = set(r[1] for r in con.execute("PRAGMA table_info(events)"))
             if {"task_id", "event_type", "created_at", "payload_json"} <= ecols:
                 order = "sequence ASC" if "sequence" in ecols else "rowid ASC"
@@ -739,7 +842,7 @@ def today_ledger(con, day=None, limit=200):
                     problems.append("事件台账读取跳过：" + type(exc).__name__)
 
         pending_holds = set()
-        if exists_table(con, "constraint_holds"):
+        if task_ids and exists_table(con, "constraint_holds"):
             ccols = set(r[1] for r in con.execute("PRAGMA table_info(constraint_holds)"))
             if {"task_id", "status"} <= ccols:
                 try:
@@ -751,7 +854,7 @@ def today_ledger(con, day=None, limit=200):
                 except sqlite3.Error as exc:
                     problems.append("暂挂状态读取跳过：" + type(exc).__name__)
 
-        ledger = []
+        sortable_ledger = []
         for d in task_dicts:
             tid = str(d.get(t_id))
             raw_status = str(d.get(t_status) or "").strip()
@@ -844,7 +947,7 @@ def today_ledger(con, day=None, limit=200):
             else:
                 attempts_text = "—"
 
-            ledger.append({
+            sortable_ledger.append((_row_sort_ts(d.get(t_created)), {
                 "task_id": tid[:8],
                 "title": short(d.get(t_title)) if t_title else "",
                 "status": raw_status or d.get(t_status),
@@ -860,7 +963,11 @@ def today_ledger(con, day=None, limit=200):
                 "progress": result_label,
                 "created": _ts_shanghai(d.get(t_created)),
                 "error": short(last_error, 80) if (last_error and result_status in ("failed", "frozen_paused", "retry")) else None,
-            })
+            }))
+        sortable_ledger.extend(_direct_completed_ledger_rows(
+            con, day, day_start, day_end, existing_task_ids, problems))
+        sortable_ledger.sort(key=lambda item: item[0], reverse=True)
+        ledger = [item[1] for item in sortable_ledger[:limit]]
         return _op_available(ledger, problems)
     except sqlite3.Error as exc:
         return _op_available([], ["台账读取失败：" + type(exc).__name__], available=False)
@@ -919,15 +1026,20 @@ def weekly_agent_model_scores(con, day=None):
     for current in rows:
         if current["week_start"] != start:
             continue
-        role, reviewer, model = current["role"], current["source_ref"], current.get("model") or "未登记模型"
+        role, reviewer = current["role"], current["source_ref"]
+        raw_model = current.get("model") or "未登记模型"
+        model = MODEL_DISPLAY_ALIASES.get(raw_model, raw_model)
         group = groups.setdefault((role, reviewer, model), {
             "role": role, "reviewer": reviewer, "model": model,
+            "raw_models": set(),
             "points": 0, "tasks": 0, "good_tasks": 0})
+        group["raw_models"].add(raw_model)
         group["points"] += current["points"]
         group["tasks"] += 1
         group["good_tasks"] += current["points"]
     ranking = list(groups.values())
     for group in ranking:
+        group["raw_models"] = sorted(group["raw_models"])
         group["success_rate"] = round(group["good_tasks"] / group["tasks"], 4)
     ranking.sort(key=lambda g: (-g["points"], -g["success_rate"], g["reviewer"], g["model"]))
     return {"available": available, "week_start": start, "items": ranking, "problems": problems}

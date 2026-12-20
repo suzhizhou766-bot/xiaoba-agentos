@@ -776,13 +776,34 @@ const ReviewCenter = (() => {
       : d.decision && !complete? "请先填写意见" : "尚未提交";
   }
 
+  function pulseElement(node){
+    if(!node||!node.classList) return;
+    node.classList.remove("rc-item-pulse");
+    void node.offsetWidth;
+    node.classList.add("rc-item-pulse");
+  }
   function focusEntryCandidate(id, actionable){
     if(!focusPending || id!==entryCandidate || Tabs.current!=="review") return;
     focusPending=false;
+    const list=$("rcList");
+    const row=list && list.querySelector ? (list.querySelector('.rc-item[aria-current="true"]') || list.querySelector('.rc-item[data-id="'+id.replace(/"/g,'\\"')+'"]')) : null;
+    if(row){
+      const group=row.closest ? row.closest("details[data-returned-list]") : null;
+      if(group && !group.open){ returnedExpanded=true; group.open=true; }
+      if(list.getBoundingClientRect && row.getBoundingClientRect){
+        const listRect=list.getBoundingClientRect(), rowRect=row.getBoundingClientRect();
+        const targetTop=Math.max(0, list.scrollTop + (rowRect.top - listRect.top) - (list.clientHeight - rowRect.height)/2);
+        if(typeof list.scrollTo==="function") list.scrollTo({top:targetTop, behavior:"smooth"});
+        else list.scrollTop=targetTop;
+      }
+      pulseElement(row);
+    }
     const heading=$(actionable && entryFocus==="decisions" ? "rcAsk" : "rcTitle");
-    heading.setAttribute("tabindex","-1");
-    heading.scrollIntoView({block:"center"});
-    heading.focus({preventScroll:true});
+    if(heading){
+      heading.setAttribute("tabindex","-1");
+      if(typeof heading.focus==="function") heading.focus({preventScroll:true});
+      pulseElement(heading.closest ? (heading.closest(".rc-card-head") || heading) : heading);
+    }
   }
 
   async function select(id){
@@ -1047,35 +1068,44 @@ const ReviewCenter = (() => {
         <div><strong>方法主张与核验类别</strong>${claims.length? `<ul class="rc-basis-evidence">${claims.map(claim=>`<li><strong>${esc(basisClaimClass(claim?.class))}</strong><br>${esc(claim?.claim)}</li>`).join("")}</ul>` : `<p class="rc-basis-trust">缺少结构化方法主张</p>`}</div>
         <div><strong>核验路线</strong><pre>${esc(basisValue(route))}</pre></div>
         <div><strong>所需核验</strong><ul class="rc-basis-evidence">${Array.isArray(basis.required_checks)? basis.required_checks.map(check=>`<li>${esc(basisCheckLabel(check))}</li>`).join("") : `<li>检查路线缺失</li>`}</ul></div>
-        ${hasRealTask? `<div><strong>实际任务</strong><pre>${esc(basisValue(basis.real_task))}</pre></div>
-        <div><strong>应用范围与交付记录</strong><pre>${esc(basisValue({application_id:basis.application_id,application_scope:basis.application_scope,delivery_event_id:basis.delivery_event_id}))}</pre></div>
-        <div><strong>成品、执行及认可材料</strong><pre>${esc(basisValue({artifact:basis.artifact,execution_evidence:basis.execution_evidence,acceptance_ref:basis.acceptance_ref,acceptance_sha256:basis.acceptance_sha256}))}</pre></div>
-        <div><strong>采用时间</strong><pre>${esc(basisValue(basis.accepted_at))}</pre></div>
-        <p class="rc-basis-trust">真实任务证据确认按本机现有业务信任边界记录，不构成独立的人类身份认证。</p>` : ""}
-        <div><strong>依据编号 / 哈希</strong><pre>${esc(basis.basis_id)}\n${esc(basis.basis_sha256)}</pre></div>
-        <div><strong>证据项（${evidence.length}）</strong>${evidence.length? `<ul class="rc-basis-evidence">${evidence.map(e=>`<li><strong>${esc(e?.label)}</strong><br>${esc(e?.ref)}<br><code>${esc(e?.sha256)}</code></li>`).join("")}</ul>` : `<p class="rc-basis-trust">没有证据项</p>`}</div>
-        <div><strong>信任边界</strong><pre>${esc(basisValue(basis.trust_boundary))}</pre></div>
         ${controls}
+        <details class="rc-basis-evidence-details">
+          <summary>证据项（${evidence.length}）· 点击展开核对</summary>
+          ${hasRealTask? `<div><strong>实际任务</strong><pre>${esc(basisValue(basis.real_task))}</pre></div>
+          <div><strong>应用范围与交付记录</strong><pre>${esc(basisValue({application_id:basis.application_id,application_scope:basis.application_scope,delivery_event_id:basis.delivery_event_id}))}</pre></div>
+          <div><strong>成品、执行及认可材料</strong><pre>${esc(basisValue({artifact:basis.artifact,execution_evidence:basis.execution_evidence,acceptance_ref:basis.acceptance_ref,acceptance_sha256:basis.acceptance_sha256}))}</pre></div>
+          <div><strong>采用时间</strong><pre>${esc(basisValue(basis.accepted_at))}</pre></div>
+          <p class="rc-basis-trust">真实任务证据确认按本机现有业务信任边界记录，不构成独立的人类身份认证。</p>` : ""}
+          <div><strong>依据编号 / 哈希</strong><pre>${esc(basis.basis_id)}\n${esc(basis.basis_sha256)}</pre></div>
+          <div><strong>证据项（${evidence.length}）</strong>${evidence.length? `<ul class="rc-basis-evidence">${evidence.map(e=>`<li><strong>${esc(e?.label)}</strong><br>${esc(e?.ref)}<br><code>${esc(e?.sha256)}</code></li>`).join("")}</ul>` : `<p class="rc-basis-trust">没有证据项</p>`}</div>
+          <div><strong>信任边界</strong><pre>${esc(basisValue(basis.trust_boundary))}</pre></div>
+        </details>
       </article>`;
     }).join("");
     syncBasisConfirmationState(items);
   }
   function syncBasisConfirmationState(items){
     const checks=[...$("rcBasisItems").querySelectorAll(".rc-basis-confirm")];
-    const missing=items.some(item=>{
+    let notReady=false, unchecked=false;
+    items.forEach(item=>{
       const basis=basisOf(item);
-      if(!basis) return false;
-      if(!basisApprovalReady(item)) return true;
+      if(!basis) return;
+      if(!basisApprovalReady(item)){ notReady=true; return; }
       if(packet){
         const sent=packet.items.find(x=>x.task_id===item.task_id)?.validation_basis_confirmation;
-        return !basisConfirmationMatches(sent,basis);
+        if(!basisConfirmationMatches(sent,basis)) unchecked=true;
+        return;
       }
-      return !checks.some(check=>basisCheckboxMatches(check,item,basis));
+      if(!checks.some(check=>basisCheckboxMatches(check,item,basis))) unchecked=true;
     });
-    const feedback=$("rcFeedback"), prompt="依据材料未就绪或尚未确认方法主张分类，无法提交终审。";
+    const missing=notReady||unchecked;
+    const feedback=$("rcFeedback");
+    const promptNotReady="依据材料未就绪，无法提交终审。";
+    const promptUnchecked="依据材料已就绪，请先勾选上方方法主张与核验路线确认框。";
+    const prompt=notReady?promptNotReady:promptUnchecked;
     $("rcSubmit").disabled=!items.length||missing;
     if(missing) feedback.textContent=prompt;
-    else if(feedback.textContent===prompt) feedback.textContent="";
+    else if(feedback.textContent===promptNotReady||feedback.textContent===promptUnchecked) feedback.textContent="";
     return items.length>0&&!missing;
   }
 
@@ -1286,7 +1316,7 @@ const ReviewCenter = (() => {
     n.textContent="裁决需要本机服务：请在 Mac 上运行 xiaoba_monitor.py，并从 http://127.0.0.1:8799/ 打开本页。当前页面只能查看演示数据，不能读取或提交任何裁决。";
     blank("裁决中心未连接","—"); $("rcList").innerHTML='<li><p class="rc-empty">未连接</p></li>';
   }
-  function open(id){ wanted = id||null; Tabs.show("review"); }
+  function open(id){ wanted = id||null; if(id && id===entryCandidate && ["decisions","candidate"].includes(entryFocus)) focusPending=true; Tabs.show("review"); }
 
   /* ---- 事件 ---- */
   $("rcList").addEventListener("click",e=>{ const b=e.target.closest(".rc-item"); if(b && b.dataset.id!==selected) select(b.dataset.id); });

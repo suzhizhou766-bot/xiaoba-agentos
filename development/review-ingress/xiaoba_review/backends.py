@@ -225,24 +225,83 @@ class BackendRegistry:
                 '后台适配器实际执行；attempt=' + token,
             )
         except Exception as exc:
+            from xiaoba_agentos.adapters import _redact_error
+            from xiaoba_agentos.pool_faults import LABELS as POOL_FAULT_LABELS
+            allowed_classes = {'transient', 'permanent', 'unknown'}
+            raw_tail = getattr(exc, 'error_tail', None)
+            if isinstance(raw_tail, str) and raw_tail.strip():
+                redacted_bytes = _redact_error(raw_tail).encode('utf-8', 'replace')
+                if len(redacted_bytes) > 2000:
+                    redacted_bytes = redacted_bytes[-2000:]
+                    while redacted_bytes and (redacted_bytes[0] & 0xC0) == 0x80:
+                        redacted_bytes = redacted_bytes[1:]
+                safe_tail = redacted_bytes.decode('utf-8', 'ignore')
+            else:
+                safe_tail = ''
+            raw_summary = getattr(exc, 'user_message', None) or str(exc) or ''
+            safe_summary = _redact_error(raw_summary).strip()
+            first_line = ''
+            for candidate in (safe_summary, safe_tail):
+                line = next((ln.strip() for ln in candidate.splitlines() if ln.strip()), '')
+                if line:
+                    first_line = line[:240]
+                    break
+            raw_class = getattr(exc, 'failure_class', None)
+            failure_class = raw_class if isinstance(raw_class, str) and raw_class in allowed_classes else ('unknown' if raw_class is not None else '')
+            exit_code = getattr(exc, 'exit_code', None)
+            if type(exit_code) is not int:
+                exit_code = None
+            raw_code = getattr(exc, 'pool_failure_code', None)
+            pool_failure_code = raw_code if isinstance(raw_code, str) and raw_code in POOL_FAULT_LABELS else ('internal_unknown_candidate' if raw_code else '')
+            preserve_health = bool(getattr(exc, 'preserve_node_health', False))
+            event_payload = {
+                'assignment_id': assignment_id, 'attempt': token, 'generation': generation,
+                'error_type': type(exc).__name__, 'still_owner': False,
+            }
+            if first_line:
+                event_payload['first_line'] = first_line
+            if safe_tail:
+                event_payload['error_tail'] = safe_tail
+            if failure_class:
+                event_payload['failure_class'] = failure_class
+            if exit_code is not None:
+                event_payload['exit_code'] = exit_code
+            if pool_failure_code:
+                event_payload['pool_failure_code'] = pool_failure_code
+            if preserve_health:
+                event_payload['preserve_node_health'] = True
             with self.store.transaction() as db:
                 current = db.execute('SELECT running FROM ri_assignments WHERE id=?', (assignment_id,)).fetchone()
                 still_owner = bool(current and current['running'] == token)
-                self.store.event(db, row['request_id'], 'backend_failed', {
-                    'assignment_id': assignment_id, 'attempt': token, 'generation': generation,
-                    'error_type': type(exc).__name__, 'still_owner': still_owner,
-                })
-                if gated and still_owner and not getattr(exc,'preserve_node_health',False):
+                event_payload['still_owner'] = still_owner
+                self.store.event(db, row['request_id'], 'backend_failed', event_payload)
+                if gated and still_owner and not preserve_health:
                     source=self.store.source(db,row['source_id'])
-                    node=source['node'];node['test']={'status':'failed','reason':'task_execution_failed'};node['revision']+=1
+                    node=source['node']
+                    test_record={'status':'failed','reason':'task_execution_failed'}
+                    if first_line:
+                        test_record['message']=first_line
+                        test_record['first_line']=first_line
+                    if safe_tail:
+                        test_record['error_tail']=safe_tail
+                    if failure_class:
+                        test_record['failure_class']=failure_class
+                    if exit_code is not None:
+                        test_record['exit_code']=exit_code
+                    if pool_failure_code:
+                        test_record['pool_failure_code']=pool_failure_code
+                    node['test']=test_record
+                    node['revision']+=1
                     db.execute('UPDATE ri_sources SET data=? WHERE id=?',(canonical(source),row['source_id']))
                     self.store.native._append_event_tx(db,None,'agent_pool.test_invalidated',{'node_id':row['source_id'],'assignment_id':assignment_id})
+            safe_health_msg = first_line or '工作回执已保存，业务审查未完成；节点健康资格保留。'
             if require_test:
-                if getattr(exc,'preserve_node_health',False):
-                    raise ValueError(getattr(exc,'user_message','工作回执已保存，业务审查未完成；节点健康资格保留。')) from None
-                raise ValueError('节点调用未完成（'+type(exc).__name__+'）；已停止直跑，不自动重试或替换后台') from None
-            if getattr(exc,'preserve_node_health',False):
-                raise ValueError(getattr(exc,'user_message','工作回执已保存，业务审查未完成；节点健康资格保留。')) from None
+                if preserve_health:
+                    raise ValueError(safe_health_msg) from None
+                summary_part = f'：{first_line}' if first_line else ''
+                raise ValueError('节点调用未完成（'+type(exc).__name__+'）'+summary_part+'；已停止直跑，不自动重试或替换后台') from None
+            if preserve_health:
+                raise ValueError(safe_health_msg) from None
             raise
         finally:
             with self.store.transaction() as db:

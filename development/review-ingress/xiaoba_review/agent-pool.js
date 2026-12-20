@@ -12,7 +12,16 @@
   let previewOpen=false,previewTimer=null,previewAbort=null,previewGeneration=0;
   function stopPreview(){clearTimeout(previewTimer);previewTimer=null;previewAbort?.abort();previewAbort=null;previewGeneration++;}
   function el(tag,text,parent){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(parent)parent.append(n);return n;}
-  function note(message){byId('apMessage').textContent=message?.message||message||'';}
+  function note(message){
+    const box=byId('apMessage');const text=String(message?.message||message||'');
+    const match=text.match(/\/open-review\?request=[A-Za-z0-9._-]+/);
+    if(!match||!box.replaceChildren){box.textContent=text;return;}
+    const idx=text.indexOf(match[0]);
+    box.replaceChildren();
+    if(idx>0)box.append(text.slice(0,idx));
+    const link=el('a',match[0],box);link.href=match[0];
+    if(idx+match[0].length<text.length)box.append(text.slice(idx+match[0].length));
+  }
   function reportError(error){
     note(error);
     if(drawer.hidden)return;
@@ -106,6 +115,12 @@
     if(node.test?.message&&!node.pending_action)el('p',node.test.message,root).className='ap-note';
     if(node.test?.error_tail&&!node.pending_action){
       // 卡 43：失败记录里的脱敏错误尾部，只用于诊断；原始输出不显示。
+      const sourceHead=String(node.test.first_line||node.test.message||node.test.error_tail||'');
+      const firstLine=sourceHead.split(/\r?\n/).map(line=>line.trim()).find(Boolean)||'';
+      if(firstLine){
+        const clipped=firstLine.length>180?firstLine.slice(0,180)+'…':firstLine;
+        el('p','错误首行摘要：'+clipped,root).className='ap-error-headline';
+      }
       el('p','错误尾部（已脱敏 · 仅末段）',root).className='ap-note';
       const tail=el('pre',node.test.error_tail,root);tail.className='ap-terminal-output';tail.tabIndex=0;
       tail.setAttribute('aria-label',node.name+' 上次测试的错误尾部（已脱敏）');

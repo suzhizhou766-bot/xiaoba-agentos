@@ -611,6 +611,18 @@
       "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
       "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
       "file_disposition": "前驱 v1.6.33。沿用数据库结构 7 和四个已执行部署步骤。保留历史失效和驳回记录，不自动重派或代为批准。"
+    },
+    {
+      "version": "v1.6.35",
+      "release_date": "2026-12-19",
+      "status": "candidate",
+      "summary": "补齐开放审查席位 1/2 内联更换节点与冲突链接、错误首行摘要、AGY 预检 EOF 保活、backend_failed 诊断留存、裁决中心左侧联动与确认框置顶折叠、今日台账直办投影、周评分模型改名等价汇总、正式经验复用一步登记 CLI，并全面落地 v7 Spatial Liquid Glass（Studio Pearl / Obsidian Aurora）双态光学玻璃界面与全屏创作工作台。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.34。沿用数据库结构 7 和四个已执行部署步骤；图鉴库外部 CSS 暂存于工作区 atlas-v7，切换后按说明引入。"
     }
   ]
 }

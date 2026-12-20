@@ -287,12 +287,12 @@ class ReviewUIInstallTest(unittest.TestCase):
         transition_rows = self.assert_candidate_listing(
             json.loads(TRANSITION_FROZEN_LISTING.read_bytes()), source=TRANSITION_FROZEN_LISTING)
         self.assertEqual(len(transition_rows), 20)
-        stable = Path(__file__).resolve().with_name("fixtures") / "review-ui-v1.6.33.json"
+        stable = Path(__file__).resolve().with_name("fixtures") / "review-ui-v1.6.34.json"
         previous_rows = json.loads(stable.read_bytes())["files"]
         self.assertEqual(
             {row["asset"]: row["after_sha256"] for row in previous_rows},
             {row["asset"]: row["before_sha256"] for row in candidate_rows},
-            "shipped 20 -> 20 must bind every row to the frozen v1.6.33 predecessor after hash",
+            "shipped 20 -> 20 must bind every row to the frozen v1.6.34 predecessor after hash",
         )
 
         # 历史侧：冻结副本单独校验，绝不作为候选清单的替身。
