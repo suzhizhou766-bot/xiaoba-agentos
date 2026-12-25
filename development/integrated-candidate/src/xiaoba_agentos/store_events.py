@@ -11,33 +11,10 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from zoneinfo import ZoneInfo
 
-from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
-from .store_common import (
-    _canonical,
-    _DERIVED_SNAPSHOT_KEYS,
-    _submitted_content,
-    TASK_SETTLEMENT_SOURCE_STATES,
-    REVIEW_STAGE_ALIASES,
-    normalize_review_stage,
-    REUSE_METRIC_GLOSSARY,
-    _PROTECTED_PUBLIC_EVENTS,
-    b19_write_boundary_reason,
-    MEMORY_CANDIDATE_STATES,
-    MEMORY_ACTIVE_RETRIEVAL_STATES,
-    MEMORY_TERMINAL_STATES,
-    terminal_reregistration_error,
-    MEMORY_CANDIDATE_TRANSITIONS,
-    MEMORY_PUBLICATION_READY_STATES,
-    MEMORY_PUBLICATION_GATE_STATES,
-    MEMORY_REVIEW_STATUS_MAP,
-    LEGACY_DELIVERY_REJECTED,
-    validate_memory_transition,
-    CandidatePublication,
-    _view_file_sha256,
-)
+from .store_common import _canonical, _PROTECTED_PUBLIC_EVENTS, REUSE_METRIC_GLOSSARY
 
 
 class DatabaseInitializationError(RuntimeError):
@@ -153,15 +130,18 @@ class EventChainStoreMixin:
             "memory_reuse", "agent_health", "repair_jobs", "notifications",
             "constraint_holds",
         }
-        required_task_columns = {
-            "execution_snapshot_json", "execution_snapshot_hash", "execution_mode", "idempotency_key",
-            "session_id", "route_decision_id", "provenance_json",
-            "freeze_json", "freeze_hash", "failure_class", "resume_generation",
-        }
-        required_run_columns = {"failure_class"}
-        required_repair_columns = {"lease_until"}
-        required_review_columns = {"candidate_sha256"}
-        required_route_columns = {"policy_version"}
+        # Preserve the public diagnostic labels and their order, including absent tables.
+        required_columns = (
+            ("tasks", "task", {
+                "execution_snapshot_json", "execution_snapshot_hash", "execution_mode", "idempotency_key",
+                "session_id", "route_decision_id", "provenance_json",
+                "freeze_json", "freeze_hash", "failure_class", "resume_generation",
+            }),
+            ("agent_runs", "agent_run", {"failure_class"}),
+            ("memory_reviews", "review", {"candidate_sha256"}),
+            ("route_decisions", "route", {"policy_version"}),
+            ("repair_jobs", "repair", {"lease_until"}),
+        )
         if not self.path.is_file():
             return {
                 "ok": False,
@@ -173,11 +153,19 @@ class EventChainStoreMixin:
             with self.read_only() as conn:
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")} if "tasks" in tables else set()
-                run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(agent_runs)")} if "agent_runs" in tables else set()
-                review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(memory_reviews)")} if "memory_reviews" in tables else set()
-                route_columns = {row["name"] for row in conn.execute("PRAGMA table_info(route_decisions)")} if "route_decisions" in tables else set()
-                repair_columns = {row["name"] for row in conn.execute("PRAGMA table_info(repair_jobs)")} if "repair_jobs" in tables else set()
+                problems = []
+                if version != self.DATABASE_SCHEMA_VERSION:
+                    problems.append(f"schema_version={version}, expected={self.DATABASE_SCHEMA_VERSION}")
+                missing_tables = sorted(required_tables - tables)
+                if missing_tables:
+                    problems.append("missing_tables=" + ",".join(missing_tables))
+                for table, label, required in required_columns:
+                    columns = set()
+                    if table in tables:
+                        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                    missing = sorted(required - columns)
+                    if missing:
+                        problems.append(f"missing_{label}_columns=" + ",".join(missing))
         except (sqlite3.Error, OSError) as exc:
             return {
                 "ok": False,
@@ -185,27 +173,6 @@ class EventChainStoreMixin:
                 "expected_version": self.DATABASE_SCHEMA_VERSION,
                 "problems": [str(exc)],
             }
-        problems = []
-        missing_tables = sorted(required_tables - tables)
-        missing_columns = sorted(required_task_columns - task_columns)
-        missing_run_columns = sorted(required_run_columns - run_columns)
-        missing_review_columns = sorted(required_review_columns - review_columns)
-        missing_route_columns = sorted(required_route_columns - route_columns)
-        missing_repair_columns = sorted(required_repair_columns - repair_columns)
-        if version != self.DATABASE_SCHEMA_VERSION:
-            problems.append(f"schema_version={version}, expected={self.DATABASE_SCHEMA_VERSION}")
-        if missing_tables:
-            problems.append("missing_tables=" + ",".join(missing_tables))
-        if missing_columns:
-            problems.append("missing_task_columns=" + ",".join(missing_columns))
-        if missing_run_columns:
-            problems.append("missing_agent_run_columns=" + ",".join(missing_run_columns))
-        if missing_review_columns:
-            problems.append("missing_review_columns=" + ",".join(missing_review_columns))
-        if missing_route_columns:
-            problems.append("missing_route_columns=" + ",".join(missing_route_columns))
-        if missing_repair_columns:
-            problems.append("missing_repair_columns=" + ",".join(missing_repair_columns))
         return {
             "ok": not problems,
             "current_version": version,
@@ -809,16 +776,16 @@ class EventChainStoreMixin:
             session = conn.execute("SELECT * FROM work_sessions WHERE id=?", (session_id,)).fetchone()
             if not session:
                 raise KeyError(session_id)
-            rows = conn.execute(
-            """SELECT t.id,t.prompt,t.status,t.result,t.provenance_json,
-                      mc.status AS memory_status, ch.status AS constraint_hold_status,
-                      ch.details_json AS constraint_hold_details,
-                      mc.reuse_count,mc.successful_reuse_count,mc.failed_reuse_count
-               FROM tasks t LEFT JOIN memory_candidates mc ON mc.task_id=t.id
-               LEFT JOIN constraint_holds ch ON ch.task_id=t.id
+            rows = [dict(row) for row in conn.execute(
+                """SELECT t.id,t.prompt,t.status,t.result,t.provenance_json,
+                          mc.status AS memory_status, ch.status AS constraint_hold_status,
+                          ch.details_json AS constraint_hold_details,
+                          mc.reuse_count,mc.successful_reuse_count,mc.failed_reuse_count
+                   FROM tasks t LEFT JOIN memory_candidates mc ON mc.task_id=t.id
+                   LEFT JOIN constraint_holds ch ON ch.task_id=t.id
                    WHERE t.session_id=? ORDER BY t.created_at""",
                 (session_id,),
-            ).fetchall()
+            )]
             routes = [
                 dict(row) for row in conn.execute(
                     """SELECT id,message_id,active_task_id,prompt_sha256,prompt_length,
@@ -829,7 +796,6 @@ class EventChainStoreMixin:
             ]
             from .reuse_scores import projection_tx
             formal_scores = projection_tx(conn)
-            rows = [dict(row) for row in rows]
             for row in rows:
                 row["legacy_reuse_count"] = int(row.get("reuse_count") or 0)
                 row["formal_reuse_score"] = int((formal_scores.get(row["id"]) or {}).get("score", 0))
@@ -869,33 +835,22 @@ class EventChainStoreMixin:
                     "value_queue_status": value_queue_status,
                 },
             )
-            tasks = [dict(row) for row in rows]
-            for item in tasks:
+            for item in rows:
                 value_item = value_by_task.get(item["id"])
                 item["memory_value_status"] = ("unverifiable" if value_items is None
                                                else "awaiting_value_review" if value_item else None)
                 item["memory_value_reason"] = (value_queue_status["warning"] if value_items is None
                                                else value_item["reason"] if value_item else None)
-                item["agent_runs"] = [
-                    dict(row) for row in conn.execute(
-                        "SELECT agent_name,status,output,error,latency_ms FROM agent_runs WHERE task_id=? ORDER BY created_at",
-                        (item["id"],),
-                    )
-                ]
-                from .legacy_compat import read_latest_judge_event
-                item["judge"] = read_latest_judge_event(conn, item["id"])
-                item["reviews"] = [
-                    dict(row) for row in conn.execute(
-                        "SELECT stage,decision,note,candidate_sha256,created_at FROM memory_reviews WHERE task_id=? ORDER BY created_at",
-                        (item["id"],),
-                    )
-                ]
+                item["agent_runs"] = []
+                item["judge"] = None
+                item["reviews"] = []
+            self._attach_review_history(conn, rows, session=True)
             closed_sessions = self._close_resolved_sessions_tx(conn)
             current = conn.execute("SELECT * FROM work_sessions WHERE id=?", (session_id,)).fetchone()
             return {
                 "session": dict(current or session),
                 "routes": routes,
-                "tasks": tasks,
+                "tasks": rows,
                 "pending_final_reviews": pending_final,
                 "pending_value_reviews": pending_value_reviews,
                 "value_queue_status": value_queue_status,
@@ -919,31 +874,31 @@ class EventChainStoreMixin:
             ]
 
     @staticmethod
-    def _pending_notifications_tx(conn):
-        return conn.execute(
-                """SELECT n.* FROM notifications n WHERE n.status='pending'
-                   AND NOT (n.kind='task.recovery_blocked' AND EXISTS (
-                     SELECT 1 FROM events e WHERE e.task_id=n.task_id
-                     AND e.event_type IN ('task.abandoned','task.cancelled')))
-                   ORDER BY n.created_at"""
-        ).fetchall()
+    def _pending_notifications_tx(conn, *, count_only=False) -> sqlite3.Cursor:
+        # Keep the list and summary on the same visibility rule.
+        visible = """FROM notifications n WHERE n.status='pending'
+                     AND NOT (n.kind='task.recovery_blocked' AND EXISTS (
+                       SELECT 1 FROM events e WHERE e.task_id=n.task_id
+                       AND e.event_type IN ('task.abandoned','task.cancelled')))"""
+        if count_only:
+            return conn.execute("SELECT COUNT(*) " + visible)
+        return conn.execute("SELECT n.* " + visible + " ORDER BY n.created_at")
 
     def pending_notifications(self, acknowledge: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
         with self.connect() as conn:
-            rows = self._pending_notifications_tx(conn)
             result = []
-            for row in rows:
+            for row in self._pending_notifications_tx(conn):
                 item = dict(row)
                 try:
                     item["payload"] = json.loads(item.pop("payload_json"))
                 except json.JSONDecodeError:
                     item["payload"] = {}
                 result.append(item)
-            if acknowledge and rows:
+            if acknowledge and result:
                 conn.executemany(
                     "UPDATE notifications SET status='acknowledged',acknowledged_at=? WHERE id=?",
-                    [(now, row["id"]) for row in rows],
+                    ((now, row["id"]) for row in result),
                 )
             return result
 
@@ -992,12 +947,13 @@ class EventChainStoreMixin:
             memory_counts = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM memory_candidates GROUP BY status")}
             repair_counts = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM repair_jobs GROUP BY status")}
             session = conn.execute("SELECT * FROM work_sessions WHERE status='active' ORDER BY created_at DESC LIMIT 1").fetchone()
+            pending = self._pending_notifications_tx(conn, count_only=True)
             return {
                 "tasks": counts,
                 "routes": route_counts,
                 "memory_candidates": memory_counts,
                 "repairs": repair_counts,
-                "pending_notifications": len(self._pending_notifications_tx(conn)),
+                "pending_notifications": next(iter(pending), (0,))[0],
                 "pending_constraint_holds": conn.execute(
                     "SELECT COUNT(*) FROM constraint_holds WHERE status='pending'"
                 ).fetchone()[0],
@@ -1011,7 +967,7 @@ class EventChainStoreMixin:
             return self.verify_event_chain_tx(conn)
 
     @staticmethod
-    def verify_event_chain_tx(conn) -> Dict[str, Any]:
+    def _verify_event_chain_uncached(conn) -> Dict[str, Any]:
         # One ordered SQLite statement pins one snapshot. Do not page or
         # count with another query: a concurrent append must not change it.
         cursor = conn.execute("SELECT * FROM events ORDER BY sequence")
@@ -1046,3 +1002,12 @@ class EventChainStoreMixin:
         if failure is not None:
             return failure
         return {"ok": True, "events": count, "head": expected_prev}
+
+    @staticmethod
+    def verify_event_chain_tx(conn) -> Dict[str, Any]:
+        from .read_snapshot import get_snapshot
+
+        snap = get_snapshot(conn)
+        if snap is not None:
+            return snap.chain_status(EventChainStoreMixin._verify_event_chain_uncached)
+        return EventChainStoreMixin._verify_event_chain_uncached(conn)

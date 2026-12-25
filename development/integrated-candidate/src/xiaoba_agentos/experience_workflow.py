@@ -18,6 +18,7 @@ import uuid
 from typing import Any, Optional
 from pathlib import Path
 
+from .fingerprints import json_digest as digest, sha256_file
 from .workflow import verified_snapshot
 from .output_hygiene import detect_reasoning_leak, contains_non_answer_markers
 
@@ -192,11 +193,6 @@ def is_external_pause_failure(failure_class: Optional[str]) -> bool:
     return str(failure_class).strip().lower() in EXTERNAL_FAILURE_CLASSES
 
 
-def digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":")).encode()).hexdigest()
-
-
 def execute_trial(config, card):
     """Explicit host action, never called by retrieval/matching or a worker.
 
@@ -220,11 +216,7 @@ is a test harness, not a hostile-software detonation service.
     files = {}
     for path in sorted(workspace.rglob("*")):
         if path.is_file():
-            value = hashlib.sha256()
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1048576), b""):
-                    value.update(chunk)
-            files[str(path.relative_to(workspace))] = value.hexdigest()
+            files[str(path.relative_to(workspace))] = sha256_file(path)
     evidence_files = {}
     evidence_names = card.get("evidence_files", [])
     if not isinstance(evidence_names, list) or len(evidence_names) > 8 or any(not isinstance(n, str) for n in evidence_names):
@@ -337,7 +329,7 @@ def suggest_trials(store, problem_key=None, query=None):
 
 
 
-def complete_audit(store, task_id, result, *, release_hold=False, expected_attempt=None, extra_events=None):
+def complete_audit(store, task_id, result, *, release_hold=False, expected_attempt=None, extra_events=None, selected_runs=None):
     """Settle once, retaining audit provenance without staging an experience."""
     from .store_common import LeaseLostError
     with store.connect() as conn:
@@ -359,6 +351,20 @@ def complete_audit(store, task_id, result, *, release_hold=False, expected_attem
             return False
         if conn.execute("SELECT 1 FROM memory_candidates WHERE task_id=?", (task_id,)).fetchone():
             raise ValueError("audit task unexpectedly owns a memory candidate")
+        normalized_selected = None
+        if selected_runs is not None:
+            from .skill_review_gate import normalize_selected_runs
+            normalized_selected = normalize_selected_runs(selected_runs)
+            if not normalized_selected:
+                raise ValueError("invalid selected_runs binding for audit settlement")
+            # Verify every selected run exists and belongs to this task before committing.
+            for item in normalized_selected:
+                run_row = conn.execute(
+                    "SELECT agent_name,status FROM agent_runs WHERE id=? AND task_id=?",
+                    (item["run_id"], task_id),
+                ).fetchone()
+                if not run_row or run_row["agent_name"] != item["agent"] or run_row["status"] != "completed":
+                    raise ValueError(f"selected run {item['run_id']} does not match completed seat {item['agent']}")
         sha = hashlib.sha256(result.encode()).hexdigest()
         provenance = {"kind": "agentos_multi_adjudicated", "status": "completed",
                       "result_sha256": sha, "memory_disposition": "audit_only"}
@@ -375,8 +381,13 @@ def complete_audit(store, task_id, result, *, release_hold=False, expected_attem
                          (result, json.dumps(provenance), now, task_id))
         for event_type, event_payload in (extra_events or ()):
             store._append_event_tx(conn, task_id, event_type, event_payload)
-        store._append_event_tx(conn, task_id, "task.completed", {"result_sha256": sha, "memory_disposition": "audit_only"})
-        store._append_event_tx(conn, task_id, "audit.settled", {"result_sha256": sha})
+        completed_payload = {"result_sha256": sha, "memory_disposition": "audit_only"}
+        settled_payload = {"result_sha256": sha}
+        if normalized_selected:
+            completed_payload["selected_runs"] = normalized_selected
+            settled_payload["selected_runs"] = normalized_selected
+        store._append_event_tx(conn, task_id, "task.completed", completed_payload)
+        store._append_event_tx(conn, task_id, "audit.settled", settled_payload)
         trial = verified_snapshot(dict(row)).get("experience_trial")
         if trial:
             source_task_id = trial["source_task_id"]
@@ -443,8 +454,17 @@ def audit_committed(store, task):
 
 def latest_delivery(conn, candidate):
     # The latest delivery decision must still approve this exact object.
-    row = conn.execute("SELECT * FROM memory_reviews WHERE task_id=? AND stage='delivery' ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                       (candidate["task_id"],)).fetchone()
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    if snap is not None:
+        row = snap.latest_review(candidate["task_id"], "delivery")
+    else:
+        fetched = conn.execute(
+            "SELECT * FROM memory_reviews WHERE task_id=? AND stage='delivery' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (candidate["task_id"],),
+        ).fetchone()
+        row = dict(fetched) if fetched else None
     if not row or row["decision"] != "approve" or row["candidate_sha256"] != candidate["evidence_sha256"]:
         raise ValueError("trial requires a current delivery approval of this candidate")
     return dict(row)
@@ -453,6 +473,11 @@ def latest_delivery(conn, candidate):
 def _table_exists(conn, table_name: str) -> bool:
     """安全检查数据表是否存在，确保未迁移库兼容性。"""
     try:
+        from .read_snapshot import get_snapshot
+
+        snap = get_snapshot(conn)
+        if snap is not None:
+            return snap.table_exists(table_name)
         return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)).fetchone())
     except Exception:
         return False
@@ -472,7 +497,11 @@ def _verify_trial_qualification(conn, candidate) -> dict:
     else:
         candidate = dict(candidate)
 
-    source_row = conn.execute("SELECT * FROM tasks WHERE id=?", (candidate["task_id"],)).fetchone()
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    source_row = (snap.get_task(candidate["task_id"]) if snap is not None
+                  else conn.execute("SELECT * FROM tasks WHERE id=?", (candidate["task_id"],)).fetchone())
     if not source_row:
         return {"qualified": False, "ready": False, "state": "no_source_task", "reasons": ["缺少关联任务记录"]}
     source = dict(source_row)
@@ -483,10 +512,16 @@ def _verify_trial_qualification(conn, candidate) -> dict:
 
     if kind != "method":
         # 规则、工作流等非方法经验无需两轮隔离试验
-        has_delivery = bool(conn.execute(
-            "SELECT 1 FROM memory_reviews WHERE task_id=? AND stage='delivery' AND decision='approve'",
-            (candidate["task_id"],)
-        ).fetchone())
+        if snap is not None:
+            has_delivery = any(
+                r.get("stage") == "delivery" and r.get("decision") == "approve"
+                for r in snap.get_reviews(candidate["task_id"])
+            )
+        else:
+            has_delivery = bool(conn.execute(
+                "SELECT 1 FROM memory_reviews WHERE task_id=? AND stage='delivery' AND decision='approve'",
+                (candidate["task_id"],)
+            ).fetchone())
         is_ok = has_delivery or candidate.get("status") in {
             "delivery_approved", "pending_final_review", "publication_failed"
         }
@@ -534,10 +569,12 @@ def _verify_trial_qualification(conn, candidate) -> dict:
                     "validation_basis": basis, "reasons": ["真实任务依据已撤回"]}
         confirmation_pending = needs_acceptance and basis.get("status") != "confirmed"
         if "sandbox" not in checks:
-            lineage = conn.execute("SELECT * FROM experience_validation_lineages WHERE candidate_id=?",
-                                   (candidate["task_id"],)).fetchone() if _table_exists(conn, "experience_validation_lineages") else None
-            old_trials = conn.execute("SELECT 1 FROM events WHERE task_id=? AND event_type='memory.trial_linked' LIMIT 1",
-                                      (candidate["task_id"],)).fetchone()
+            lineage = (snap.get_lineage(candidate["task_id"]) if snap is not None
+                       else (conn.execute("SELECT * FROM experience_validation_lineages WHERE candidate_id=?",
+                                          (candidate["task_id"],)).fetchone() if _table_exists(conn, "experience_validation_lineages") else None))
+            old_trials = (bool(snap.get_task_events(candidate["task_id"], ("memory.trial_linked",))) if snap is not None
+                          else conn.execute("SELECT 1 FROM events WHERE task_id=? AND event_type='memory.trial_linked' LIMIT 1",
+                                            (candidate["task_id"],)).fetchone())
             if (lineage and (int(lineage["rounds_used"]) > 0 or lineage["lineage_status"] not in {"pending_round_1"})
                     or old_trials):
                 return {"qualified": False, "ready": False, "state": "validation_route_conflict", "kind": kind,
@@ -573,7 +610,8 @@ def _verify_trial_qualification(conn, candidate) -> dict:
         return {"qualified": False, "ready": False, "state": "content_drift", "kind": kind, "reasons": ["正文发生变动，历史核验证据失效"]}
 
     # 2. 查询两轮验证谱系及轮次记录
-    lineage_row = conn.execute("SELECT * FROM experience_validation_lineages WHERE candidate_id=?", (candidate["task_id"],)).fetchone() if _table_exists(conn, "experience_validation_lineages") else None
+    lineage_row = (snap.get_lineage(candidate["task_id"]) if snap is not None
+                   else (conn.execute("SELECT * FROM experience_validation_lineages WHERE candidate_id=?", (candidate["task_id"],)).fetchone() if _table_exists(conn, "experience_validation_lineages") else None))
     if lineage_row:
         lineage = dict(lineage_row)
         lineage_status = lineage.get("lineage_status", "")
@@ -585,10 +623,16 @@ def _verify_trial_qualification(conn, candidate) -> dict:
             # 暂停原因照实透出：补材料（needs_info）与外部故障是两回事，用户要能分清。
             reason = "验证处于暂停状态，外部环境异常待恢复"
             if _table_exists(conn, "experience_validation_records"):
-                paused = conn.execute(
-                    "SELECT pause_reason FROM experience_validation_records WHERE candidate_id=? AND status='paused' ORDER BY round DESC, rowid DESC",
-                    (candidate["task_id"],)
-                ).fetchone()
+                if snap is not None:
+                    paused = next(
+                        (r for r in reversed(snap.get_validation_records(candidate["task_id"])) if r.get("status") == "paused"),
+                        None,
+                    )
+                else:
+                    paused = conn.execute(
+                        "SELECT pause_reason FROM experience_validation_records WHERE candidate_id=? AND status='paused' ORDER BY round DESC, rowid DESC",
+                        (candidate["task_id"],)
+                    ).fetchone()
                 if paused and paused["pause_reason"]:
                     reason = paused["pause_reason"]
             return {"qualified": False, "ready": False, "state": "validation_paused", "kind": kind, "reasons": [reason]}
@@ -597,10 +641,13 @@ def _verify_trial_qualification(conn, candidate) -> dict:
         if lineage_status == "awaiting_diff_materials":
             return {"qualified": False, "ready": False, "state": "diff_materials_required", "kind": kind, "reasons": ["次轮核验已通过，但缺少合规差异材料，阻断进入终审；请补齐差异材料后重新检查资格"]}
 
-        records = [dict(r) for r in conn.execute(
-            "SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round ASC",
-            (candidate["task_id"],)
-        ).fetchall()] if _table_exists(conn, "experience_validation_records") else []
+        if snap is not None:
+            records = snap.get_validation_records(candidate["task_id"])
+        else:
+            records = [dict(r) for r in conn.execute(
+                "SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round ASC",
+                (candidate["task_id"],)
+            ).fetchall()] if _table_exists(conn, "experience_validation_records") else []
 
         if not records:
             return {"qualified": False, "ready": False, "state": "awaiting_trial", "kind": kind, "reasons": ["尚未开始隔离验证"]}
@@ -688,10 +735,13 @@ def _verify_trial_qualification(conn, candidate) -> dict:
         }
 
     # 兼容回退：若无新表记录，基于原生 events 历史做严格判定
-    links = conn.execute(
-        "SELECT payload_json FROM events WHERE task_id=? AND event_type='memory.trial_linked' ORDER BY sequence",
-        (candidate["task_id"],)
-    ).fetchall()
+    if snap is not None:
+        links = snap.get_task_events(candidate["task_id"], ("memory.trial_linked",)) or []
+    else:
+        links = conn.execute(
+            "SELECT payload_json FROM events WHERE task_id=? AND event_type='memory.trial_linked' ORDER BY sequence",
+            (candidate["task_id"],)
+        ).fetchall()
     if not links:
         return {"qualified": False, "ready": False, "state": "awaiting_trial", "kind": kind, "reasons": ["尚未关联隔离验证任务"]}
 
@@ -748,7 +798,7 @@ def _candidate_for_validation(conn, candidate_id):
     candidate = dict(row)
     protect_final_decision(conn, candidate)
     approved = latest_delivery(conn, candidate)
-    if hashlib.sha256(Path(candidate["staged_path"]).read_bytes()).hexdigest() != candidate["evidence_sha256"]:
+    if sha256_file(Path(candidate["staged_path"])) != candidate["evidence_sha256"]:
         raise ValueError("候选正文已变动")
     return candidate, approved
 
@@ -1081,7 +1131,7 @@ def migrate_legacy_validation_records(conn) -> dict:
         elif len(links) == 1:
             try:
                 approved = latest_delivery(conn, cand)
-                if hashlib.sha256(Path(cand["staged_path"]).read_bytes()).hexdigest() != cand["evidence_sha256"]:
+                if sha256_file(Path(cand["staged_path"])) != cand["evidence_sha256"]:
                     raise ValueError("候选正文漂移")
                 tid = json.loads(links[0][0])["task_id"]
                 task = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
@@ -1168,8 +1218,16 @@ def trial_summary(conn, candidate):
             summary["validation_basis"] = {"status": "invalid", "error": str(exc)}
     from .experience_loop import application_packet
     summary["experience_loop"] = application_packet(conn, candidate)
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
     # 加载已有的轮次记录以供展示
-    records = conn.execute("SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round ASC", (cand_id,)).fetchall() if verdict.get("state") != "invalid_schema" and _table_exists(conn, "experience_validation_records") else []
+    if verdict.get("state") == "invalid_schema" or not _table_exists(conn, "experience_validation_records"):
+        records = []
+    elif snap is not None:
+        records = snap.get_validation_records(cand_id)
+    else:
+        records = conn.execute("SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round ASC", (cand_id,)).fetchall()
     for rec in records:
         r = dict(rec)
         summary["trials"].append({
@@ -1187,10 +1245,13 @@ def trial_summary(conn, candidate):
         })
     # 若无新表记录，加载原生 events 历史 trials 供展示
     if not summary["trials"]:
-        links = conn.execute(
-            "SELECT payload_json FROM events WHERE task_id=? AND event_type='memory.trial_linked' ORDER BY sequence",
-            (cand_id,)
-        ).fetchall()
+        if snap is not None:
+            links = snap.get_task_events(cand_id, ("memory.trial_linked",)) or []
+        else:
+            links = conn.execute(
+                "SELECT payload_json FROM events WHERE task_id=? AND event_type='memory.trial_linked' ORDER BY sequence",
+                (cand_id,)
+            ).fetchall()
         for link in links:
             bound = json.loads(link["payload_json"])
             task = conn.execute("SELECT * FROM tasks WHERE id=?", (bound["task_id"],)).fetchone()
@@ -1247,7 +1308,7 @@ def link_trial_tx(store, conn, source_task_id, task_id):
         raise ValueError("trial must link a method candidate to an audit task")
     if (trial.get("source_task_id"), trial.get("candidate_sha256"), trial.get("delivery_review_id")) != (source_task_id, candidate["evidence_sha256"], approved["id"]):
         raise ValueError("trial binding changed during submission")
-    if hashlib.sha256(Path(candidate["staged_path"]).read_bytes()).hexdigest() != candidate["evidence_sha256"]:
+    if sha256_file(Path(candidate["staged_path"])) != candidate["evidence_sha256"]:
         raise ValueError("candidate bytes changed before trial submission")
 
     from .validation_evidence import protect_final_decision, execution_receipt

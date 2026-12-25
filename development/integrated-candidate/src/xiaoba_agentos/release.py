@@ -10,6 +10,11 @@ from typing import Any, Dict, Optional
 from .config import AppConfig
 
 
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 SOURCE_DIRECTORIES = (
     ".agents",
     "bin",
@@ -32,14 +37,6 @@ def is_prose_doc_path(rel_path: str) -> bool:
     return rel_path == "README.md" or (rel_path.startswith("docs/") and rel_path.endswith(".md"))
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _load_json(path: Path, label: str, problems: list[str]) -> Optional[Dict[str, Any]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -60,7 +57,12 @@ def _safe_relative(value: str, label: str, problems: list[str]) -> Optional[Path
     return path
 
 
-def _source_manifest_payload(root: Path, problems: list[str]) -> Optional[Dict[str, Any]]:
+def _source_manifest_payload(
+    root: Path,
+    problems: list[str],
+    *,
+    preverified_hashes: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
     entries: Dict[str, str] = {}
     try:
         for directory in SOURCE_DIRECTORIES:
@@ -76,27 +78,40 @@ def _source_manifest_payload(root: Path, problems: list[str]) -> Optional[Dict[s
                 if path.is_symlink():
                     problems.append(f"runtime source contains symlink: {path.relative_to(root)}")
                     return None
-                entries[str(path.relative_to(root))] = _sha256(path)
+                rel = str(path.relative_to(root))
+                rel_posix = path.relative_to(root).as_posix()
+                cached = preverified_hashes.get(rel_posix) if preverified_hashes is not None else None
+                entries[rel] = cached if cached is not None else _sha256(path)
         for name in SOURCE_ROOT_FILES:
             path = root / name
             if not path.is_file() or path.is_symlink():
                 problems.append(f"runtime source file unavailable: {name}")
                 return None
-            entries[name] = _sha256(path)
+            cached = preverified_hashes.get(name) if preverified_hashes is not None else None
+            entries[name] = cached if cached is not None else _sha256(path)
     except OSError as exc:
         problems.append(f"runtime source cannot be hashed: {exc}")
         return None
     return {"algorithm": "sha256", "files": entries}
 
 
-def _verify_source_tree(root: Path, label: str, problems: list[str]) -> Optional[str]:
+def _verify_source_tree(
+    root: Path,
+    label: str,
+    problems: list[str],
+    *,
+    preverified_hashes: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
     manifest_path = root / "SOURCE_MANIFEST.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
         problems.append(f"{label} SOURCE_MANIFEST.json unavailable")
         return None
-    actual_hash = _sha256(manifest_path)
+    cached_manifest = (
+        preverified_hashes.get("SOURCE_MANIFEST.json") if preverified_hashes is not None else None
+    )
+    actual_hash = cached_manifest if cached_manifest is not None else _sha256(manifest_path)
     manifest = _load_json(manifest_path, f"{label} source manifest", problems)
-    computed = _source_manifest_payload(root, problems)
+    computed = _source_manifest_payload(root, problems, preverified_hashes=preverified_hashes)
     if manifest is not None and computed is not None and manifest != computed:
         recorded = manifest.get("files", {}) if isinstance(manifest.get("files"), dict) else {}
         current = computed["files"]
@@ -110,12 +125,13 @@ def _verify_source_tree(root: Path, label: str, problems: list[str]) -> Optional
     return actual_hash
 
 
-def _release_files(release_dir: Path, manifest_path: Path, problems: list[str]) -> None:
+def _release_files(release_dir: Path, manifest_path: Path, problems: list[str]) -> Dict[str, str]:
+    verified: Dict[str, str] = {}
     try:
         lines = manifest_path.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         problems.append(f"FILES.sha256 unavailable: {exc}")
-        return
+        return verified
 
     entries: Dict[str, str] = {}
     for line_number, line in enumerate(lines, 1):
@@ -145,7 +161,7 @@ def _release_files(release_dir: Path, manifest_path: Path, problems: list[str]) 
                 actual_paths.add(path.relative_to(release_dir).as_posix())
     except OSError as exc:
         problems.append(f"immutable release cannot be enumerated: {exc}")
-        return
+        return verified
 
     missing = sorted(set(entries) - actual_paths)
     unlisted = sorted(actual_paths - set(entries))
@@ -165,6 +181,9 @@ def _release_files(release_dir: Path, manifest_path: Path, problems: list[str]) 
             continue
         if actual != expected:
             problems.append(f"release file hash mismatch: {name}")
+        else:
+            verified[name] = actual
+    return verified
 
 
 def _is_schema_one_mock(config: AppConfig) -> bool:
@@ -282,7 +301,7 @@ def release_binding_status(config: AppConfig) -> Dict[str, Any]:
     if actual_files_hash != expected_files_hash:
         problems.append("indexed FILES.sha256 fingerprint mismatch")
         return result
-    _release_files(release_dir, files_manifest, problems)
+    verified_release_files = _release_files(release_dir, files_manifest, problems)
 
     release_record = _load_json(release_dir / "RELEASE.json", "RELEASE.json", problems)
     if release_record is None:
@@ -300,7 +319,14 @@ def release_binding_status(config: AppConfig) -> Dict[str, Any]:
         problems.append("RELEASE.json has no valid agentos_source_manifest_sha256")
         return result
 
-    release_source_hash = _verify_source_tree(release_dir / "agentos", "release", problems)
+    agentos_preverified = {
+        name[len("agentos/"):]: digest
+        for name, digest in verified_release_files.items()
+        if name.startswith("agentos/")
+    }
+    release_source_hash = _verify_source_tree(
+        release_dir / "agentos", "release", problems, preverified_hashes=agentos_preverified,
+    )
     result["release_source_manifest_sha256"] = release_source_hash
     if release_source_hash != expected_source_hash:
         problems.append("release SOURCE_MANIFEST.json fingerprint mismatch")

@@ -421,13 +421,12 @@ class InterfaceCases(unittest.TestCase):
         self.assertTrue(ui.validate_transition_manifest(self.new))
         self.assertTrue(ui.check_transition_before_policy(self.new))
 
-    def test_shipped_manifest_chains_to_v1634_and_matches_all_current_assets(self):
-        # Exercise the current candidate against the independent v1.6.34
-        # immutable package's list, not a list derived from this candidate.
-        signed_previous = (ROOT / 'tests/fixtures/review-ui-v1.6.34.json').read_bytes()
-        self.assertEqual('1abeb2c099869ebf5d642c684fa6a6c53ca6574b2ed55ab686b19207fd3b1590', ui.sha(signed_previous))
-        previous_rows = json.loads(signed_previous)['files']
-        project, digest = self._predecessor_project(rows=previous_rows, version='1.6.34')
+    def test_shipped_manifest_chains_to_bound_predecessor_and_matches_all_current_assets(self):
+        import runpy
+        previous_listing = runpy.run_path(str(Path(__file__).with_name('ui_predecessor.py')))['previous_listing']
+        previous_version, signed_previous = previous_listing()
+        previous_rows = json.loads(signed_previous)["files"]
+        project, digest = self._predecessor_project(rows=previous_rows, version=previous_version)
         report = pf._new_report()
         pf.check_ui_lineage(report, ROOT, project, digest, required=True)
         self.assertTrue(report['ok'], report['issues'])
@@ -435,7 +434,7 @@ class InterfaceCases(unittest.TestCase):
         self.assertTrue(lineage['verified'])
         self.assertEqual(('20->20', 20, 20, []), (
             lineage['mode'], lineage['count'], lineage['verified_count'], lineage['additions']))
-        self.assertEqual('1.6.34', lineage['version'])
+        self.assertEqual(previous_version, lineage['version'])
         self.assertEqual(digest, lineage['bound_predecessor_sha256'])
 
         shipped = json.loads((ui.ASSETS / 'manifest.json').read_bytes())['files']

@@ -551,7 +551,7 @@ class TransitionContractTests(unittest.TestCase):
     def test_shipped_manifest_chains_to_frozen_20_and_keeps_legacy_17_fixture(self):
         """候选 20 与历史 17 必须分开验，任何一侧混用都算漂移（§4.4 第 4 处硬钉）。
 
-        当前 20 行：逐行绑定 == TARGETS，before 全部等于冻结 v1.6.34 的 after。
+        当前 20 行：逐行绑定 == TARGETS，before 全部等于经核验前驱的 after。
         历史 17 -> 20：只对冻结 v1.6.31 副本使用新增资产的 before_policy。
         v1.6.30 的 17 行前驱继续单独校验，不能代替其中任何 20 行清单。
         """
@@ -587,8 +587,10 @@ class TransitionContractTests(unittest.TestCase):
         self.assertEqual({"monitor_portal.py", "monitor_sfx.py"},
                          {row["asset"] for row in transition_rows if row["before_sha256"] is None},
                          "历史 17 -> 20 只有 portal / sfx 允许 before_sha256 为 null")
-        previous_path = Path(__file__).resolve().with_name("fixtures") / "review-ui-v1.6.34.json"
-        previous_rows = json.loads(previous_path.read_bytes())["files"]
+        import runpy
+        previous_listing = runpy.run_path(str(Path(__file__).with_name('ui_predecessor.py')))['previous_listing']
+        previous_version, signed_previous = previous_listing()
+        previous_rows = json.loads(signed_previous)["files"]
         self.assertEqual({row["asset"]: row["after_sha256"] for row in previous_rows},
                          {row["asset"]: row["before_sha256"] for row in candidate_entries},
                          "当前 20 -> 20 的每一项必须衔接冻结前驱 after_sha256")

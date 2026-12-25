@@ -13,10 +13,11 @@ import unicodedata
 import uuid
 from pathlib import Path
 
+from .fingerprints import json_digest as digest
 from . import delivery
 from .experience_loop import _chain, _file, _safe, delivery_history
 from .memory import MemoryBridge
-from .store_common import _canonical, b19_write_boundary_reason
+from .store_common import b19_write_boundary_reason
 from .validation_basis import _read_stable, _workspace, normalize_method_claims
 
 # No configuration flag, command line or submitted document can enable this
@@ -134,10 +135,6 @@ def require(condition, message):
 
 def sha(content):
     return hashlib.sha256(content).hexdigest()
-
-
-def digest(value):
-    return sha(_canonical(value).encode())
 
 
 def uid(value):

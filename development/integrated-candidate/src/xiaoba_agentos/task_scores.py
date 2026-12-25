@@ -4,21 +4,14 @@ Only native, frozen pool participation is scored here. The ledger and its audit
 event use the caller's transaction; no delivery message or model call is needed.
 """
 from datetime import date, datetime, timedelta
-import hashlib
 import json
 from zoneinfo import ZoneInfo
+
+from .fingerprints import strict_json as canonical, strict_json_digest as digest
 
 ZONE = ZoneInfo('Asia/Shanghai')
 PURPOSES = {'review': 'review', 'work': 'collaborate', 'collaboration': 'collaborate',
             'collaborate': 'collaborate'}
-
-
-def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
 def week_of(day):
@@ -71,6 +64,9 @@ def requires_review_vote(db, task, snapshot):
             or db.execute("SELECT 1 FROM events WHERE task_id=? AND event_type='task.host_bound'",
                           (task['id'],)).fetchone()):
         return True
+    from .skill_review_gate import is_managed_skill_review
+    if is_managed_skill_review(task):
+        return True
     # The CLI adapters require this exact pair in the frozen task prompt before
     # enforcing FINAL_ACCEPTANCE; build_release subsequently validates the votes.
     context = snapshot.get('review_context') or {}
@@ -81,13 +77,16 @@ def requires_review_vote(db, task, snapshot):
     return 'FINAL_ACCEPTANCE: PASS' in prompt and 'FINAL_ACCEPTANCE: FAIL' in prompt
 
 
-def accepted(run, role, *, require_review_vote=False, task=None):
+def accepted(run, role, *, require_review_vote=False, task=None, receipt_meta=None):
     from .output_hygiene import contains_non_answer_markers, detect_reasoning_leak
     body = run['output']
     if (run['status'] != 'completed' or not isinstance(body, str) or not body.strip()
             or contains_non_answer_markers(body) or detect_reasoning_leak(body)):
         return False
     if role == 'review' and require_review_vote:
+        from .skill_review_gate import evaluate_skill_receipt, is_managed_skill_review
+        if is_managed_skill_review(task):
+            return evaluate_skill_receipt(body, receipt_meta=receipt_meta)['ok']
         from .pool_dispatch import review_vote_problem
         return not review_vote_problem(body, task)
     return True
@@ -103,14 +102,51 @@ def settlement_tx(db, task_id, completed, now):
     snapshot = json.loads(task['execution_snapshot_json'] or '{}')
     if snapshot.get('health_check') or snapshot.get('test_run'):
         return
+    from .skill_review_gate import load_selected_runs, normalize_run_id
     runs = {r['id']: dict(r) for r in db.execute('SELECT * FROM agent_runs WHERE task_id=?', (task_id,))}
+    started_by_run = {}
     participants = {}
     for event in db.execute("SELECT payload_json FROM events WHERE task_id=? AND event_type='agent.started' ORDER BY sequence", (task_id,)):
         payload = json.loads(event[0]); pool = payload.get('execution', {}).get('pool_score')
-        if not pool or pool.get('role') not in {'review', 'collaborate'} or payload.get('run_id') not in runs:
+        rid = normalize_run_id(payload.get('run_id'))
+        if not pool or pool.get('role') not in {'review', 'collaborate'} or rid not in runs:
             continue
+        started_by_run[rid] = (pool, runs[rid])
         # A retried node has one task sample, using its final accepted attempt.
-        participants[(pool['node_id'], pool['role'])] = (pool, runs[payload['run_id']])
+        participants[(pool['node_id'], pool['role'])] = (pool, runs[rid])
+
+    selected_runs = load_selected_runs(db, task_id) if completed else None
+    if selected_runs is not None:
+        # When settlement explicitly bound selected run_ids, never attribute
+        # scores to a stray later run of the same node.
+        bound_participants = {}
+        mismatch = not selected_runs
+        for item in selected_runs:
+            rid = item['run_id']
+            agent = item['agent']
+            run_row = runs.get(rid)
+            if not run_row or run_row.get('agent_name') != agent:
+                mismatch = True
+                break
+            entry = started_by_run.get(rid)
+            if entry is None:
+                continue  # Non-pool/mock seat in selected_runs is not scored here.
+            pool, run = entry
+            if pool.get('node_id') != agent:
+                mismatch = True
+                break
+            slot = (pool['node_id'], pool['role'])
+            if slot in bound_participants and bound_participants[slot][1]['id'] != rid:
+                mismatch = True
+                break
+            bound_participants[slot] = (pool, run)
+        if mismatch:
+            for (node_id, role), _ in participants.items():
+                EventStore._append_event_tx(db, task_id, 'task_scoring.skipped', {
+                    'task_id': task_id, 'node_id': node_id, 'role': role, 'reason': 'selected_run_mismatch'
+                })
+            return
+        participants = bound_participants
     if not participants:
         return
 
@@ -131,7 +167,10 @@ def settlement_tx(db, task_id, completed, now):
 
     finishes = {}
     for event in db.execute("SELECT payload_json FROM events WHERE task_id=? AND event_type='agent.finished' ORDER BY sequence", (task_id,)):
-        value = json.loads(event[0]); finishes[value['run_id']] = value
+        value = json.loads(event[0])
+        rid = normalize_run_id(value.get('run_id'))
+        if rid:
+            finishes[rid] = value
 
     require_review_vote = requires_review_vote(db, task, snapshot)
     day = datetime.fromtimestamp(now, ZONE).date().isoformat()
@@ -158,7 +197,8 @@ def settlement_tx(db, task_id, completed, now):
             })
             continue
 
-        qualified = accepted(run, role, require_review_vote=require_review_vote, task=task)
+        receipt_meta = finishes[run['id']].get('receipt_meta') if run['id'] in finishes else None
+        qualified = accepted(run, role, require_review_vote=require_review_vote, task=task, receipt_meta=receipt_meta)
         qualified = qualified and run['id'] in finishes
         good = completed and qualified
         value = dict(pool, task_id=task_id, task_type=snapshot.get('experience_policy', {}).get('task_type') or

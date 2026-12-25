@@ -1,7 +1,6 @@
 """W4-P3: EventStore memory candidate, value queue, review, publication, reuse, and hold methods."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -9,24 +8,16 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
-from zoneinfo import ZoneInfo
 
-from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
+from .fingerprints import sha256_file
 from .store_common import (
     LeaseLostError,
     _canonical,
-    _DERIVED_SNAPSHOT_KEYS,
-    _submitted_content,
-    TASK_SETTLEMENT_SOURCE_STATES,
     REVIEW_STAGE_ALIASES,
     normalize_review_stage,
-    REUSE_METRIC_GLOSSARY,
-    _PROTECTED_PUBLIC_EVENTS,
     b19_write_boundary_reason,
-    MEMORY_CANDIDATE_STATES,
     MEMORY_ACTIVE_RETRIEVAL_STATES,
     MEMORY_TERMINAL_STATES,
     terminal_reregistration_error,
@@ -34,7 +25,6 @@ from .store_common import (
     MEMORY_PUBLICATION_READY_STATES,
     MEMORY_PUBLICATION_GATE_STATES,
     MEMORY_REVIEW_STATUS_MAP,
-    LEGACY_DELIVERY_REJECTED,
     validate_memory_transition,
     CandidatePublication,
     _view_file_sha256,
@@ -209,7 +199,7 @@ class MemoryStoreMixin:
         sidecar = path.with_suffix(path.suffix + ".status.json")
         if path.exists():
             try:
-                if hashlib.sha256(path.read_bytes()).hexdigest() != candidate_sha256:
+                if sha256_file(path) != candidate_sha256:
                     return False
             except OSError:
                 return False
@@ -506,7 +496,7 @@ class MemoryStoreMixin:
                     pass
                 raise
             try:
-                evidence_sha256 = hashlib.sha256(staged.read_bytes()).hexdigest()
+                evidence_sha256 = sha256_file(staged)
                 result_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
                 conn.execute(
                     "INSERT INTO tasks(id,prompt,status,priority,max_attempts,run_after,strategy_version,"
@@ -770,7 +760,7 @@ class MemoryStoreMixin:
         path = Path(staged_path)
         if path.is_symlink() or not path.is_file():
             raise ValueError("staged candidate file is missing")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != evidence_sha256:
+        if sha256_file(path) != evidence_sha256:
             raise ValueError("staged candidate file does not match its evidence hash")
 
     @staticmethod
@@ -1187,7 +1177,45 @@ class MemoryStoreMixin:
             "stopped_after_delivery_review": delivery_bound and not final_bound,
         }
 
+    @staticmethod
+    def _attach_review_history(conn, items, *, session=False):
+        """Load related rows in bounded batches without joining two one-to-many tables."""
+        key = "id" if session else "task_id"
+        run_columns = "agent_name,status,output,error,latency_ms"
+        if not session:
+            run_columns += ",created_at,finished_at"
+        from .legacy_compat import LEGACY_JUDGE_EVENT_TYPE, parse_judge_payload
+
+        limit = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        batch_size = min(500, limit - 1 if session else limit)
+        for start in range(0, len(items), batch_size):
+            by_id = {item[key]: item for item in items[start:start + batch_size]}
+            ids = tuple(by_id)
+            placeholders = ",".join("?" for _ in ids)
+            if session:
+                # Read after the session update acquires its write lock, as for the run history.
+                judges = conn.execute(
+                    f"""SELECT t.id, (SELECT payload_json FROM events WHERE task_id=t.id AND event_type=?
+                                      ORDER BY sequence DESC LIMIT 1)
+                        FROM tasks t WHERE t.id IN ({placeholders})""",
+                    (LEGACY_JUDGE_EVENT_TYPE, *ids),
+                )
+                for task_id, raw in judges:
+                    by_id[task_id]["judge"] = parse_judge_payload(raw)
+            where = f"WHERE task_id IN ({placeholders}) ORDER BY task_id,created_at"
+            for field, query in (
+                ("agent_runs", f"SELECT task_id,{run_columns} FROM agent_runs"),
+                ("reviews", "SELECT task_id,stage,decision,note,candidate_sha256,created_at FROM memory_reviews"),
+            ):
+                for row in conn.execute(f"{query} {where}", ids):
+                    detail = dict(row)
+                    by_id[detail.pop("task_id")][field].append(detail)
+
     def review_queue(self, stage: str, local_date: Optional[str] = None) -> List[Dict[str, Any]]:
+        from .experience_workflow import trial_summary
+        from .legacy_compat import LEGACY_JUDGE_EVENT_TYPE, parse_judge_payload
+        from .reuse_scores import projection_tx
+
         stage = normalize_review_stage(stage, allow_all=True)
         statuses = {
             "delivery": ("pending_delivery_review", "revision_requested"),
@@ -1200,43 +1228,41 @@ class MemoryStoreMixin:
         }[stage]
         placeholders = ",".join("?" for _ in statuses)
         query = f"""SELECT mc.*,t.prompt,t.result,t.created_at AS task_created_at,t.session_id,
-                           t.provenance_json
+                           t.provenance_json,
+                           (SELECT payload_json FROM events WHERE task_id=t.id AND event_type=?
+                            ORDER BY sequence DESC LIMIT 1) AS judge_json,
+                           (SELECT payload_json FROM events WHERE task_id=t.id AND event_type='memory.value_assessed'
+                            ORDER BY sequence DESC LIMIT 1) AS value_json
                     FROM memory_candidates mc JOIN tasks t ON t.id=mc.task_id
                     WHERE mc.status IN ({placeholders})"""
-        args: List[Any] = list(statuses)
+        args: List[Any] = [LEGACY_JUDGE_EVENT_TYPE, *statuses]
         if local_date:
             query += " AND t.session_id IN (SELECT id FROM work_sessions WHERE local_date=?)"
             args.append(local_date)
         query += " ORDER BY t.created_at"
         with self.read_only() as conn:
-            from .reuse_scores import projection_tx
-            formal_scores = projection_tx(conn)
-            items = [dict(row) for row in conn.execute(query, args)]
-            for item in items:
-                from .experience_workflow import trial_summary
-                item["legacy_reuse_count"] = int(item.get("reuse_count") or 0)
-                item["formal_reuse_score"] = int((formal_scores.get(item["task_id"]) or {}).get("score", 0))
-                item["experience_validation"] = trial_summary(conn, item)
-                item["agent_runs"] = [
-                    dict(row) for row in conn.execute(
-                        "SELECT agent_name,status,output,error,latency_ms,created_at,finished_at FROM agent_runs WHERE task_id=? ORDER BY created_at",
-                        (item["task_id"],),
-                    )
-                ]
-                from .legacy_compat import read_latest_judge_event
-                item["judge"] = read_latest_judge_event(conn, item["task_id"])
-                value = conn.execute("SELECT payload_json FROM events WHERE task_id=? AND event_type='memory.value_assessed' ORDER BY sequence DESC LIMIT 1", (item['task_id'],)).fetchone()
-                item['value_assessment'] = json.loads(value[0]) if value else None
-                item["reviews"] = [
-                    dict(row) for row in conn.execute(
-                        "SELECT stage,decision,note,candidate_sha256,created_at FROM memory_reviews WHERE task_id=? ORDER BY created_at",
-                        (item["task_id"],),
-                    )
-                ]
-            if stage in {"final", "all"}:
-                from .formal_review import projection, _view
-                items.extend(_view(v) for v in projection(conn).values() if v['status'] not in {'approved','rejected','withdrawn'})
-            return items
+            from .read_snapshot import read_tx_scope
+
+            with read_tx_scope(conn) as snap:
+                formal_scores = projection_tx(conn)
+                items = [dict(row) for row in conn.execute(query, args)]
+                if snap is not None and items:
+                    snap.register_candidates(item["task_id"] for item in items)
+                for item in items:
+                    judge = item.pop("judge_json")
+                    value = item.pop("value_json")
+                    item["legacy_reuse_count"] = int(item.get("reuse_count") or 0)
+                    item["formal_reuse_score"] = int((formal_scores.get(item["task_id"]) or {}).get("score", 0))
+                    item["experience_validation"] = trial_summary(conn, item)
+                    item["agent_runs"] = []
+                    item["judge"] = parse_judge_payload(judge)
+                    item["value_assessment"] = json.loads(value) if value is not None else None
+                    item["reviews"] = []
+                self._attach_review_history(conn, items)
+                if stage in {"final", "all"}:
+                    from .formal_review import projection, _view
+                    items.extend(_view(v) for v in projection(conn).values() if v['status'] not in {'approved','rejected','withdrawn'})
+                return items
 
     def memory_lifecycle_rows(self) -> List[Dict[str, Any]]:
         """Return only fields needed by the read-only Vault lifecycle audit."""
@@ -1334,7 +1360,7 @@ class MemoryStoreMixin:
                     staged = Path(stage_candidate())
                     if staged != target:
                         raise ValueError("Worker candidate staging returned an unexpected path")
-                    staged_sha256 = hashlib.sha256(target.read_bytes()).hexdigest()
+                    staged_sha256 = sha256_file(target)
                     self._require_staged_evidence(str(target), staged_sha256)
                     result_sha256 = hashlib.sha256(result.encode()).hexdigest()
                     provenance = {"kind": provenance_kind, "status": "completed",
@@ -1398,7 +1424,7 @@ class MemoryStoreMixin:
                 if committed_candidate or committed_queue or discarded:
                     return
                 if target.is_symlink() or (target.exists() and
-                        hashlib.sha256(target.read_bytes()).hexdigest() != staged_sha256):
+                        sha256_file(target) != staged_sha256):
                     return
                 self._restore_worker_stage(target, body, sidecar, sidecar_body)
         except (OSError, sqlite3.Error, ValueError):

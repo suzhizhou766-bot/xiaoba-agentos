@@ -11,6 +11,7 @@ import re
 import time
 from pathlib import Path
 
+from .fingerprints import sha256_file
 from .experience_workflow import digest, latest_delivery, policy
 
 
@@ -32,9 +33,8 @@ def _event_payload(kind, value):
 
 def _events(conn, kind, candidate_id=None):
     from .delivery_events import rows
-    events, _ = rows(conn, (kind,), _event_payload)
-    return [dict(e['value'], event_id=e['event_id'], sequence=e['sequence'])
-            for e in events if candidate_id is None or e['task_id'] == candidate_id]
+    events, _ = rows(conn, (kind,), _event_payload, task_id=candidate_id)
+    return [dict(e['value'], event_id=e['event_id'], sequence=e['sequence']) for e in events]
 
 
 def delivery_history(conn, task_id, message_id):
@@ -59,11 +59,18 @@ def payload_problems(conn):
 
 
 def _application_payload_problems(conn, candidate_id):
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    if snap is not None:
+        source = snap.all_events_of_type('memory.application_recorded')
+    else:
+        source = conn.execute(
+            "SELECT event_id,task_id,payload_json,sequence FROM events "
+            "WHERE event_type='memory.application_recorded' ORDER BY sequence"
+        )
     problems = []
-    for row in conn.execute(
-        "SELECT event_id,task_id,payload_json,sequence FROM events "
-        "WHERE event_type='memory.application_recorded' ORDER BY sequence"
-    ):
+    for row in source:
         try:
             value = json.loads(row['payload_json'])
             if not isinstance(value, dict):
@@ -111,12 +118,18 @@ def _safe(value):
         raise ValueError("oversized or sensitive experience-loop input")
 
 
-def _candidate(conn, candidate_id):
-    row = conn.execute("SELECT * FROM memory_candidates WHERE task_id=?", (candidate_id,)).fetchone()
+def _candidate(conn, candidate_id, *, row=None):
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    if row is None:
+        row = conn.execute("SELECT * FROM memory_candidates WHERE task_id=?", (candidate_id,)).fetchone()
     if not row or row["published_path"] or row["status"] not in {"delivery_approved", "revalidation_required", "pending_final_review"}:
         raise ValueError("candidate is not an initially approved pending method")
     candidate = dict(row)
-    source = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (candidate_id,)).fetchone())
+    source_row = (snap.get_task(candidate_id) if snap is not None
+                  else conn.execute("SELECT * FROM tasks WHERE id=?", (candidate_id,)).fetchone())
+    source = dict(source_row)
     value = policy(source)
     if value["kind"] != "method":
         raise ValueError("only classified method candidates enter the pending index")
@@ -139,16 +152,24 @@ def _candidate(conn, candidate_id):
 def pending_index(store, problem_key=None, query=None):
     """A read-only, hashed projection, always rebuilt from current candidates."""
     from .experience_workflow import _verify_trial_qualification
-    with store.read_only() as conn:
+    from .read_snapshot import read_tx_scope
+    with store.read_only() as conn, read_tx_scope(conn) as snap:
         chain = _chain(conn)
         entries = []
         from .pending_matching import explain, LIMIT
-        for row in conn.execute("SELECT task_id FROM memory_candidates WHERE status IN ('delivery_approved','revalidation_required') ORDER BY task_id"):
+        cand_rows = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM memory_candidates WHERE status IN ('delivery_approved','revalidation_required') ORDER BY task_id"
+            )
+        ]
+        if snap is not None and cand_rows:
+            snap.register_candidates(r["task_id"] for r in cand_rows)
+        for c in cand_rows:
             try:
-                published = conn.execute("SELECT * FROM memory_candidates WHERE task_id=? AND status='revalidation_required' AND published_path IS NOT NULL", (row[0],)).fetchone()
-                if published and published["published_path"]:
-                    c = dict(published)
-                    source = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (row[0],)).fetchone())
+                if c["status"] == "revalidation_required" and c["published_path"]:
+                    source_row = (snap.get_task(c["task_id"]) if snap is not None
+                                  else conn.execute("SELECT * FROM tasks WHERE id=?", (c["task_id"],)).fetchone())
+                    source = dict(source_row)
                     p = policy(source)
                     approved = latest_delivery(conn, c)
                     from .validation_evidence import protect_final_decision
@@ -160,7 +181,7 @@ def pending_index(store, problem_key=None, query=None):
                     if match is not None:
                         entries.append({"candidate_id": c["task_id"], "task_id": c["task_id"], "title": source["prompt"],
                             "candidate_sha256": c["evidence_sha256"], "delivery_review_id": approved["id"],
-                            "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                            "source_sha256": sha256_file(path),
                             "problem_key": p.get("problem_key", ""), "task_type": p.get("task_type"),
                             "applicability_conditions": p.get("applicability_conditions"),
                             "exclusions": p.get("exclusions"), "environment": p.get("environment"),
@@ -171,7 +192,7 @@ def pending_index(store, problem_key=None, query=None):
                             "evidence_command": "memory-trial-status " + c["task_id"],
                             **match, "normal_retrieval": False})
                     continue
-                c, approved, source, p, _ = _candidate(conn, row[0])
+                c, approved, source, p, _ = _candidate(conn, c["task_id"], row=c)
                 status = _verify_trial_qualification(conn, c)
                 if status.get("qualified") or status.get("state") in {"invalid_schema", "awaiting_check", "retired", "final_decision"}:
                     continue
@@ -215,11 +236,7 @@ def _file(ref, workspace):
     path = Path(_text(ref.get("path"), "path"))
     if not path.is_absolute() or path.is_symlink() or path.resolve() != path or not path.is_relative_to(workspace) or not path.is_file():
         raise ValueError("evidence must be a regular file inside the authorized task workspace")
-    sha = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1048576), b""):
-            sha.update(chunk)
-    if sha.hexdigest() != ref["sha256"]:
+    if sha256_file(path) != ref["sha256"]:
         raise ValueError("task artifact or execution evidence changed")
 
 
@@ -326,8 +343,9 @@ def application_packet(conn, candidate):
     deliveries = [dict(e["value"], event_id=e["event_id"], sequence=e["sequence"])
                   for e in deliveries]
     attached = _events(conn, "memory.delivery_attached", candidate["task_id"]) if applications else []
-    return {"applications": applications, "deliveries": [d for d in deliveries if any(
-                a["real_task"]["id"] == d["real_task_id"] for a in applications)], "attachments": attached,
+    task_ids = {a["real_task"]["id"] for a in applications}
+    return {"applications": applications, "deliveries": [d for d in deliveries if d["real_task_id"] in task_ids],
+            "attachments": attached,
             "external_reviews": external_reviews(conn, candidate["task_id"]) if applications else [],
             "delivery_payload_problems": delivery_problems,
             "approval": "human_final_review_required", "causal_effect": "not_inferred_from_product_acceptance"}
@@ -357,10 +375,17 @@ def external_reviews(conn, candidate_id):
     This is a display projection, never a replacement qualification evaluator.
     Read on every view so later receipts cannot be hidden by a delivery snapshot.
     """
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    tables = snap.tables() if snap is not None else {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"ri_requests", "ri_assignments", "ri_receipts", "experience_validation_records"} <= tables:
         return []
-    record = conn.execute("SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round DESC LIMIT 1", (candidate_id,)).fetchone()
+    if snap is not None:
+        recs = snap.get_validation_records(candidate_id)
+        record = recs[-1] if recs else None
+    else:
+        record = conn.execute("SELECT * FROM experience_validation_records WHERE candidate_id=? ORDER BY round DESC LIMIT 1", (candidate_id,)).fetchone()
     if not record:
         return []
     from .validation_evidence import binding

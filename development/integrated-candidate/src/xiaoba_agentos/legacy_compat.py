@@ -87,6 +87,13 @@ def read_latest_judge_event(conn: sqlite3.Connection, task_id: str) -> Optional[
     if row is None:
         return None
     raw = row[0] if not isinstance(row, sqlite3.Row) else row["payload_json"]
+    return parse_judge_payload(raw)
+
+
+def parse_judge_payload(raw: str | None) -> Optional[Dict[str, Any]]:
+    """Keep missing, malformed and non-object historical decisions unreadable."""
+    if raw is None:
+        return None
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
@@ -162,6 +169,7 @@ __all__ = [
     "allow_legacy_standby_cover",
     "coverable_health",
     "health_evidence",
+    "parse_judge_payload",
     "read_latest_judge_event",
     "read_prior_standby_substitution",
     "verify_historical_replay_readonly",

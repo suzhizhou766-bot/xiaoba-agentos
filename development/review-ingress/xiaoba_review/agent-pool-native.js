@@ -15,15 +15,60 @@
   const routes=document.createElementNS(ns,'g');routes.setAttribute('aria-hidden','true');group.append(routes);
   const frame=document.createElementNS(ns,'foreignObject');for(const [name,value] of Object.entries({x:373,y:63,width:128,height:400}))frame.setAttribute(name,value);frame.classList.add('ap-topology');group.append(frame);
   const column=document.createElement('div');column.className='ap-column';column.setAttribute('aria-label','后台 Agent 节点');frame.append(column);
+  // Structural links only. Measure in the SVG's own coordinate system, including the scroll gutter.
   function drawRoutes(){
-    routes.replaceChildren();const transform=topo.getScreenCTM();if(!transform)return;
+    const matrix=topo.getScreenCTM();
+    if(!matrix || !column.getClientRects().length)return;
+    const inverse=matrix.inverse();
+    const localRadius=parseFloat(getComputedStyle(topo).getPropertyValue('--ag-r'))/matrix.a;
+    if(Number.isFinite(localRadius))column.style.setProperty('--ag-svg-r',localRadius+'px');
+    const origin=(x,y)=>new DOMPoint(x,y).matrixTransform(inverse);
+    const port=(id,side)=>{
+      const box=NODE_EL[id].g.querySelector('.box').getBoundingClientRect();
+      return origin(box[side],box.top+box.height/2);
+    };
+    const gate=port('gate','right'),judge=port('judge','left');
+    if(!Number.isFinite(gate.x+gate.y+judge.x+judge.y))return;
+    const viewport=column.getBoundingClientRect();
+    const paths=document.createDocumentFragment();
+    const curve=(a,b)=>{
+      const mid=(a.x+b.x)/2;
+      return 'M'+a.x+','+a.y+' C'+mid+','+a.y+' '+mid+','+b.y+' '+b.x+','+b.y;
+    };
     for(const card of column.querySelectorAll('.ap-card')){
-      const box=card.getBoundingClientRect(),point=topo.createSVGPoint();point.x=box.left+box.width/2;point.y=box.top+box.height/2;const center=point.matrixTransform(transform.inverse()),y=center.y;
-      if(y<63||y>463)continue;
-      const route=document.createElementNS(ns,'path');route.setAttribute('d','M327,380 C350,380 350,'+y+' 375,'+y+' M499,'+y+' C524,'+y+' 524,150 547,150');route.setAttribute('class','ap-structure');route.style.opacity=card.classList.contains('ap-enabled')?'0.55':'0.25';routes.append(route);
+      const box=card.getBoundingClientRect();
+      const start=Math.max(viewport.top,box.top),end=Math.min(viewport.bottom,box.bottom);
+      // A pair of links follows each visible card even when its center is clipped.
+      if(end-start<1 || !box.width)continue;
+      const y=(start+end)/2;
+      const left=origin(box.left,y),right=origin(box.right,y);
+      // If only the rounded end remains in view, connect at the curve, not its empty bounding corner.
+      if(start>box.top || end<box.bottom){
+        const style=getComputedStyle(card);
+        const radius=Math.min(parseFloat(style.borderTopLeftRadius)||0,box.width/(2*matrix.a),box.height/(2*matrix.d));
+        const depth=Math.abs(origin(box.left,start).y-left.y);
+        if(depth<radius){
+          const shape=/^superellipse\(([\d.]+)\)$/.exec(style.getPropertyValue('corner-top-left-shape'));
+          const power=shape?2**Number(shape[1]):2;
+          const inset=radius*(1-(1-(1-depth/radius)**power)**(1/power));
+          left.x+=inset;
+          right.x-=inset;
+        }
+      }
+      const route=document.createElementNS(ns,'path');
+      route.setAttribute('d',curve(gate,left)+' '+curve(right,judge));
+      route.setAttribute('class',card.classList.contains('ap-enabled')?'ap-structure':'ap-structure ap-off');
+      paths.append(route);
     }
+    routes.replaceChildren(paths);
   }
-  column.addEventListener('scroll',drawRoutes);window.addEventListener('resize',drawRoutes);
+  column.addEventListener('scroll',drawRoutes,{passive:true});
+  window.addEventListener('resize',drawRoutes);
+  if(typeof ResizeObserver!=='undefined'){
+    const resize=new ResizeObserver(drawRoutes);
+    resize.observe(topo);
+    resize.observe(column);
+  }
   const title=topo.closest('.panel')?.querySelector('.panel-head h2');if(title)title.textContent='实时架构拓扑 · 后台节点可管理';
   const flow=topo.closest('.panel')?.querySelector('.flow');if(flow)flow.textContent='审查和协作只派给这里开启并通过测试的节点。没有默认名单。';
   function element(tag,text,parent){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(parent)parent.append(n);return n;}

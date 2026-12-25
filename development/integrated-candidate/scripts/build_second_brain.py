@@ -196,7 +196,7 @@ STATIC_NODES = [{'path': '00_小八AgentOS.md',
   'body': '- 活动方案：小八 AgentOS {version}，插件化 Agent 池（审查与协作节点均由用户在 Agent 池配置，无默认固定名单），审查独立结论门槛 2。\n'
           '- 唯一跨 Agent '
           '入口：`~/.agents/skills/xiaoba-agentos/scripts/xiaoba`。Codex技能发现入口：`~/.codex/skills/xiaoba-agentos`。\n'
-          '- 运行源码：`/Users/suzhizhou/Documents/小八AgentOS`；不可变发布内容由 `.runtime/releases/index.json` 的当前指针指定，具体目录以 '
+          '- 运行源码：`/Users/suzhizhou/Documents/小八AgentOS 2.0`；不可变发布内容由 `.runtime/releases/index.json` 的当前指针指定，具体目录以 '
           '`verify-release` 返回的 release_dir 为准，本笔记不写死版本号。\n'
           '- 当前 Obsidian Vault：`/Users/suzhizhou/Documents/私人助理/第二大脑`（目录名不含版本号，不随版本变化，正文协议为{version}）。\n'
           '- Worker、发布哈希和最新真实探针以status/doctor/session-start现场结果为准。健康有时效，旧completed不代表现在可用。\n'

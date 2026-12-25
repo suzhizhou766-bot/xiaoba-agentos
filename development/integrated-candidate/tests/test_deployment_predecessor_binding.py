@@ -5,7 +5,7 @@
 `agentos_source_manifest_sha256`；每个已执行步骤的哈希必须等于
 `.runtime/release-steps.json` 里记录的哈希。
 
-历史 v1.6.30 → v1.6.31 走冻结声明；此版 v1.6.34 → v1.6.35 读活动候选声明。
+历史 v1.6.30 → v1.6.31 走冻结声明；此版 v2.0.2 → v2.0.3 读活动候选声明。
 两条线都以独立发布摘要为前驱，不从被测声明推导期望值。
 步骤哈希 2026-11-02 抄自 `.runtime/release-steps.json`。RECORDED_STEPS 四步逐字节不变，篡改拒绝断言不变。
 测试现场全部建在临时目录里，不读写线上。
@@ -37,7 +37,45 @@ FROZEN_LINEAGE = ('v1.6.30', HISTORICAL_V1630_SOURCE_MANIFEST_SHA256, 'v1.6.31')
 LIVE_V1632_SOURCE_MANIFEST_SHA256 = '677a7b43df6f586a6421e04db76bbec5f195a49f656876fe378be8017c9baa3a'
 LIVE_V1633_SOURCE_MANIFEST_SHA256 = '0aaed7fcae86e6709eabdbd1edda364dcad690371af05650738230b7793b1a05'
 LIVE_V1634_SOURCE_MANIFEST_SHA256 = 'a40157155d491ea661d11bbe3bf2739da8aef01ab89e8433559d6cc0048da74e'
-CANDIDATE_LINEAGE = ('v1.6.34', LIVE_V1634_SOURCE_MANIFEST_SHA256, 'v1.6.35')
+LIVE_V1635_SOURCE_MANIFEST_SHA256 = '3e5bcb83af1f4bb169446bb4484d39004cc1f6fcbcc6fa045288df1233244cb3'
+LIVE_V1636_SOURCE_MANIFEST_SHA256 = '8bb05fe62805c3226d345904debaefea4f714f9044def3716a5affb75e32123c'
+LIVE_V1637_SOURCE_MANIFEST_SHA256 = '0ed1d1bd85304c94348fa491771c7e23fe92aff78a78537f992117d69a1812f9'
+LIVE_V1638_SOURCE_MANIFEST_SHA256 = '0adb6231ac869c336782c1f93bbd3983bdcd2e4916922c4cca26cb7c723847ac'
+LIVE_V1639_SOURCE_MANIFEST_SHA256 = 'a2271f421960b6e1ead638afd9ea498b7cfd6b157a2b9366190d01c72dd3ad58'
+LIVE_V1640_SOURCE_MANIFEST_SHA256 = '9acd68b3974f51ae8d7fd82d06c634af821b8d3e0f6af51112c686979041e4a1'
+LIVE_V1641_SOURCE_MANIFEST_SHA256 = '6cfb4502adb3836e688ae375d4035325a79cdb78339ac9b1adac3e1f17ff1c85'
+LIVE_V1642_SOURCE_MANIFEST_SHA256 = '5e1a43a7caf4beec93f5dfd0e8111215be4f842a4e48144bc55917c9155b75c6'
+LIVE_V1643_SOURCE_MANIFEST_SHA256 = '3a1ee3b8c9de44f16bd93a1684eaafe529185666e8ab36d3f23350d835a4f1b3'
+LIVE_V200_SOURCE_MANIFEST_SHA256 = 'd5fb36b1eee04b9728d9770fa64dd962e35cc691512f9a8bc9569b7e3b297418'
+LIVE_V201_SOURCE_MANIFEST_SHA256 = '67e43372e349237a64291141633ee8b9027c348684b7099f8a42f41048ebe049'
+LIVE_V202_SOURCE_MANIFEST_SHA256 = '79c11ca431c32a7a03999cfe17aa82fe1dba2c610764c354892199c648505d56'
+def candidate_lineage():
+    import os
+    import tomllib
+    version = 'v' + tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
+    if version == 'v1.6.42':
+        return ('v1.6.41', LIVE_V1641_SOURCE_MANIFEST_SHA256, 'v1.6.42')
+    if version == 'v1.6.43':
+        return ('v1.6.42', LIVE_V1642_SOURCE_MANIFEST_SHA256, 'v1.6.43')
+    if version == 'v2.0.0':
+        return ('v1.6.43', LIVE_V1643_SOURCE_MANIFEST_SHA256, 'v2.0.0')
+    if version == 'v2.0.1':
+        return ('v2.0.0', LIVE_V200_SOURCE_MANIFEST_SHA256, 'v2.0.1')
+    if version == 'v2.0.2':
+        return ('v2.0.1', LIVE_V201_SOURCE_MANIFEST_SHA256, 'v2.0.2')
+    if version == 'v2.0.3':
+        return ('v2.0.2', LIVE_V202_SOURCE_MANIFEST_SHA256, 'v2.0.3')
+    from ui_predecessor import previous_listing
+    predecessor, _ = previous_listing()
+    previous = Path(os.environ['XIAOBA_TEST_PREDECESSOR']).resolve(strict=True)
+    digest = switch.digest((previous / 'SOURCE_MANIFEST.json').read_bytes())
+    records = json.loads((ROOT / 'docs/HISTORY_VERSIONS.json').read_bytes())['records']
+    if [r['version'] for r in records[-2:]] != ['v' + predecessor, version]:
+        raise ValueError('wrong predecessor release')
+    return 'v' + predecessor, digest, version
+
+
+CANDIDATE_LINEAGE = candidate_lineage()
 
 
 class DeploymentPredecessorBindingTest(unittest.TestCase):
@@ -114,9 +152,9 @@ class DeploymentPredecessorBindingTest(unittest.TestCase):
     def test_repository_declaration_binds_the_live_release_and_keeps_executed_steps(self):
         self.assert_binds_lineage(self.declaration(), CANDIDATE_LINEAGE)
 
-    def test_v1635_cannot_reuse_older_declaration_or_skip_any_predecessor(self):
+    def test_candidate_cannot_reuse_older_declaration_or_skip_any_predecessor(self):
         old, new = self.scene(self.declaration(), CANDIDATE_LINEAGE)
-        for stale in (LIVE_V1633_SOURCE_MANIFEST_SHA256, LIVE_V1632_SOURCE_MANIFEST_SHA256, LIVE_V1631_SOURCE_MANIFEST_SHA256, HISTORICAL_V1630_SOURCE_MANIFEST_SHA256, STALE_V1629_SOURCE_MANIFEST_SHA256,
+        for stale in (LIVE_V1640_SOURCE_MANIFEST_SHA256, LIVE_V1639_SOURCE_MANIFEST_SHA256, LIVE_V1638_SOURCE_MANIFEST_SHA256, LIVE_V1637_SOURCE_MANIFEST_SHA256, LIVE_V1636_SOURCE_MANIFEST_SHA256, LIVE_V1635_SOURCE_MANIFEST_SHA256, LIVE_V1634_SOURCE_MANIFEST_SHA256, LIVE_V1633_SOURCE_MANIFEST_SHA256, LIVE_V1632_SOURCE_MANIFEST_SHA256, LIVE_V1631_SOURCE_MANIFEST_SHA256, HISTORICAL_V1630_SOURCE_MANIFEST_SHA256, STALE_V1629_SOURCE_MANIFEST_SHA256,
                       STALE_V1628_SOURCE_MANIFEST_SHA256, STALE_V1626_SOURCE_MANIFEST_SHA256):
             with self.subTest(stale=stale):
                 declaration = self.frozen_declaration()
@@ -157,7 +195,7 @@ class DeploymentPredecessorBindingTest(unittest.TestCase):
 
     def test_this_release_adds_no_step(self):
         self.assertEqual(sorted(RECORDED_STEPS), sorted(step['id'] for step in self.declaration()['steps']),
-                         'v1.6.35 不新增编号步骤：声明里的步骤必须正好是线上已执行的那四个')
+                         'v2.0.3 不新增编号步骤：声明里的步骤必须正好是线上已执行的那四个')
 
 
 if __name__ == '__main__':

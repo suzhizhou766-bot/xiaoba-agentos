@@ -11,6 +11,8 @@ import math
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from .fingerprints import strict_json as _canonical, strict_json_digest as digest
+
 
 TRUST_BOUNDARY = "same_machine_business_boundary"
 _CHECKS = {"real_task_acceptance", "sandbox"}
@@ -31,14 +33,6 @@ _REVOKED_KEYS = {
     "version", "policy_version", "basis_id", "basis_sha256", "candidate_sha256", "initial_review_id",
     "reason", "revoked_at", "trust_boundary",
 }
-
-
-def _canonical(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
 
 
 def _text(value: Any, name: str, limit: int = 4096) -> str:
@@ -103,10 +97,17 @@ def _workspace(value: Any) -> Path:
 
 
 def _reviewed_candidate(conn, candidate: Dict[str, Any]):
-    row = conn.execute(
-        "SELECT * FROM memory_reviews WHERE task_id=? AND stage='delivery' ORDER BY created_at DESC,rowid DESC LIMIT 1",
-        (str(candidate["task_id"]),),
-    ).fetchone()
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    if snap is not None:
+        row = snap.latest_review(str(candidate["task_id"]), "delivery")
+    else:
+        fetched = conn.execute(
+            "SELECT * FROM memory_reviews WHERE task_id=? AND stage='delivery' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (str(candidate["task_id"]),),
+        ).fetchone()
+        row = dict(fetched) if fetched else None
     if not row or row["decision"] != "approve" or row["candidate_sha256"] != candidate["evidence_sha256"]:
         raise ValueError("validation basis requires the current approved initial review")
     body = candidate_evidence_bytes(candidate)
@@ -129,11 +130,21 @@ def candidate_evidence_bytes(candidate: Dict[str, Any]) -> bytes:
 
 
 def _events(conn, candidate_id: str):
-    rows = conn.execute(
-        "SELECT sequence,event_id,event_type,payload_json,created_at FROM events WHERE task_id=? AND event_type IN "
-        "('memory.validation_basis_proposed','memory.validation_basis_confirmed','memory.validation_basis_revoked') ORDER BY sequence",
-        (candidate_id,),
+    from .read_snapshot import get_snapshot
+
+    basis_types = (
+        "memory.validation_basis_proposed",
+        "memory.validation_basis_confirmed",
+        "memory.validation_basis_revoked",
     )
+    snap = get_snapshot(conn)
+    rows = snap.get_task_events(candidate_id, basis_types) if snap is not None else None
+    if rows is None:
+        rows = conn.execute(
+            "SELECT sequence,event_id,event_type,payload_json,created_at FROM events WHERE task_id=? AND event_type IN "
+            "('memory.validation_basis_proposed','memory.validation_basis_confirmed','memory.validation_basis_revoked') ORDER BY sequence",
+            (candidate_id,),
+        )
     result = []
     for row in rows:
         try:
@@ -142,14 +153,25 @@ def _events(conn, candidate_id: str):
             raise ValueError("validation basis event is not valid JSON") from exc
         if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 1:
             raise ValueError("unsupported or malformed validation basis event version")
-        expected = {
-            "memory.validation_basis_proposed": _HISTORICAL_BASIS_KEYS if payload.get("task_origin") == "historical_direct" else _BASIS_KEYS,
-            "memory.validation_basis_confirmed": _CONFIRMED_KEYS,
-            "memory.validation_basis_revoked": _REVOKED_KEYS,
-        }[row["event_type"]]
-        if set(payload) != expected:
+        if row["event_type"] == "memory.validation_basis_proposed":
+            allowed = (_HISTORICAL_BASIS_KEYS, _BASIS_KEYS) if payload.get("task_origin") == "historical_direct" else (_BASIS_KEYS,)
+        elif row["event_type"] == "memory.validation_basis_confirmed":
+            allowed = (_CONFIRMED_KEYS,)
+        elif row["event_type"] == "memory.validation_basis_revoked":
+            allowed = (_REVOKED_KEYS,)
+        else:
+            raise ValueError(f"unknown validation basis event type: {row['event_type']}")
+        if set(payload) not in allowed:
             raise ValueError("malformed validation basis event fields")
-        result.append({**dict(row), "payload": payload})
+        entry = {
+            "sequence": row["sequence"],
+            "event_id": row.get("event_id") if isinstance(row, dict) else row["event_id"],
+            "event_type": row["event_type"],
+            "payload_json": row["payload_json"],
+            "created_at": row.get("created_at") if isinstance(row, dict) else row["created_at"],
+            "payload": payload,
+        }
+        result.append(entry)
     return result
 
 
@@ -333,7 +355,8 @@ def _basis_uuid(identity: Any) -> str:
 
 def _proposal_payload(conn, candidate: Dict[str, Any], application: Dict[str, Any], delivery: Dict[str, Any],
                       delivery_event_id: str, accepted_at: float, *,
-                      before_sequence: Optional[int] = None) -> Dict[str, Any]:
+                      before_sequence: Optional[int] = None,
+                      include_history_pack: bool = True) -> Dict[str, Any]:
     review, _ = _reviewed_candidate(conn, candidate)
     if application.get("formal_reuse"):
         raise ValueError("formal reuse is not a new-candidate validation basis")
@@ -398,6 +421,8 @@ def _proposal_payload(conn, candidate: Dict[str, Any], application: Dict[str, An
         "evidence_items": evidence_items,
         "trust_boundary": TRUST_BOUNDARY,
     }
+    if task_origin == "historical_direct" and include_history_pack:
+        basis["history_pack"] = _history_pack(application.get("history_pack"))
     basis["basis_sha256"] = digest({key: value for key, value in basis.items() if key != "basis_sha256"})
     return basis
 
@@ -738,8 +763,9 @@ def _validate_proposal(conn, candidate, history, proposal, *, allow_superseded=F
     application = _source_application(conn, str(candidate["task_id"]), basis.get("application_id", ""))
     if application:
         delivery, accepted_at = _source_delivery(conn, basis.get("delivery_event_id", ""))
+        include_history_pack = "history_pack" in basis
         rebuilt = _proposal_payload(conn, candidate, application, delivery, basis["delivery_event_id"], accepted_at,
-                                    before_sequence=proposal["sequence"])
+                                    before_sequence=proposal["sequence"], include_history_pack=include_history_pack)
         # The nonce is assigned when proposed, but every evidence-bearing field is reproducible.
         rebuilt["basis_id"] = basis.get("basis_id")
         rebuilt["basis_sha256"] = digest({key: value for key, value in rebuilt.items() if key != "basis_sha256"})

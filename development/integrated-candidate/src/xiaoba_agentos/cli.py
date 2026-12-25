@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
-import plistlib
 import shutil
 import signal
 import sqlite3
@@ -14,40 +14,103 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from xml.parsers import expat
-from xml.sax.saxutils import escape
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from . import install_safety
-from . import retained as retained_objects
 from .config import AgentConfig, AppConfig, ConfigError
-from .bridge import UnixBridge, dispatch, _submission_result
-from .health import doctor, execution_blockers
-from .knowledge import KnowledgeCatalog
-from .memory import (
-    MemoryBridge,
-    MemoryRecoveryError,
-    _release_reserved_name,
-    _reserve_private_name,
-)
-from .orchestrator import Orchestrator
-from .review_flow import (
-    PublicationUncertain,
-    candidate_sha256 as _candidate_sha256,
-    execute_review,
-    publish_approved_candidate as _publish_approved_candidate,
-    quarantine_pending_reuses as _quarantine_pending_reuses,
-    reconcile_failed_reuses as _reconcile_failed_reuses,
-    reconcile_validated_reuses as _reconcile_validated_reuses,
-    reconciliation_payload as _reconciliation_payload,
-)
 from .routing import AGENTOS_MULTI, DIRECT, REVIEW, ASK_USER, decide_route, adjudicated_label
-from .recovery import start_session_health
 from .release import is_prose_doc_path
-from .skills import SkillRegistry, SkillRegistryError
 from .task_context import freeze_context, freeze_materials, read_context_file, validate_task_input
-from .store import EventStore, MEMORY_TERMINAL_STATES, terminal_reregistration_error
-from .store_events import DatabaseInitializationError
+
+if TYPE_CHECKING:
+    import plistlib
+    from xml.parsers import expat
+    from xml.sax.saxutils import escape
+    from . import install_safety
+    from . import retained as retained_objects
+    from .bridge import UnixBridge, dispatch, _submission_result
+    from .health import doctor, execution_blockers
+    from .knowledge import KnowledgeCatalog
+    from .memory import (
+        MemoryBridge,
+        MemoryRecoveryError,
+        _release_reserved_name,
+        _reserve_private_name,
+    )
+    from .orchestrator import Orchestrator
+    from .review_flow import (
+        PublicationUncertain,
+        candidate_sha256 as _candidate_sha256,
+        execute_review,
+        publish_approved_candidate as _publish_approved_candidate,
+        quarantine_pending_reuses as _quarantine_pending_reuses,
+        reconcile_failed_reuses as _reconcile_failed_reuses,
+        reconcile_validated_reuses as _reconcile_validated_reuses,
+        reconciliation_payload as _reconciliation_payload,
+    )
+    from .recovery import start_session_health
+    from .skills import SkillRegistry, SkillRegistryError
+    from .store import EventStore, MEMORY_TERMINAL_STATES, terminal_reregistration_error
+    from .store_events import DatabaseInitializationError
+
+_LAZY_MODULES = {
+    "plistlib": "plistlib",
+    "expat": "xml.parsers.expat",
+    "install_safety": ".install_safety",
+    "retained_objects": ".retained",
+}
+
+_LAZY_ATTRS = {
+    "escape": ("xml.sax.saxutils", "escape"),
+    "UnixBridge": (".bridge", "UnixBridge"),
+    "dispatch": (".bridge", "dispatch"),
+    "_submission_result": (".bridge", "_submission_result"),
+    "doctor": (".health", "doctor"),
+    "execution_blockers": (".health", "execution_blockers"),
+    "KnowledgeCatalog": (".knowledge", "KnowledgeCatalog"),
+    "MemoryBridge": (".memory", "MemoryBridge"),
+    "MemoryRecoveryError": (".memory", "MemoryRecoveryError"),
+    "_release_reserved_name": (".memory", "_release_reserved_name"),
+    "_reserve_private_name": (".memory", "_reserve_private_name"),
+    "Orchestrator": (".orchestrator", "Orchestrator"),
+    "PublicationUncertain": (".review_flow", "PublicationUncertain"),
+    "_candidate_sha256": (".review_flow", "candidate_sha256"),
+    "execute_review": (".review_flow", "execute_review"),
+    "_publish_approved_candidate": (".review_flow", "publish_approved_candidate"),
+    "_quarantine_pending_reuses": (".review_flow", "quarantine_pending_reuses"),
+    "_reconcile_failed_reuses": (".review_flow", "reconcile_failed_reuses"),
+    "_reconcile_validated_reuses": (".review_flow", "reconcile_validated_reuses"),
+    "_reconciliation_payload": (".review_flow", "reconciliation_payload"),
+    "start_session_health": (".recovery", "start_session_health"),
+    "SkillRegistry": (".skills", "SkillRegistry"),
+    "SkillRegistryError": (".skills", "SkillRegistryError"),
+    "EventStore": (".store", "EventStore"),
+    "MEMORY_TERMINAL_STATES": (".store", "MEMORY_TERMINAL_STATES"),
+    "terminal_reregistration_error": (".store", "terminal_reregistration_error"),
+    "DatabaseInitializationError": (".store_events", "DatabaseInitializationError"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    mod_spec = _LAZY_MODULES.get(name)
+    if mod_spec is not None:
+        loaded = importlib.import_module(mod_spec, __package__)
+        globals()[name] = loaded
+        return loaded
+    attr_spec = _LAZY_ATTRS.get(name)
+    if attr_spec is not None:
+        mod_name, attr_name = attr_spec
+        loaded_mod = importlib.import_module(mod_name, __package__)
+        val = getattr(loaded_mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(_LAZY_MODULES) | set(_LAZY_ATTRS))
+
+
+_self = sys.modules[__name__]
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
@@ -134,7 +197,7 @@ def _place_evidence_bytes(path: Path, content: bytes, mode: int) -> None:
     taken"), so the captured copy is put back and the occupied location is named
     in the error instead of being silently overwritten.
     """
-    staged = _reserve_private_name(path, "restore")
+    staged = _self._reserve_private_name(path, "restore")
     try:
         staged.write_bytes(content)
         os.chmod(staged, mode)
@@ -187,7 +250,7 @@ def _retain_evidence_object(
 
     Returns the sentence the caller reports to the user.
     """
-    record_error = retained_objects.record_retained(
+    record_error = _self.retained_objects.record_retained(
         config,
         retained_path=claim,
         original_path=path,
@@ -265,13 +328,13 @@ def _restore_evidence(
             )
         raise EvidenceRestoreError(f"{path} is not this command's output; leaving it in place")
     try:
-        claim = _reserve_private_name(path, "rollback")
+        claim = _self._reserve_private_name(path, "rollback")
     except OSError as exc:
         raise EvidenceRestoreError(f"cannot restore {path}: {exc}") from exc
     try:
         os.replace(path, claim)
     except OSError as exc:
-        _release_reserved_name(claim)
+        _self._release_reserved_name(claim)
         raise EvidenceRestoreError(f"cannot restore {path}: {exc}") from exc
     try:
         claimed = claim.read_bytes()
@@ -378,7 +441,7 @@ def _restore_evidence(
 
 def _load(path: str, initialize: bool = True) -> tuple:
     config = AppConfig.load(Path(path))
-    store = EventStore(config.database_path)
+    store = _self.EventStore(config.database_path)
     if initialize:
         store.initialize(allow_migration=False)
     try:
@@ -487,8 +550,8 @@ def _submit_task(
         hits, context = [], ""
         skills = {"selected": [], "context": "", "context_sha256": hashlib.sha256(b"").hexdigest()}
     else:
-        bridge_cls = memory_bridge_cls or MemoryBridge
-        registry_cls = skill_registry_cls or SkillRegistry
+        bridge_cls = memory_bridge_cls or _self.MemoryBridge
+        registry_cls = skill_registry_cls or _self.SkillRegistry
         memory = bridge_cls(config, store)
         assignment = memory.agent_contexts(prompt, enabled_names)
         hits = assignment["hits"]
@@ -537,6 +600,9 @@ def _submit_task(
                                   "minimum_successful_agents": len(workflow["agents"])}
         hits = []
     snapshot["experience_policy"] = {"version": 1, "kind": kind, "problem_key": problem_key}
+    if kind == "audit" and prompt.startswith("你是小八 AgentOS 的独立审查者之一，只读审查技能 ") and not release_acceptance and experience_trial is None:
+        from .skill_review_gate import build_skill_review_contract
+        snapshot["skill_review_contract"] = build_skill_review_contract(prompt)
     if kind in {"method", "rule"} and needs_review:
         snapshot["value_receipt_contract"] = {"version": 2, "review_type": "new_experience"}
     snapshot.update(suggest_trials(store, problem_key, prompt) if kind != "audit" else {
@@ -708,10 +774,10 @@ def _launchagent_text(config: AppConfig) -> str:
     }
     rendered = template.read_text(encoding="utf-8")
     for key, value in values.items():
-        rendered = rendered.replace(f"@@{key}@@", escape(str(value)))
+        rendered = rendered.replace(f"@@{key}@@", _self.escape(str(value)))
     try:
-        parsed = plistlib.loads(rendered.encode("utf-8"))
-    except (ValueError, OSError, expat.ExpatError) as exc:
+        parsed = _self.plistlib.loads(rendered.encode("utf-8"))
+    except (ValueError, OSError, _self.expat.ExpatError) as exc:
         raise ValueError("LaunchAgent 模板不是有效的 plist") from exc
     if not isinstance(parsed, dict) or parsed.get("Label") != "com.xiaoba.agentos":
         raise ValueError("LaunchAgent 模板的服务标识不正确")
@@ -900,7 +966,7 @@ def _launchctl(command: str, *arguments: str) -> subprocess.CompletedProcess:
             capture_output=True, timeout=10, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise install_safety.ServiceStateError(f"无法完成 launchctl {command}（{type(exc).__name__}）") from exc
+        raise _self.install_safety.ServiceStateError(f"无法完成 launchctl {command}（{type(exc).__name__}）") from exc
 
 
 def _launchctl_print(domain: str, label: str) -> subprocess.CompletedProcess:
@@ -908,6 +974,7 @@ def _launchctl_print(domain: str, label: str) -> subprocess.CompletedProcess:
 
 
 def _install_service_scene(config: AppConfig, destination: Path, domain: str, label: str) -> Tuple[bool, set[int]]:
+    install_safety = _self.install_safety
     current = _launchctl_print(domain, label)
     loaded = install_safety.launchd_loaded(current)
     runner = install_safety.verify_launchd_job(current, destination, _runner_executable()) if loaded else None
@@ -919,17 +986,18 @@ def _install_service_scene(config: AppConfig, destination: Path, domain: str, la
 
 def _check_plist_binding(snapshot: install_safety.PlistSnapshot, config: AppConfig, label: str) -> None:
     try:
-        data = plistlib.loads(snapshot.data)
+        data = _self.plistlib.loads(snapshot.data)
         matched = (data["Label"] == label and data["ProgramArguments"] == [str(_runner_executable())]
                    and data["EnvironmentVariables"]["XIAOBA_CONFIG"] == str(config.path)
                    and data["EnvironmentVariables"]["XIAOBA_PROJECT_DIR"] == str(config.project_dir / "launchd/worker"))
-    except (KeyError, OSError, ValueError, TypeError, expat.ExpatError):
+    except (KeyError, OSError, ValueError, TypeError, _self.expat.ExpatError):
         matched = False
     if not matched:
-        raise install_safety.ServiceStateError("原服务 plist 与当前配置或 Runner 不符；请人工核对，不覆盖")
+        raise _self.install_safety.ServiceStateError("原服务 plist 与当前配置或 Runner 不符；请人工核对，不覆盖")
 
 
 def _wait_service_unloaded(config: AppConfig, domain: str, label: str, timeout_seconds: float = 10.0) -> bool:
+    install_safety = _self.install_safety
     deadline = time.monotonic() + timeout_seconds
     while True:
         if (not install_safety.launchd_loaded(_launchctl_print(domain, label))
@@ -941,12 +1009,14 @@ def _wait_service_unloaded(config: AppConfig, domain: str, label: str, timeout_s
 
 
 def _require_service_quiescent(config: AppConfig, domain: str, label: str) -> None:
+    install_safety = _self.install_safety
     if (install_safety.launchd_loaded(_launchctl_print(domain, label))
             or install_safety.bound_workers(config.path)):
         raise install_safety.ServiceStateError("当前服务或 Worker 未证实已停止；不替换任何状态")
 
 
 def _stop_install_service(config: AppConfig, destination: Path, domain: str, label: str) -> set[int]:
+    install_safety = _self.install_safety
     exists, pids = _install_service_scene(config, destination, domain, label)
     if exists:
         stopped = _launchctl("bootout", f"{domain}/{label}")
@@ -959,6 +1029,7 @@ def _stop_install_service(config: AppConfig, destination: Path, domain: str, lab
 
 def _wait_install_worker(config: AppConfig, destination: Path, domain: str, label: str,
                          started_after: float, previous_pids: set[int]) -> Tuple[Optional[dict], str]:
+    install_safety = _self.install_safety
     deadline = time.monotonic() + _INSTALL_START_TIMEOUT
     diagnostic = "Worker 尚未就绪"
     while True:
@@ -995,6 +1066,7 @@ def _rollback_service(
     previous_pids: set[int],
 ) -> Optional[str]:
     """Restore only this install's plist, and never claim a restart without readback."""
+    install_safety = _self.install_safety
     install_safety.require_plist(destination, installed)
     stopped_pids = _stop_install_service(config, destination, domain, label)
     _require_service_quiescent(config, domain, label)
@@ -1135,7 +1207,7 @@ def _database_needs_migration(store: EventStore) -> bool:
     status = store.schema_status()
     current, expected = status.get("current_version"), status.get("expected_version")
     if type(current) is not int or type(expected) is not int or current > expected:
-        raise DatabaseInitializationError("拒绝迁移：数据库结构版本较新或无法确认，请先核对部署版本")
+        raise _self.DatabaseInitializationError("拒绝迁移：数据库结构版本较新或无法确认，请先核对部署版本")
     return not (status.get("ok") and current == expected)
 
 
@@ -1186,6 +1258,7 @@ def _restart_existing_service(config: AppConfig, domain: str, label: str, destin
     """True means both bootstrap and fresh Worker readback passed, never just rc=0."""
     if not was_loaded:
         return None
+    install_safety = _self.install_safety
     try:
         prior = install_safety.plist_snapshot(destination)
         if prior is None:
@@ -1238,7 +1311,7 @@ def _service_ready(config: AppConfig, report: Dict[str, Any]) -> bool:
 
 
 def _install_service(config: AppConfig, store: EventStore, backup_database: bool = False) -> Dict[str, Any]:
-    preflight = doctor(config, store)
+    preflight = _self.doctor(config, store)
     from .pool_dispatch import _mock_agents
     if _mock_agents(config):
         primaries = preflight.get("primary_agents", preflight.get("enabled_agents", []))
@@ -1260,11 +1333,12 @@ def _install_service(config: AppConfig, store: EventStore, backup_database: bool
         detail = "；".join(problems) if problems else "安装前基础检查未通过"
         raise RuntimeError(f"安装前检查未通过：{detail}")
     _secure_directory(config.runtime_dir)
-    with install_safety.install_lock(config.runtime_dir):
+    with _self.install_safety.install_lock(config.runtime_dir):
         return _install_service_locked(config, store, backup_database)
 
 
 def _install_service_locked(config: AppConfig, store: EventStore, backup_database: bool) -> Dict[str, Any]:
+    install_safety = _self.install_safety
     domain = f"gui/{os.getuid()}"
     label = "com.xiaoba.agentos"
     destination = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
@@ -1317,7 +1391,7 @@ def _install_service_locked(config: AppConfig, store: EventStore, backup_databas
         raise RuntimeError(f"数据库准备失败：{exc}{restart_note}{notice_suffix}") from exc
     try:
         store.initialize(allow_migration=database_backup is not None)
-        migrated = doctor(config, store)
+        migrated = _self.doctor(config, store)
         if not _service_ready(config, migrated):
             stage = "迁移后" if database_backup else "初始化后（数据库无需迁移）"
             raise RuntimeError(f"{stage} doctor 未通过：{_doctor_failure_reason(migrated)}")
@@ -1465,7 +1539,7 @@ def main(argv: Optional[list] = None, *, review_packet=None) -> int:
                     # 任务回执同一视图里带上建议命中与执行者核对结论，只读、不写审批。
                     from .advice_ledger import read_dispositions
                     payload["advice_dispositions"] = read_dispositions(
-                        EventStore(config.database_path), task_id=args.task_id)
+                        _self.EventStore(config.database_path), task_id=args.task_id)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
                     payload["advice_dispositions"] = {"ok": False, "error": str(exc)}
                 _print(payload, True)
@@ -1490,7 +1564,7 @@ def main(argv: Optional[list] = None, *, review_packet=None) -> int:
         if args.command == "install-service":
             # Refuse before the installer builds a Runner, writes artifacts or stops a service.
             store.validate_initialization(allow_migration=args.backup_database)
-    except (ConfigError, DatabaseInitializationError) as exc:
+    except (ConfigError, _self.DatabaseInitializationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

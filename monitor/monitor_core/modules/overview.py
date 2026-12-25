@@ -8,6 +8,7 @@
 待审队列摘要来自裁决模块。
 """
 import collections
+import contextlib
 import datetime
 import json
 import math
@@ -147,6 +148,12 @@ class Monitor:
         self.log_size = None
         self.arrivals = collections.deque()  # (time, event_type, agent)
         self.lock = threading.Lock()
+        self._rq_lock = threading.Lock()
+        self._rq_inflight = None
+        self._rq_seq = 0
+        self._rq_latest_seq = 0
+        self._rq_latest_val = None
+        self._knowlp_cache = None  # ((dev, ino, size, mtime_ns), result)
 
     # ---------- 数据读取 ----------
     def connect(self):
@@ -174,11 +181,71 @@ class Monitor:
             out.setdefault(name, {"enabled": name in ("agy_review", "dsh_review")})
         return out
 
-    def snapshot(self):
-        with self.lock:
-            return self._snapshot()
+    def _coalesced_review_queue(self):
+        lock = getattr(self, "_rq_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._rq_lock = lock
+            self._rq_inflight = None
+            self._rq_seq = 0
+            self._rq_latest_seq = 0
+            self._rq_latest_val = None
+        with lock:
+            flight = self._rq_inflight
+            owner = flight is None
+            if owner:
+                self._rq_seq += 1
+                seq = self._rq_seq
+                flight = [threading.Event(), None, seq, None]
+                self._rq_inflight = flight
+        if owner:
+            try:
+                val = self.review_queue()
+            except BaseException as exc:
+                flight[3] = exc
+                raise
+            finally:
+                with lock:
+                    if flight[3] is None and flight[2] >= self._rq_latest_seq and "val" in locals():
+                        self._rq_latest_seq = flight[2]
+                        self._rq_latest_val = val
+                    flight[1] = self._rq_latest_val if flight[3] is None else None
+                    if self._rq_inflight is flight:
+                        self._rq_inflight = None
+                flight[0].set()
+        else:
+            flight[0].wait()
+            if flight[3] is not None:
+                raise flight[3]
+        return json.loads(json.dumps(flight[1], ensure_ascii=False)) if flight[1] is not None else self.review_queue()
 
-    def _snapshot(self):
+    def _cached_knowlp_telemetry(self, trajectory_path):
+        try:
+            p = Path(trajectory_path)
+            if not p.parent.is_symlink() and not p.is_symlink() and p.is_file():
+                st = p.stat()
+                sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                cached = getattr(self, "_knowlp_cache", None)
+                if cached is not None and cached[0] == sig:
+                    return json.loads(json.dumps(cached[1], ensure_ascii=False))
+                fresh = read_knowlp_telemetry(trajectory_path)
+                self._knowlp_cache = (sig, fresh)
+                return json.loads(json.dumps(fresh, ensure_ascii=False))
+        except OSError:
+            pass
+        self._knowlp_cache = None
+        return read_knowlp_telemetry(trajectory_path)
+
+    def snapshot(self):
+        if self.config_error:
+            with self.lock:
+                return self._snapshot()
+        # Keep HTTP socket waits outside self.lock while coalescing concurrent polls.
+        rq = self._coalesced_review_queue()
+        with self.lock:
+            return self._snapshot(rq=rq)
+
+    def _snapshot(self, rq=None):
         if self.config_error:
             unavailable = {"available": False, "items": [], "problems": [self.config_error]}
             return {"ts": now_iso(), "source": "live", "schema": SCHEMA_VERSION,
@@ -189,7 +256,10 @@ class Monitor:
                             **{key: dict(unavailable) for key in ("todayLedger", "weeklyScores", "b19")},
                             "permanentRanking": {**unavailable, "state": "error"},
                             "poolNodes": {"available": False, "nodes": [], "enabled": 0, "healthy": 0,
-                                          "problems": [self.config_error]}},
+                                          "problems": [self.config_error]},
+                            "knowlpTelemetry": {"available": False, "total": 0, "healthProbes": 0, "topHits": [],
+                                                "zeroHitQueries": [], "callers": [], "lastQueryAt": None,
+                                                "avgDrift": None, "problems": [self.config_error]}},
                     "nodeHealth": {"available": False, "source": "unavailable", "ready": None, "enabled": None}}
         t = time.time()
         nodes = {}
@@ -233,101 +303,109 @@ class Monitor:
         runs_by_agent = collections.Counter()
         running_by_agent = {}
         route_counts = collections.Counter()
+        knowlp_telemetry = self._cached_knowlp_telemetry(self.runtime / "knowlp" / "trajectory.jsonl")
         ops = {"available": False, "schema": OPS_SCHEMA_VERSION,
                "todayLedger": {"available": False, "items": [], "problems": ["数据库不可读"]},
                "weeklyScores": {"available": False, "week_start": None, "items": [], "problems": ["数据库不可读"]},
                "permanentRanking": {"available": False, "state": "error", "items": [], "problems": ["数据库不可读"]},
                "b19": {"available": False, "items": [], "problems": ["数据库不可读"]},
-               "poolNodes": {"available": False, "nodes": [], "healthy": 0, "enabled": 0, "problems": ["数据库不可读"]}}
+               "poolNodes": {"available": False, "nodes": [], "healthy": 0, "enabled": 0, "problems": ["数据库不可读"]},
+               "knowlpTelemetry": knowlp_telemetry}
         try:
-            con = self.connect()
-            tcols = self.columns(con, "tasks")
-            t_id, t_st = pick(tcols, "task_id", "id"), pick(tcols, "status")
-            t_cr = pick(tcols, "created_at", "submitted_at")
-            t_up = pick(tcols, "updated_at", "completed_at", "finished_at")
-            t_title = pick(tcols, "title", "summary", "task_text", "message", "prompt", "task")
-            if t_st:
-                for r in con.execute("SELECT %s s, COUNT(*) c FROM tasks GROUP BY %s" % (t_st, t_st)):
-                    tasks_by_status[r["s"]] = r["c"]
-            today = datetime.date.today().isoformat()
-            if t_cr:
-                day_start = datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp()
-                today_tasks = con.execute(
-                    "SELECT COUNT(*) FROM tasks WHERE (typeof(%s) IN ('real','integer') AND %s >= ?) OR %s LIKE ?" % (t_cr, t_cr, t_cr),
-                    (day_start, today + "%")).fetchone()[0]
-            if t_id and t_st:
-                order = t_up or t_cr or "rowid"
-                sel = ", ".join(c for c in {t_id, t_st, t_cr, t_up, t_title} if c)
-                for r in con.execute("SELECT %s FROM tasks ORDER BY %s DESC LIMIT 20" % (sel, order)):
-                    d = dict(r)
-                    recent_tasks.append({"id": str(d.get(t_id))[:8], "status": d.get(t_st), "title": short(d.get(t_title)) if t_title else "",
-                                         "at": ts_text(d.get(t_up) or d.get(t_cr))})
-            running_tasks = [x for x in recent_tasks if x["status"] not in ("completed", "failed", "cancelled", "retired")]
-
-            rcols = self.columns(con, "agent_runs")
-            r_ag, r_st = pick(rcols, "agent_name", "agent"), pick(rcols, "status")
-            r_end, r_task = pick(rcols, "finished_at", "ended_at", "completed_at"), pick(rcols, "task_id")
-            r_start = pick(rcols, "started_at", "created_at")
-            if r_ag:
-                for r in con.execute("SELECT %s a, COUNT(*) c FROM agent_runs GROUP BY %s" % (r_ag, r_ag)):
-                    runs_by_agent[r["a"]] = r["c"]
-                where = []
-                if r_end:
-                    where.append("%s IS NULL" % r_end)
-                if r_st:
-                    where.append(("%s NOT IN ('completed','failed','cancelled','error','timeout','permanent_error','transient_error')" if r_end else "%s IN ('running','started')") % r_st)
-                if where:
-                    q = "SELECT %s a%s%s FROM agent_runs WHERE %s ORDER BY rowid DESC LIMIT 10" % (
-                        r_ag, (", %s t" % r_task) if r_task else "", (", %s s" % r_start) if r_start else "", " AND ".join(where))
-                    live_ids = set(x["id"] for x in running_tasks)
-                    for r in con.execute(q):
+            with contextlib.closing(self.connect()) as con:
+                tcols = self.columns(con, "tasks")
+                t_id, t_st = pick(tcols, "task_id", "id"), pick(tcols, "status")
+                t_cr = pick(tcols, "created_at", "submitted_at")
+                t_up = pick(tcols, "updated_at", "completed_at", "finished_at")
+                t_title = pick(tcols, "title", "summary", "task_text", "message", "prompt", "task")
+                if t_st:
+                    for r in con.execute("SELECT %s s, COUNT(*) c FROM tasks GROUP BY %s" % (t_st, t_st)):
+                        tasks_by_status[r["s"]] = r["c"]
+                today = datetime.date.today().isoformat()
+                if t_cr:
+                    day_start = datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp()
+                    today_tasks = con.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE (typeof(%s) IN ('real','integer') AND %s >= ?) OR %s LIKE ?" % (t_cr, t_cr, t_cr),
+                        (day_start, today + "%")).fetchone()[0]
+                if t_id and t_st:
+                    order = t_up or t_cr or "rowid"
+                    sel = ", ".join(c for c in {t_id, t_st, t_cr, t_up, t_title} if c)
+                    for r in con.execute("SELECT %s FROM tasks ORDER BY %s DESC LIMIT 20" % (sel, order)):
                         d = dict(r)
-                        tid = str(d.get("t") or "")[:8]
-                        if r_task and tid not in live_ids:
-                            continue  # 任务已结束的残留记录不算在跑
-                        running_by_agent.setdefault(d["a"], {"task": tid, "since": ts_text(d.get("s"))})
+                        recent_tasks.append({"id": str(d.get(t_id))[:8], "status": d.get(t_st), "title": short(d.get(t_title)) if t_title else "",
+                                             "at": ts_text(d.get(t_up) or d.get(t_cr))})
+                running_tasks = [x for x in recent_tasks if x["status"] not in ("completed", "failed", "cancelled", "retired")]
 
-            hcols = self.columns(con, "agent_health")
-            h_ag = pick(hcols, "agent_name", "agent")
-            h_st = pick(hcols, "status", "state")
-            h_pr, h_mo = pick(hcols, "provider"), pick(hcols, "model")
-            h_at = pick(hcols, "checked_at", "updated_at", "probed_at", "created_at")
-            h_er = pick(hcols, "error", "last_error", "reason")
-            if h_ag:
-                for r in con.execute("SELECT * FROM agent_health"):
-                    d = dict(r)
-                    health[d.get(h_ag)] = {"status": d.get(h_st), "provider": d.get(h_pr), "model": d.get(h_mo),
-                                           "at": ts_text(d.get(h_at)), "error": short(d.get(h_er), 80) if h_er and d.get(h_er) else None}
+                rcols = self.columns(con, "agent_runs")
+                r_ag, r_st = pick(rcols, "agent_name", "agent"), pick(rcols, "status")
+                r_end, r_task = pick(rcols, "finished_at", "ended_at", "completed_at"), pick(rcols, "task_id")
+                r_start = pick(rcols, "started_at", "created_at")
+                if r_ag:
+                    for r in con.execute("SELECT %s a, COUNT(*) c FROM agent_runs GROUP BY %s" % (r_ag, r_ag)):
+                        runs_by_agent[r["a"]] = r["c"]
+                    where = []
+                    if r_end:
+                        where.append("%s IS NULL" % r_end)
+                    if r_st:
+                        where.append(("%s NOT IN ('completed','failed','cancelled','error','timeout','permanent_error','transient_error')" if r_end else "%s IN ('running','started')") % r_st)
+                    if where:
+                        q = "SELECT %s a%s%s FROM agent_runs WHERE %s ORDER BY rowid DESC LIMIT 10" % (
+                            r_ag, (", %s t" % r_task) if r_task else "", (", %s s" % r_start) if r_start else "", " AND ".join(where))
+                        live_ids = set(x["id"] for x in running_tasks)
+                        for r in con.execute(q):
+                            d = dict(r)
+                            tid = str(d.get("t") or "")[:8]
+                            if r_task and tid not in live_ids:
+                                continue  # 任务已结束的残留记录不算在跑
+                            running_by_agent.setdefault(d["a"], {"task": tid, "since": ts_text(d.get("s"))})
 
-            mcols = self.columns(con, "memory_candidates")
-            m_st = pick(mcols, "status", "stage")
-            if m_st:
-                pending_review = con.execute(
-                    "SELECT COUNT(*) FROM memory_candidates WHERE %s LIKE 'pending%%'" % m_st).fetchone()[0]
+                hcols = self.columns(con, "agent_health")
+                h_ag = pick(hcols, "agent_name", "agent")
+                h_st = pick(hcols, "status", "state")
+                h_pr, h_mo = pick(hcols, "provider"), pick(hcols, "model")
+                h_at = pick(hcols, "checked_at", "updated_at", "probed_at", "created_at")
+                h_er = pick(hcols, "error", "last_error", "reason")
+                if h_ag:
+                    for r in con.execute("SELECT * FROM agent_health"):
+                        d = dict(r)
+                        health[d.get(h_ag)] = {"status": d.get(h_st), "provider": d.get(h_pr), "model": d.get(h_mo),
+                                               "at": ts_text(d.get(h_at)), "error": short(d.get(h_er), 80) if h_er and d.get(h_er) else None}
 
-            dcols = self.columns(con, "route_decisions")
-            d_rt = pick(dcols, "route", "decision")
-            if d_rt:
-                for r in con.execute("SELECT %s r, COUNT(*) c FROM route_decisions GROUP BY %s" % (d_rt, d_rt)):
-                    route_counts[r["r"]] = r["c"]
+                mcols = self.columns(con, "memory_candidates")
+                m_st = pick(mcols, "status", "stage")
+                if m_st:
+                    pending_review = con.execute(
+                        "SELECT COUNT(*) FROM memory_candidates WHERE %s LIKE 'pending%%'" % m_st).fetchone()[0]
 
-            events_total = con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            max_seq = con.execute("SELECT MAX(sequence) FROM events").fetchone()[0] or 0
-            if self.last_seq is not None and max_seq > self.last_seq:
-                for r in con.execute("SELECT sequence, event_type, payload_json FROM events WHERE sequence > ? ORDER BY sequence LIMIT 500", (self.last_seq,)):
-                    new_events.append((r["event_type"], self.payload_agent(r["payload_json"])))
-            self.last_seq = max_seq
-            for r in con.execute("SELECT sequence, task_id, event_type, payload_json, created_at FROM events ORDER BY sequence DESC LIMIT 60"):
-                events_out.append(self.format_event(r))
-            # 卡 07 补充投影：复用同一只读连接，绝不写库、不派活、不调模型。
-            # 每个投影自带 available 标志与 problems，API 不可用与数量 0 明确区分。
-            ops = {"available": True, "schema": OPS_SCHEMA_VERSION,
-                   "todayLedger": today_ledger(con),
-                   "weeklyScores": weekly_agent_model_scores(con),
-                   "permanentRanking": permanent_total_ranking(con),
-                   "b19": b19_consecutive_failures(con),
-                   "poolNodes": dynamic_pool_nodes(con, self.pool_readiness)}
-            con.close()
+                dcols = self.columns(con, "route_decisions")
+                d_rt = pick(dcols, "route", "decision")
+                if d_rt:
+                    for r in con.execute("SELECT %s r, COUNT(*) c FROM route_decisions GROUP BY %s" % (d_rt, d_rt)):
+                        route_counts[r["r"]] = r["c"]
+
+                events_total = con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                max_seq = con.execute("SELECT MAX(sequence) FROM events").fetchone()[0] or 0
+                if self.last_seq is not None and max_seq > self.last_seq:
+                    for r in con.execute("SELECT sequence, event_type, payload_json FROM events WHERE sequence > ? ORDER BY sequence LIMIT 500", (self.last_seq,)):
+                        new_events.append((r["event_type"], self.payload_agent(r["payload_json"])))
+                self.last_seq = max_seq
+                for r in con.execute("SELECT sequence, task_id, event_type, payload_json, created_at FROM events ORDER BY sequence DESC LIMIT 60"):
+                    events_out.append(self.format_event(r))
+                # 卡 07 补充投影：复用同一只读连接，绝不写库、不派活、不调模型。
+                # 每个投影自带 available 标志与 problems，API 不可用与数量 0 明确区分。
+                try:
+                    from xiaoba_agentos.read_snapshot import read_tx_scope as _tx_scope
+                except ImportError:
+                    _tx_scope = lambda _c: contextlib.nullcontext()
+                with _tx_scope(con):
+                    shared_assessments = _assessments(con)
+                    ops = {"available": True, "schema": OPS_SCHEMA_VERSION,
+                           "todayLedger": today_ledger(con),
+                           "weeklyScores": weekly_agent_model_scores(con, _preloaded=shared_assessments),
+                           "permanentRanking": permanent_total_ranking(con),
+                           "b19": b19_consecutive_failures(con, _preloaded=shared_assessments),
+                           "poolNodes": dynamic_pool_nodes(con, self.pool_readiness),
+                           "knowlpTelemetry": knowlp_telemetry}
         except Exception as e:  # 数据库不可读时仍返回其余状态
             warnings.append("数据库读取失败：%s" % e)
 
@@ -401,7 +479,7 @@ class Monitor:
              上次得分=("、".join("%s %.3f" % kv for kv in (last_completed or {}).get("scores", {}).items()) or None) if last_completed else None)
         node("audit", "ok", "累计 %d 条 · 哈希链" % events_total, 事件总数=events_total)
         node("outbox", "warn" if pending_review else "ok", "待审核 %d" % pending_review, 待审核候选=pending_review)
-        rq = self.review_queue()
+        rq = self.review_queue() if rq is None else rq
         where = {"managed": "由监看中心运行", "external": "沿用已在运行的后端"}.get(rq.get("mode"), "未连接")
         node("review", ("warn" if rq["pending"] else "ok") if rq["online"] else ("idle" if rq.get("starting") else "down"),
              "监看中心内 · %s" % (("待审 %d" % rq["pending"]) if rq["online"] else ("启动中" if rq.get("starting") else "不可用")),
@@ -651,7 +729,7 @@ def _row_sort_ts(value):
     return 0.0
 
 
-def _direct_completed_ledger_rows(con, day, day_start, day_end, existing_task_ids, problems):
+def _direct_completed_ledger_rows(con, day, day_start, day_end, existing_task_ids, problems, task_id_col=None):
     """Project same-day task.direct_completed events by Shanghai bounds, deduped against all tasks."""
     if not exists_table(con, "events"):
         return []
@@ -717,6 +795,20 @@ def _direct_completed_ledger_rows(con, day, day_start, day_end, existing_task_id
         problems.append("直办台账读取跳过：" + type(exc).__name__)
     if invalid_count:
         problems.append(f"直办完成事件结构无效，已跳过 {invalid_count} 条")
+    if latest_by_id and task_id_col:
+        candidates = tuple(latest_by_id)
+        try:
+            for start in range(0, len(candidates), 500):
+                chunk = candidates[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                for (found_tid,) in con.execute(
+                    "SELECT %s FROM tasks WHERE %s IN (%s)" % (task_id_col, task_id_col, marks),
+                    chunk,
+                ):
+                    if found_tid is not None:
+                        latest_by_id.pop(str(found_tid), None)
+        except sqlite3.Error as exc:
+            problems.append("全量任务去重查询跳过：" + type(exc).__name__)
     return list(latest_by_id.values())
 
 
@@ -761,12 +853,6 @@ def today_ledger(con, day=None, limit=200):
         task_dicts = [dict(zip(cols, r)) for r in rows]
         task_ids = [str(d.get(t_id)) for d in task_dicts]
         existing_task_ids = set(task_ids)
-        try:
-            for (all_tid,) in con.execute("SELECT %s FROM tasks" % t_id):
-                if all_tid is not None:
-                    existing_task_ids.add(str(all_tid))
-        except sqlite3.Error as exc:
-            problems.append("全量任务去重查询跳过：" + type(exc).__name__)
         placeholders = ",".join("?" * len(task_ids)) if task_ids else ""
         node_names = _load_pool_node_names(con, problems) if task_ids else {}
 
@@ -965,7 +1051,7 @@ def today_ledger(con, day=None, limit=200):
                 "error": short(last_error, 80) if (last_error and result_status in ("failed", "frozen_paused", "retry")) else None,
             }))
         sortable_ledger.extend(_direct_completed_ledger_rows(
-            con, day, day_start, day_end, existing_task_ids, problems))
+            con, day, day_start, day_end, existing_task_ids, problems, task_id_col=t_id))
         sortable_ledger.sort(key=lambda item: item[0], reverse=True)
         ledger = [item[1] for item in sortable_ledger[:limit]]
         return _op_available(ledger, problems)
@@ -1017,11 +1103,13 @@ def _assessments(con):
         return [], ["评分账本核验不可用：" + type(exc).__name__], False
 
 
-def weekly_agent_model_scores(con, day=None):
+def weekly_agent_model_scores(con, day=None, *, _preloaded=None):
     """Aggregate only the latest audited nonvoid assessment for each task/node/role."""
     day = day or datetime.datetime.now(SHANGHAI_ZONE).date().isoformat()
     start = _week_start(day)
-    rows, problems, available = _assessments(con)
+    rows, problems, available = _assessments(con) if _preloaded is None else (
+        _preloaded[0], list(_preloaded[1]), _preloaded[2]
+    )
     groups = {}
     for current in rows:
         if current["week_start"] != start:
@@ -1072,20 +1160,44 @@ def permanent_total_ranking(con):
         return _ranking_result([], ["永久总分读取失败：" + type(exc).__name__], available=False)
 
 
-def b19_consecutive_failures(con):
+def b19_consecutive_failures(con, *, _preloaded=None):
     """Latest audited assessments, ordered by original task completion, not correction time."""
-    rows, problems, available = _assessments(con)
+    rows, problems, available = _assessments(con) if _preloaded is None else (
+        _preloaded[0], list(_preloaded[1]), _preloaded[2]
+    )
     streams = {}
+    run_finished = {}
+    task_updated = {}
+    if rows:
+        try:
+            run_ids = tuple({r["run_id"] for r in rows if isinstance(r.get("run_id"), str) and r["run_id"]})
+            if run_ids:
+                for start in range(0, len(run_ids), 500):
+                    chunk = run_ids[start:start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    for rid, fin in con.execute(f"SELECT id, finished_at FROM agent_runs WHERE id IN ({marks})", chunk):
+                        run_finished[str(rid)] = fin
+            else:
+                con.execute("SELECT finished_at FROM agent_runs WHERE 0").fetchall()
+            t_ids = tuple({r["task_id"] for r in rows if isinstance(r.get("task_id"), str) and r["task_id"]})
+            if t_ids:
+                for start in range(0, len(t_ids), 500):
+                    chunk = t_ids[start:start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    for tid, upd in con.execute(f"SELECT id, updated_at FROM tasks WHERE id IN ({marks})", chunk):
+                        task_updated[str(tid)] = upd
+            else:
+                con.execute("SELECT updated_at FROM tasks WHERE 0").fetchall()
+        except sqlite3.Error as exc:
+            return _op_available([], problems + ["B19 任务证据读取失败：" + type(exc).__name__], False)
     for current in rows:
         # Ledger insertion order breaks same-day ties for historical manual rows.
         # Native tasks have an exact completion timestamp that corrections retain.
-        try:
-            run = con.execute("SELECT finished_at FROM agent_runs WHERE id=?", (current.get("run_id"),)).fetchone()
-            task = con.execute("SELECT updated_at FROM tasks WHERE id=?", (current["task_id"],)).fetchone()
-            raw_completed = run[0] if run and run[0] is not None else (task[0] if task else 0)
-            completed = raw_completed if _finite_number(raw_completed) else 0
-        except sqlite3.Error as exc:
-            return _op_available([], problems + ["B19 任务证据读取失败：" + type(exc).__name__], False)
+        rid = current.get("run_id")
+        fin = run_finished.get(rid) if isinstance(rid, str) else None
+        upd = task_updated.get(current["task_id"])
+        raw_completed = fin if fin is not None else (upd if upd is not None else 0)
+        completed = raw_completed if _finite_number(raw_completed) else 0
         key = (current["source_ref"], current.get("model") or "未登记模型")
         streams.setdefault(key, []).append((current.get("completed_date", current.get("date", "")),
                                            completed, current["points"] == 0))
@@ -1166,6 +1278,133 @@ def dynamic_pool_nodes(con, readiness=None):
     except sqlite3.Error as exc:
         return {"available": False, "nodes": [], "healthy": 0, "enabled": 0,
                 "problems": ["动态节点读取失败：" + type(exc).__name__]}
+
+
+def _extract_knowlp_caller(row):
+    """从轨迹记录提取调用方标识，兼容 KnowLP v3.0.12 session_id 命名与显式 caller 字段。"""
+    explicit = row.get("caller")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()[:32]
+    sid = row.get("session_id")
+    if not isinstance(sid, str) or not sid.strip():
+        return "unknown"
+    text = sid.strip()
+    if text.startswith("mcp-session-"):
+        rest = text[len("mcp-session-"):]
+        parts = [p for p in rest.split("-") if p]
+        if len(parts) == 1 and len(parts[0]) == 8 and parts[0].isdigit():
+            return "mcp"
+        if len(parts) >= 2 and len(parts[0]) == 8 and parts[0].isdigit():
+            return "-".join(parts[1:])[:32]
+        if len(parts) >= 2 and len(parts[-1]) == 8 and parts[-1].isdigit():
+            return "-".join(parts[:-1])[:32]
+        return (rest or "mcp")[:32]
+    return text[:32]
+
+
+def read_knowlp_telemetry(trajectory_path, max_bytes=262144):
+    """只读聚合 KnowLP v3.0.12 被动检索轨迹（trajectory.jsonl），产出命中热点与零命中盲区。
+
+    显式区分“暂无记录（available=True, total=0）”与“不可读/软链拒绝（available=False）”；
+    仅限尾部有界读取，损坏行隔离并记录到 problems，不阻塞 /api/status。
+    """
+    base = {
+        "available": True,
+        "total": 0,
+        "healthProbes": 0,
+        "topHits": [],
+        "zeroHitQueries": [],
+        "callers": [],
+        "lastQueryAt": None,
+        "avgDrift": None,
+        "problems": [],
+    }
+    if trajectory_path is None:
+        return {**base, "available": False, "problems": ["KnowLP 轨迹路径不可用"]}
+    path = Path(trajectory_path)
+    try:
+        if path.parent.is_symlink() or path.is_symlink():
+            return {**base, "available": False, "problems": ["KnowLP 轨迹路径拒绝软链接"]}
+        if not path.exists():
+            return base
+        if not path.is_file():
+            return {**base, "available": False, "problems": ["KnowLP 轨迹路径不是普通文件"]}
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            raw = f.read().decode("utf-8", "replace")
+    except OSError as exc:
+        return {**base, "available": False, "problems": ["KnowLP 轨迹读取失败：" + type(exc).__name__]}
+
+    lines = raw.splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]
+
+    total = 0
+    health_probes = 0
+    bad_lines = 0
+    hit_counts = collections.Counter()
+    zero_counts = collections.Counter()
+    caller_counts = collections.Counter()
+    last_ts = 0.0
+    drift_sum = 0.0
+    drift_n = 0
+
+    for ln in lines:
+        if not ln.strip():
+            continue
+        try:
+            row = json.loads(ln)
+        except (ValueError, TypeError):
+            bad_lines += 1
+            continue
+        if not isinstance(row, dict):
+            bad_lines += 1
+            continue
+        if str(row.get("query") or "").strip() == "AgentOS health probe":
+            health_probes += 1
+            continue
+        total += 1
+        ts_val = _row_sort_ts(row.get("ts"))
+        if ts_val > last_ts:
+            last_ts = ts_val
+        caller_counts[_extract_knowlp_caller(row)] += 1
+        retrieved = row.get("retrieved")
+        if isinstance(retrieved, list):
+            seen_titles = set()
+            for item in retrieved:
+                if isinstance(item, str) and item.strip():
+                    seen_titles.add(short(item.strip(), 80))
+            if seen_titles:
+                for title in seen_titles:
+                    hit_counts[title] += 1
+            else:
+                q = short(row.get("query") or "", 60)
+                if q:
+                    zero_counts[q] += 1
+        drift = row.get("drift_score")
+        if _finite_number(drift):
+            drift_sum += float(drift)
+            drift_n += 1
+
+    problems = []
+    if bad_lines:
+        problems.append("已隔离 %d 条损坏的 KnowLP 轨迹行" % bad_lines)
+    top_hits = [{"title": k, "count": v} for k, v in sorted(hit_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]]
+    zero_hits = [{"query": k, "count": v} for k, v in sorted(zero_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]]
+    callers = [{"caller": k, "count": v} for k, v in sorted(caller_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]]
+    return {
+        "available": True,
+        "total": total,
+        "healthProbes": health_probes,
+        "topHits": top_hits,
+        "zeroHitQueries": zero_hits,
+        "callers": callers,
+        "lastQueryAt": _ts_shanghai(last_ts) if last_ts > 0.0 else None,
+        "avgDrift": round(drift_sum / drift_n, 4) if drift_n else None,
+        "problems": problems,
+    }
 
 
 def exists_table(con, table):

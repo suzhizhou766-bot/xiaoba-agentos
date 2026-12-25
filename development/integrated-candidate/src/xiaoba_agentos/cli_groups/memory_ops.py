@@ -4,35 +4,34 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
-def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> Optional[int]:
-    # Bind live attributes from xiaoba_agentos.cli so test monkeypatches apply verbatim.
-    EvidenceRestoreError = cli.EvidenceRestoreError
-    MEMORY_TERMINAL_STATES = cli.MEMORY_TERMINAL_STATES
-    MemoryBridge = cli.MemoryBridge
-    MemoryRecoveryError = cli.MemoryRecoveryError
-    Path = cli.Path
-    PublicationUncertain = cli.PublicationUncertain
-    RETAINED_NOTE = cli.RETAINED_NOTE
-    _candidate_sha256 = cli._candidate_sha256
-    _print = cli._print
-    _publish_approved_candidate = cli._publish_approved_candidate
-    _read_evidence = cli._read_evidence
-    _reconcile_validated_reuses = cli._reconcile_validated_reuses
-    _reconciliation_payload = cli._reconciliation_payload
-    _restore_evidence = cli._restore_evidence
-    _submit_task = cli._submit_task
-    dispatch = cli.dispatch
-    execute_review = cli.execute_review
-    hashlib = cli.hashlib
-    json = cli.json
-    retained_objects = cli.retained_objects
-    sqlite3 = cli.sqlite3
-    subprocess = cli.subprocess
-    sys = cli.sys
-    terminal_reregistration_error = cli.terminal_reregistration_error
+def _read_receipt(cli: Any, filename: str, label: str = "receipt") -> Any:
+    path = cli.Path(filename)
+    if path.stat().st_size > 65536:
+        raise ValueError(f"{label} exceeds 64 KiB")
+    return cli.json.loads(path.read_text(encoding="utf-8"))
 
-    if args.command in {"memory-pending-index", "memory-pending-read", "memory-application-record", "memory-delivery-record", "task-result-register", "task-delivery", "task-delivery-view", "memory-validation-basis-propose", "memory-validation-basis-revoke", "memory-revision-submit", "memory-revision-resubmit", "memory-formal-call", "memory-formal-reuse-record"}:
-        from ..experience_loop import pending_index, read_pending, record_application, record_delivery
+
+def _submit_delivery(config, store, value, *, user_decision_declared, legacy):
+    from ..delivery import legacy_request, submit, user_decision
+
+    if not user_decision_declared:
+        raise ValueError("--user-decision must explicitly declare this user selection")
+    request = legacy_request(store, value) if legacy else value
+    authority = user_decision(request, channel="cli_user_declaration", explicit=True)
+    return submit(config, store, request, authority=authority)
+
+
+def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> Optional[int]:
+    _print = cli._print
+
+    if args.command in {
+        "memory-pending-index", "memory-pending-read", "memory-application-record",
+        "memory-delivery-record", "task-result-register", "task-delivery", "task-delivery-view",
+        "memory-validation-basis-propose", "memory-validation-basis-revoke",
+        "memory-revision-submit", "memory-revision-resubmit", "memory-formal-call",
+        "memory-formal-reuse-record",
+    }:
+        from ..experience_loop import pending_index, read_pending, record_application
         try:
             if not store.schema_status()["ok"]:
                 raise ValueError("database schema must be initialized and verified first")
@@ -49,19 +48,15 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             elif args.command == "memory-pending-read":
                 result = read_pending(store, args.task_id, args.candidate_sha256, args.delivery_review_id)
             else:
-                path = Path(args.receipt)
-                if path.stat().st_size > 65536:
-                    raise ValueError("receipt exceeds 64 KiB")
-                value = json.loads(path.read_text(encoding="utf-8"))
+                value = _read_receipt(cli, args.receipt)
                 if args.command == "task-result-register":
                     from ..delivery import register_direct
                     result = register_direct(store, value)
                 elif args.command in {"task-delivery", "memory-delivery-record"}:
-                    from ..delivery import submit as submit_delivery, user_decision, legacy_request
-                    if not args.user_decision:
-                        raise ValueError("--user-decision must explicitly declare this user selection")
-                    request = legacy_request(store, value) if args.command == "memory-delivery-record" else value
-                    result = submit_delivery(config, store, request, authority=user_decision(request, channel="cli_user_declaration", explicit=True))
+                    result = _submit_delivery(
+                        config, store, value, user_decision_declared=args.user_decision,
+                        legacy=args.command == "memory-delivery-record",
+                    )
                     if not result.get("ok"):
                         _print(result, True)
                         return 1
@@ -90,8 +85,10 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                             raise ValueError("candidate not found")
                         from ..validation_basis import propose_historical_basis_tx
                         result = propose_historical_basis_tx(store, conn, dict(row), value)
+                elif args.command == "memory-application-record":
+                    result = record_application(store, value)
                 else:
-                    result = (record_application if args.command == "memory-application-record" else record_delivery)(store, value)
+                    raise ValueError(f"unsupported memory command: {args.command}")
             _print(result, True)
             return 0
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
@@ -106,13 +103,10 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 result = read_dispositions(store, candidate_id=args.candidate_id, task_id=args.task_id,
                                            route_id=args.route_id, day=args.day, limit=args.limit)
             else:
-                path = Path(args.receipt)
-                if path.stat().st_size > 65536:
-                    raise ValueError("receipt exceeds 64 KiB")
-                result = record_disposition(store, json.loads(path.read_text(encoding="utf-8")))
+                result = record_disposition(store, _read_receipt(cli, args.receipt))
             _print(result, True)
             return 0
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, cli.sqlite3.Error) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
     if args.command in {"memory-fast-preview", "memory-fast-review", "memory-fast-undo", "memory-fast-resume", "memory-fast-status"} or (
@@ -123,13 +117,13 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 raise ValueError("当前数据库未通过结构自检")
             _print(run_cli(config, store, args), True)
             return 0
-        except (OSError, ValueError, KeyError, RuntimeError, TypeError, sqlite3.Error) as exc:
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError, cli.sqlite3.Error) as exc:
             # A path, malformed result or raw product name need not be echoed.
             _print({"status": "blocked", "error": "经验入口未启用或本机证据未通过校验",
                     "category": type(exc).__name__}, True)
             return 1
     if args.command == "memory-retrieve":
-        receipt = MemoryBridge(config, store).retrieve_with_receipt(args.query, purpose="diagnostic")
+        receipt = cli.MemoryBridge(config, store).retrieve_with_receipt(args.query, purpose="diagnostic")
         _print(receipt, True)
         return 0 if receipt["retrieval_status"] != "degraded" else 1
     if args.command == "memory-retained-list":
@@ -137,9 +131,9 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
         # enumerates the retained original objects from the journal *and* from a
         # fresh filesystem scan, so it also works from a brand-new process after
         # a restart and never depends on in-memory bookkeeping.
-        payload = retained_objects.collect(config)
+        payload = cli.retained_objects.collect(config)
         if args.write_report:
-            report_path, report_error = retained_objects.write_report(config, payload)
+            report_path, report_error = cli.retained_objects.write_report(config, payload)
             payload["report_written"] = str(report_path) if report_path else None
             if report_error is not None:
                 payload["report_error"] = report_error
@@ -165,7 +159,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 "ino": args.expect_ino,
                 "source": "--expect-dev/--expect-ino on the command line",
             }
-        outcome = retained_objects.resolve_retained(
+        outcome = cli.retained_objects.resolve_retained(
             config,
             retained_path=args.retained_path,
             action=action,
@@ -174,7 +168,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
         _print(outcome, True)
         return 0 if outcome["ok"] else 1
     if args.command in {"memory-trial-run", "memory-trial-status", "memory-trial-match", "memory-trial-resume", "memory-trial-pause", "memory-trial-diff"}:
-        from ..experience_workflow import execute_trial, prepare_trial, trial_summary, policy, save_execution_receipt
+        from ..experience_workflow import execute_trial, prepare_trial, trial_summary, save_execution_receipt
         from ..experience_workflow import reserve_validation_attempt, pause_validation_attempt, resume_paused_validation
         receipt_path = None
         attempt_id = None
@@ -188,7 +182,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                     value = resume_paused_validation(store, conn, args.task_id)
                 _print(value, True)
             elif args.command == "memory-trial-diff":
-                value = json.loads(Path(args.materials).read_text())
+                value = cli.json.loads(cli.Path(args.materials).read_text())
                 _print(store.submit_validation_diff_materials(args.task_id, value), True)
             elif args.command == "memory-trial-match":
                 from ..experience_workflow import match_trials
@@ -203,7 +197,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             else:
                 if not store.is_validation_extension_installed():
                     raise RuntimeError("数据库缺少验证扩展表或结构异常，已阻断执行；请先执行架构迁移以启用两轮核验门禁与轮次限制")
-                card = json.loads(Path(args.card).read_text())
+                card = cli.json.loads(cli.Path(args.card).read_text())
                 # Check approval and source bytes before executing; recheck after it.
                 prepare_trial(store, args.task_id, card)
                 attempt_id = reserve_validation_attempt(store, args.task_id, card)
@@ -211,7 +205,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 receipt_path = save_execution_receipt(config, args.task_id, card, execution)
                 trial, prompt = prepare_trial(store, args.task_id, card, execution, attempt_id=attempt_id)
                 session = store.active_session() or store.start_session()
-                task_id = _submit_task(config, store, prompt, session_id=str(session["id"]),
+                task_id = cli._submit_task(config, store, prompt, session_id=str(session["id"]),
                                        experience_kind="audit", experience_trial=trial,
                                        idempotency_key="experience-trial:" + args.task_id + ":" + attempt_id)
                 _print({"source_task_id": args.task_id, "validation_task_id": task_id,
@@ -227,7 +221,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             return 1
     if args.command == "memory-candidate-create":
         try:
-            body = Path(args.body_file).expanduser().read_text(encoding="utf-8")
+            body = cli.Path(args.body_file).expanduser().read_text(encoding="utf-8")
             active = store.active_session()
             created = store.create_authored_candidate(
                 args.title, body, config.runtime_dir / "memory-outbox",
@@ -240,7 +234,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
         except KeyError as exc:
             _print({"status": "blocked", "error": f"source task not found: {exc.args[0]}"}, True)
             return 1
-        except (OSError, UnicodeDecodeError, ValueError, sqlite3.Error) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, cli.sqlite3.Error) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
         _print(created, True)
@@ -262,7 +256,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             _print({
                 "status": "blocked",
                 "task_id": args.task_id,
-                "error": str(terminal_reregistration_error(args.task_id, frozen)),
+                "error": str(cli.terminal_reregistration_error(args.task_id, frozen)),
                 "hold_status": hold.get("status"),
                 "retry_safe": False,
             }, True)
@@ -272,9 +266,9 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             complete_audit(store, args.task_id, str(hold["result"]), release_hold=True)
             _print({"task_id": args.task_id, "status": "released", "memory_disposition": "audit_only"}, True)
             return 0
-        bridge = MemoryBridge(config)
+        bridge = cli.MemoryBridge(config)
         target = bridge.staged_path(args.task_id)
-        evidence_snapshot = _read_evidence(target)
+        evidence_snapshot = cli._read_evidence(target)
         if evidence_snapshot[0] and evidence_snapshot[1] is None:
             # The file exists but its bytes could not be captured.  Writing over
             # it would destroy evidence we could never put back, so stop here.
@@ -296,9 +290,9 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             staged = bridge.stage_experience(
                 args.task_id, task["prompt"], str(hold["result"]), runs
             )
-            evidence_sha256 = hashlib.sha256(staged.read_bytes()).hexdigest()
+            evidence_sha256 = cli.hashlib.sha256(staged.read_bytes()).hexdigest()
             release = store.release_constraint_hold(args.task_id, str(staged), evidence_sha256)
-        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
+        except (OSError, RuntimeError, ValueError, KeyError, cli.sqlite3.Error) as exc:
             # An exception does not prove a rollback (the store does
             # maintenance after commit); decide from the database.  Three
             # outcomes stay distinct: committed, provably not committed, and
@@ -307,14 +301,14 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             try:
                 after = store.get_constraint_hold(args.task_id)
                 candidate = store.get_memory_candidate(args.task_id)
-            except (OSError, RuntimeError, sqlite3.Error) as readback_exc:
+            except (OSError, RuntimeError, cli.sqlite3.Error) as readback_exc:
                 after, candidate = None, None
                 readback_error = str(readback_exc)
             value_status = None
             if evidence_sha256:
                 try:
                     value_status = store.value_candidate_status(args.task_id, evidence_sha256)
-                except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                except (OSError, RuntimeError, ValueError, cli.sqlite3.Error):
                     value_status = None
             committed = bool(
                 after and after.get("status") == "released" and (
@@ -346,7 +340,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 # live path is back, but the command does not claim that nothing
                 # is left behind.
                 try:
-                    retained_paths = _restore_evidence(
+                    retained_paths = cli._restore_evidence(
                         target,
                         evidence_snapshot,
                         evidence_sha256,
@@ -354,7 +348,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                         task_id=args.task_id,
                         operation="evidence.staged",
                     )
-                except EvidenceRestoreError as restore_exc:
+                except cli.EvidenceRestoreError as restore_exc:
                     payload = {
                         "status": "reconciliation_required",
                         "task_id": args.task_id,
@@ -367,11 +361,11 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                     retained_paths = list(getattr(restore_exc, "retained", []) or [])
                     if retained_paths:
                         payload["retained_objects"] = retained_paths
-                        payload["retained_note"] = RETAINED_NOTE
+                        payload["retained_note"] = cli.RETAINED_NOTE
                     _print(payload, True)
                     return 1
                 still_pending = bool(after and after.get("status") == "pending")
-                frozen_now = bool(candidate and candidate.get("status") in MEMORY_TERMINAL_STATES)
+                frozen_now = bool(candidate and candidate.get("status") in cli.MEMORY_TERMINAL_STATES)
                 payload = {
                     "status": "blocked" if still_pending else "reconciliation_required",
                     "task_id": args.task_id,
@@ -382,7 +376,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 if retained_paths:
                     payload["manual_action_required"] = True
                     payload["retained_objects"] = retained_paths
-                    payload["retained_note"] = RETAINED_NOTE
+                    payload["retained_note"] = cli.RETAINED_NOTE
                 _print(payload, True)
                 return 1
         candidate_row = store.get_memory_candidate(args.task_id)
@@ -400,10 +394,11 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             "candidate_sha256": evidence_sha256,
         }, True)
         return 0
-    if args.command == "memory-value-list":
+    if args.command in {"memory-value-list", "memory-value-dispatch", "review-list"}:
         if not store.schema_status()["ok"]:
-            print("数据库需要先迁移", file=sys.stderr)
+            print("数据库需要先迁移", file=cli.sys.stderr)
             return 1
+    if args.command == "memory-value-list":
         try:
             items = store.value_review_queue()
         except ValueError as exc:
@@ -412,9 +407,6 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
         _print({"status": "ok", "count": len(items), "items": items}, True)
         return 0
     if args.command == "memory-value-dispatch":
-        if not store.schema_status()["ok"]:
-            print("数据库需要先迁移", file=sys.stderr)
-            return 1
         from ..value_queue import dispatch_value_review_item
         try:
             if args.task_id:
@@ -455,9 +447,6 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             _print({"status": "blocked", "error": str(exc)}, True)
             return 2
     if args.command == "review-list":
-        if not store.schema_status()["ok"]:
-            print("数据库需要先迁移", file=sys.stderr)
-            return 1
         from ..store import normalize_review_stage
         try:
             canonical_stage = normalize_review_stage(args.stage, allow_all=True)
@@ -473,13 +462,13 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
     if args.command == "review":
         from ..store import REVIEW_STAGE_ALIASES
         canonical_stage = REVIEW_STAGE_ALIASES.get(args.stage, args.stage)
-        code, payload = execute_review(
+        code, payload = cli.execute_review(
             config, store, args.task_id, canonical_stage, args.decision, args.note
         )
         _print(payload, True)
         return code
     if args.command == "memory-rename-notes":
-        bridge = MemoryBridge(config)
+        bridge = cli.MemoryBridge(config)
         renamed, skipped = [], []
         for candidate in store.memory_lifecycle_rows():
             if candidate.get("status") not in {"published", "revalidation_required"}:
@@ -491,7 +480,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 if not args.dry_run and result["to"] != recorded:
                     store.record_memory_note_renamed(task_id, recorded, result["to"])
                 (renamed if result["changed"] else skipped).append(result)
-            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            except (OSError, RuntimeError, ValueError, cli.subprocess.TimeoutExpired) as exc:
                 _print({"status": "blocked", "task_id": task_id, "error": str(exc), "renamed": renamed}, True)
                 return 1
         _print({"status": "dry_run" if args.dry_run else "renamed", "renamed": renamed, "unchanged": len(skipped)}, True)
@@ -509,7 +498,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
                 if not args.task_id or args.limit is not None or args.after_rowid is not None:
                     raise ValueError("请指定完整任务 ID，或用 --list 查看候选")
                 result = plan(config, store, args.task_id, expected=args.expect_plan_sha256)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, cli.sqlite3.Error) as exc:
             result = {"ok": False, "status": "blocked", "mode": mode, "task_id": args.task_id,
                       "writes_performed": 0, "apply_available": False, "error": str(exc)}
         _print(result, True)
@@ -524,7 +513,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             _print({"status": "blocked", "error": "memory is not currently published"}, True)
             return 1
         if candidate.get("status") == "retired":
-            archive = Path(str(published_path)).expanduser()
+            archive = cli.Path(str(published_path)).expanduser()
             if archive.is_file():
                 _print({"status": "retired", "archive_path": str(archive), "idempotent": True}, True)
                 return 0
@@ -532,12 +521,12 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             _print({"status": "blocked", "error": "memory is not currently published"}, True)
             return 1
         try:
-            retirement = MemoryBridge(config).retire_candidate(
+            retirement = cli.MemoryBridge(config).retire_candidate(
                 args.task_id, str(published_path)
             )
-        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, ValueError, cli.subprocess.TimeoutExpired) as exc:
             _print(
-                _reconciliation_payload(
+                cli._reconciliation_payload(
                     args.task_id,
                     "explicit_retirement_filesystem",
                     [{"task_id": args.task_id, "error": str(exc)}],
@@ -550,9 +539,9 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             updated = store.mark_memory_retired(
                 args.task_id, retirement["archive_path"], args.reason
             )
-        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        except (OSError, RuntimeError, ValueError, cli.sqlite3.Error) as exc:
             _print(
-                _reconciliation_payload(
+                cli._reconciliation_payload(
                     args.task_id,
                     "explicit_retirement_database_settlement",
                     [{
@@ -575,14 +564,14 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             _print({"status": "blocked", "error": "memory candidate not found"}, True)
             return 1
     if args.command == "review-packet":
-        raw = sys.stdin.read() if args.path == "-" else Path(args.path).read_text(encoding="utf-8")
-        packet = json.loads(raw)
-        result = dispatch({"command": "review_decision", "packet": packet}, store, config)
+        raw = cli.sys.stdin.read() if args.path == "-" else cli.Path(args.path).read_text(encoding="utf-8")
+        packet = cli.json.loads(raw)
+        result = cli.dispatch({"command": "review_decision", "packet": packet}, store, config)
         _print(result, True)
         return 0 if result.get("ok") else 1
     if args.command == "publish-memory":
         if not args.task_id:
-            _print(MemoryBridge(config).publish(), True)
+            _print(cli.MemoryBridge(config).publish(), True)
             return 1
         candidate = store.get_memory_candidate(args.task_id)
         if not candidate or candidate["status"] not in {
@@ -591,39 +580,39 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
             _print({"status": "blocked", "error": "task has not passed final review"}, True)
             return 1
         try:
-            reviewed_sha256 = _candidate_sha256(candidate)
+            reviewed_sha256 = cli._candidate_sha256(candidate)
             if reviewed_sha256 != candidate["evidence_sha256"]:
                 raise ValueError("memory candidate changed after final review")
             # The shared publication path checks the final approval binding
             # under the store write lock before any Vault file or index byte is
             # written, then settles on that same locked connection.
-            publication, published = _publish_approved_candidate(
+            publication, published = cli._publish_approved_candidate(
                 config, store, args.task_id, reviewed_sha256
             )
-        except PublicationUncertain as exc:
+        except cli.PublicationUncertain as exc:
             # The outcome could not be read back: report reconciliation and leave
             # the candidate alone instead of demoting a publication that may
             # already be committed.
-            _print(_reconciliation_payload(
+            _print(cli._reconciliation_payload(
                 args.task_id,
                 "memory_publication_uncertain",
                 [{"task_id": args.task_id, "error": str(exc)}],
             ), True)
             return 1
-        except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, ValueError, cli.sqlite3.Error, cli.subprocess.TimeoutExpired) as exc:
             errors = [{"task_id": args.task_id, "error": str(exc)}]
             try:
                 store.mark_memory_publication_failed(args.task_id, str(exc))
-            except (OSError, RuntimeError, ValueError, sqlite3.Error) as mark_exc:
+            except (OSError, RuntimeError, ValueError, cli.sqlite3.Error) as mark_exc:
                 errors.append({"task_id": args.task_id, "error": f"failure status settlement failed: {mark_exc}"})
-            _print(_reconciliation_payload(
+            _print(cli._reconciliation_payload(
                 args.task_id,
                 "memory_publication",
                 errors,
-                manual_action=isinstance(exc, MemoryRecoveryError),
+                manual_action=isinstance(exc, cli.MemoryRecoveryError),
             ), True)
             return 1
-        reused, validation_updates, validation_errors = _reconcile_validated_reuses(
+        reused, validation_updates, validation_errors = cli._reconcile_validated_reuses(
             config, store, args.task_id
         )
         response = {
@@ -635,7 +624,7 @@ def dispatch_memory_and_review(cli: Any, config: Any, store: Any, args: Any) -> 
         }
         if validation_errors:
             _print({
-                **_reconciliation_payload(
+                **cli._reconciliation_payload(
                     args.task_id, "source_memory_reactivation", validation_errors
                 ),
                 **response,

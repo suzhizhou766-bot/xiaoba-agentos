@@ -135,10 +135,13 @@ def main() -> int:
     parser.add_argument("--graph-dir", required=True)
     parser.add_argument("--query", required=True)
     parser.add_argument("--limit", type=int, default=6)
+    parser.add_argument("--caller", default="")
     args = parser.parse_args()
     os.environ["KNOWLP_VAULT"] = args.vault
     os.environ["KNOWLP_GRAPH_DIR"] = args.graph_dir
     os.environ.setdefault("KNOWLP_FORCE_NGRAM", "1")
+    if isinstance(args.caller, str) and args.caller.strip():
+        os.environ["KNOWLP_CALLER"] = args.caller.strip()[:32]
     warnings.filterwarnings(
         "ignore",
         message=r"Field 'lifespan' has an incomplete definition:.*unresolved forward reference.*",

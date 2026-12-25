@@ -4,37 +4,21 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
+def _validated_context(cli: Any, args: Any) -> Any:
+    context = cli.read_context_file(args.context_file)
+    cli.validate_task_input(args.prompt, context=context)
+    return context
+
+
 def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Optional[int]:
-    # Bind live attributes from xiaoba_agentos.cli so test monkeypatches apply verbatim.
-    AGENTOS_MULTI = cli.AGENTOS_MULTI
-    DIRECT = cli.DIRECT
-    Path = cli.Path
-    REVIEW = cli.REVIEW
-    SkillRegistryError = cli.SkillRegistryError
-    _answer_provenance = cli._answer_provenance
-    _health_report = cli._health_report
-    _primary_agents = cli._primary_agents
     _print = cli._print
-    _submission_result = cli._submission_result
-    _submit_task = cli._submit_task
-    _worker_runtime_status = cli._worker_runtime_status
-    adjudicated_label = cli.adjudicated_label
-    decide_route = cli.decide_route
-    doctor = cli.doctor
-    execution_blockers = cli.execution_blockers
-    json = cli.json
-    read_context_file = cli.read_context_file
-    validate_task_input = cli.validate_task_input
-    sqlite3 = cli.sqlite3
-    start_session_health = cli.start_session_health
-    sys = cli.sys
 
     if args.command == "doctor":
-        result = doctor(config, store, entity_root=args.entity_root)
+        result = cli.doctor(config, store, entity_root=args.entity_root)
         _print(result, True)
         return 0 if result["ok"] else 1
     if args.command == "session-start":
-        local_health = doctor(config, store)
+        local_health = cli.doctor(config, store)
         if not local_health.get("ok"):
             _print(
                 {
@@ -50,7 +34,7 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
         except ValueError as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 2
-        probe = start_session_health(config, store)
+        probe = cli.start_session_health(config, store)
         from ..workday_ledger import rebuild_view,local_checks,warn
         # 卡 66：本地检查失败单独报，不与台账生成失败混为一谈（同接入口口径）。
         local_check_error=None
@@ -100,29 +84,25 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             True,
         )
         return 0 if probe["ok"] else 1
-    if args.command == "task-resume":
-        from ..pool_dispatch import retested_nodes
+    if args.command in {"task-resume", "task-abandon", "task-cancel"}:
         try:
-            result = store.resume_task(
-                args.task_id,
-                args.freeze_hash,
-                receipt_root=config.runtime_dir / "receipts",
-                enabled_names=[agent.name for agent in config.agents if agent.enabled],
-                health_max_age_seconds=float(
-                    config.worker.get("health_max_age_seconds", 86400)
-                ),
-                retested_nodes=retested_nodes(store),
-                explicit_substitutes=getattr(args, "substitute", None),
-            )
-        except (KeyError, ValueError) as exc:
-            _print({"status": "blocked", "error": str(exc), "task_id": args.task_id}, True)
-            return 1
-        _print(result, True)
-        return 0
-    if args.command in ("task-abandon", "task-cancel"):
-        try:
-            result = (store.abandon_task(args.task_id, args.freeze_hash) if args.command == "task-abandon"
-                      else store.cancel_task(args.task_id))
+            if args.command == "task-abandon":
+                result = store.abandon_task(args.task_id, args.freeze_hash)
+            elif args.command == "task-cancel":
+                result = store.cancel_task(args.task_id)
+            else:
+                from ..pool_dispatch import retested_nodes
+                result = store.resume_task(
+                    args.task_id,
+                    args.freeze_hash,
+                    receipt_root=config.runtime_dir / "receipts",
+                    enabled_names=[agent.name for agent in config.agents if agent.enabled],
+                    health_max_age_seconds=float(
+                        config.worker.get("health_max_age_seconds", 86400)
+                    ),
+                    retested_nodes=retested_nodes(store),
+                    explicit_substitutes=getattr(args, "substitute", None),
+                )
         except (KeyError, ValueError) as exc:
             _print({"status": "blocked", "error": str(exc), "task_id": args.task_id}, True)
             return 1
@@ -151,34 +131,28 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
         return 0
     if args.command == "intake":
         if args.delivery_receipt:
-            from ..experience_loop import record_delivery
+            from .memory_ops import _read_receipt, _submit_delivery
             try:
                 if not args.message_id or args.submit or args.force_route:
                     raise ValueError("delivery intake requires a stable user message ID and cannot submit or force a route")
-                path = Path(args.delivery_receipt)
-                if path.stat().st_size > 65536:
-                    raise ValueError("delivery receipt exceeds 64 KiB")
-                value = json.loads(path.read_text(encoding="utf-8"))
+                value = _read_receipt(cli, args.delivery_receipt, "delivery receipt")
                 if not isinstance(value, dict):
                     raise ValueError("delivery receipt must be a JSON object")
                 value.update(origin="user", user_message=args.prompt, message_id=args.message_id)
-                from ..delivery import submit as submit_delivery, user_decision, legacy_request
-                if not args.user_decision:
-                    raise ValueError("--user-decision must explicitly declare this user selection")
-                request = legacy_request(store, value)
-                result = submit_delivery(config, store, request, authority=user_decision(request, channel="cli_user_declaration", explicit=True))
+                result = _submit_delivery(
+                    config, store, value, user_decision_declared=args.user_decision, legacy=True,
+                )
                 if not result.get("ok"):
                     _print(result, True)
                     return 1
                 _print({"status": "delivery_recorded", "receipt": result['receipt'],
                         "experience_approval": "human_final_review_required"}, True)
                 return 0
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, cli.sqlite3.Error) as exc:
                 _print({"status": "blocked", "error": str(exc)}, True)
                 return 1
         try:
-            task_context = read_context_file(args.context_file)
-            validate_task_input(args.prompt, context=task_context)
+            task_context = _validated_context(cli, args)
         except (ValueError, OSError) as exc:
             response = {"status": "blocked", "error": str(exc)}
             if args.submit:
@@ -186,7 +160,7 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             _print(response, True)
             return 1 if args.submit else 2
         try:
-            decision = decide_route(
+            decision = cli.decide_route(
                 args.prompt,
                 active_task_id=args.active_task_id,
                 relation=args.relation,
@@ -230,20 +204,20 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             "confidence": route["confidence"],
             "session_id": session["id"],
             "value_queue_status": session.get("value_queue_status") or store.session_value_queue_status(),
-            "answer_provenance": _answer_provenance(str(route["route"])),
+            "answer_provenance": cli._answer_provenance(str(route["route"])),
             "response_label": (
                 "本回答：会话模型直接回答"
-                if route["route"] == DIRECT
-                else adjudicated_label(len(_primary_agents(config)))
-                if route["route"] == AGENTOS_MULTI
+                if route["route"] == cli.DIRECT
+                else cli.adjudicated_label(len(cli._primary_agents(config)))
+                if route["route"] == cli.AGENTOS_MULTI
                 else "本回答：小八 AgentOS 用户审核流程"
-                if route["route"] == REVIEW
+                if route["route"] == cli.REVIEW
                 else "需要用户补充任务范围"
             ),
         }
         from ..experience_workflow import suggest_trials
         response.update(suggest_trials(store, args.problem_key, args.prompt))
-        blockers = execution_blockers(config, store) if args.submit and route["route"] == AGENTOS_MULTI else []
+        blockers = cli.execution_blockers(config, store) if args.submit and route["route"] == cli.AGENTOS_MULTI else []
         if blockers and not args.queue_when_blocked:
             from ..advice_ledger import record_suggestions
             record_suggestions(store, response, route_id=str(route["id"]), message_id=args.message_id)
@@ -255,9 +229,9 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             })
             _print(response, True)
             return 1
-        if args.submit and route["route"] == AGENTOS_MULTI:
+        if args.submit and route["route"] == cli.AGENTOS_MULTI:
             try:
-                task_id = _submit_task(
+                task_id = cli._submit_task(
                     config,
                     store,
                     args.prompt,
@@ -269,11 +243,11 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                     problem_key=args.problem_key,
                     task_context=task_context,
                 )
-            except (SkillRegistryError, ValueError, OSError) as exc:
+            except (cli.SkillRegistryError, ValueError, OSError) as exc:
                 _print({**response, "status": "blocked",
                         "submission": "not_submitted", "error": str(exc)}, True)
                 return 1
-            submitted = _submission_result(store, task_id)
+            submitted = cli._submission_result(store, task_id)
             if "trial_suggestion_status" in submitted:
                 response.pop("trial_suggestion_error", None)
             response.update(submitted)
@@ -289,23 +263,22 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
     if args.command in ("collaborate", "collaborate-review"):
         from ..workflow import work_plan, review_plan
         try:
-            context = read_context_file(args.context_file)
-            validate_task_input(args.prompt, context=context)
+            context = _validated_context(cli, args)
             if args.command == "collaborate":
-                plan = work_plan(config, json.loads(Path(args.assignments_file).read_text(encoding="utf-8")), context)
+                plan = work_plan(config, cli.json.loads(cli.Path(args.assignments_file).read_text(encoding="utf-8")), context)
             else:
                 plan = review_plan(config, store, args.work_task_id, context, args.artifact)
             session = store.active_session() or store.start_session()
-            route = store.record_route(prompt=args.prompt, route=AGENTOS_MULTI,
+            route = store.record_route(prompt=args.prompt, route=cli.AGENTOS_MULTI,
                 reason_code="explicit_collaboration_" + plan["phase"], confidence=1.0,
                 signals={"explicit_agentos": True, "workflow_phase": plan["phase"]},
                 session_id=str(session["id"]), message_id=args.message_id)
-            task_id = _submit_task(config, store, args.prompt, session_id=str(session["id"]),
+            task_id = cli._submit_task(config, store, args.prompt, session_id=str(session["id"]),
                 route_decision_id=str(route["id"]), idempotency_key="workflow:" + str(route["id"]),
                 task_context=context, workflow=plan)
             _print({"status": "pending", "task_id": task_id, "phase": plan["phase"], "route_id": route["id"]}, True)
             return 0
-        except (SkillRegistryError, ValueError, OSError, KeyError) as exc:
+        except (cli.SkillRegistryError, ValueError, OSError, KeyError) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
     if args.command in {'task-work-record', 'task-host-complete', 'task-host-bind'}:
@@ -320,7 +293,7 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             else:
                 from ..host_completion import complete_host
                 from ..value_scoring import loads_value_json
-                receipt = loads_value_json(Path(args.receipt).read_text(), only_value_receipt=True)
+                receipt = loads_value_json(cli.Path(args.receipt).read_text(), only_value_receipt=True)
                 result = complete_host(config, store, args.task_id, receipt, user_chose_host=args.user_chose_host)
             _print(result, True)
             return 0
@@ -329,13 +302,12 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             return 1
     if args.command == "submit":
         try:
-            task_context = read_context_file(args.context_file)
-            validate_task_input(args.prompt, context=task_context)
+            task_context = _validated_context(cli, args)
         except (ValueError, OSError) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
         session = store.active_session() or store.start_session()
-        decision = decide_route(args.prompt, explicit_agentos=True)
+        decision = cli.decide_route(args.prompt, explicit_agentos=True)
         route = store.record_route(
             prompt=args.prompt,
             route=decision.route,
@@ -345,7 +317,7 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
             session_id=str(session["id"]),
         )
         try:
-            task_id = _submit_task(
+            task_id = cli._submit_task(
                 config,
                 store,
                 args.prompt,
@@ -365,10 +337,10 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                       if any((args.host_id,args.host_entry,args.host_model)) else None),
                 needs_review=not args.no_review,
             )
-        except (SkillRegistryError, ValueError, OSError) as exc:
+        except (cli.SkillRegistryError, ValueError, OSError) as exc:
             _print({"status": "blocked", "error": str(exc)}, True)
             return 1
-        submission = _submission_result(store, task_id)
+        submission = cli._submission_result(store, task_id)
         from ..advice_ledger import record_suggestions
         record_suggestions(store, submission, route_id=str(route["id"]), task_id=task_id)
         _print({
@@ -389,26 +361,26 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
                 page = store.frozen_task_page(args.limit, args.cursor)
                 # Retain the existing status-health meaning without running probes
                 # or returning entire raw health rows.
-                health = _health_report(config, store)["agent_health"] if page["tasks"] else []
+                health = cli._health_report(config, store)["agent_health"] if page["tasks"] else []
                 page["agent_health"] = [{"agent_name": row["agent_name"], "status": row["status"]}
                                         for row in health]
                 _print({"ok": True, **page}, True)
         except ValueError as exc:
             _print({"ok": False, "error_code": "invalid_page", "error": str(exc)}, True)
             return 2
-        except (OSError, sqlite3.Error):
+        except (OSError, cli.sqlite3.Error):
             _print({"ok": False, "error_code": "query_unavailable", "error": "暂时无法读取冻结任务，请稍后重新查询。"}, True)
             return 1
         return 0
     if args.command == "status":
         schema = store.schema_status()
         if not schema["ok"]:
-            _print({"database_schema": schema, "runtime": _worker_runtime_status(config)}, True)
+            _print({"database_schema": schema, "runtime": cli._worker_runtime_status(config)}, True)
             return 1
         _print({
             "summary": store.summary(),
-            "runtime": _worker_runtime_status(config),
-            **_health_report(config, store),
+            "runtime": cli._worker_runtime_status(config),
+            **cli._health_report(config, store),
             "repair_jobs": store.repair_jobs(args.limit),
             "notifications": store.pending_notifications(acknowledge=False),
             "tasks": store.list_tasks(args.limit),
@@ -416,11 +388,11 @@ def dispatch_daily_and_tasks(cli: Any, config: Any, store: Any, args: Any) -> Op
         return 0
     if args.command == "show":
         if not store.schema_status()["ok"]:
-            print("数据库需要先迁移", file=sys.stderr)
+            print("数据库需要先迁移", file=cli.sys.stderr)
             return 1
         task = store.get_task(args.task_id)
         if not task:
-            print("任务不存在", file=sys.stderr)
+            print("任务不存在", file=cli.sys.stderr)
             return 1
         from ..advice_ledger import read_dispositions
         try:

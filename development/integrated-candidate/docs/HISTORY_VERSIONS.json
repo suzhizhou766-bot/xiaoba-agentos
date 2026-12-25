@@ -623,6 +623,150 @@
       "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
       "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
       "file_disposition": "前驱 v1.6.34。沿用数据库结构 7 和四个已执行部署步骤；图鉴库外部 CSS 暂存于工作区 atlas-v7，切换后按说明引入。"
+    },
+    {
+      "version": "v1.6.36",
+      "release_date": "2026-12-20",
+      "status": "candidate",
+      "summary": "升级监看中心玻璃材质与动态光影。按任务名称、执行者和状态图形化展示，补齐系统提示与审查信息的简体中文，并区分服务中断和演示状态。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.35。沿用数据库结构 7 和四个已执行部署步骤。仅更新监看页面和配套显示脚本。"
+    },
+    {
+      "version": "v1.6.37",
+      "release_date": "2026-12-20",
+      "status": "candidate",
+      "summary": "监看中心接入四款官方产品图标（支持多人任务和深浅色），整合 KnowLP v3.0.12 被动检索轨迹洞察（调用方标记、索引与切版快照排除运行时轨迹日志、只读热点与零命中盲区投影并隔离健康探针），并收口 skill-review-prompt 的 FINAL_ACCEPTANCE 结论契约。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.36。沿用数据库结构 7 和既有四个部署步骤。受管界面更新监看主页与运行总览模块。"
+    },
+    {
+      "version": "v1.6.38",
+      "release_date": "2026-12-21",
+      "status": "candidate",
+      "summary": "修复 KnowLP v3.0.12 检索期间追加 trajectory.jsonl 触发 memory.py:_index_revision 误报索引变化降级的问题，抽取共享运行时日志排除常量并统一 --caller 32 字符截断口径；无监看界面文件变动。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.37。沿用数据库结构 7 和既有四个部署步骤。20 个受管监看界面文件零变动。"
+    },
+    {
+      "version": "v1.6.39",
+      "release_date": "2026-12-22",
+      "status": "candidate",
+      "summary": "吸收 in-toto、Prow/Tide、Gerrit、CyberSlots、LangGraph 与 Temporal 架构思想落地四处核心接线（受管技能结构化回执直通、单一判票源与结算前门检、结算与计分绑定选定运行号、单席恢复保护有效否决），并合入裁决中心「独立审查材料」只读分组、已办结默认折叠、四类筛选、一键收起与节点可读名展示。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.38。沿用数据库结构 7 和既有四个部署步骤。20 个受管监看界面文件零变动。"
+    },
+    {
+      "version": "v1.6.40",
+      "release_date": "2026-12-23",
+      "status": "candidate",
+      "summary": "监看中心接入 v3.5 液态玻璃和四态极光时钟，修复队列底部裁切与滚动条贴边。统一受管技能双审回执的运行号、席位和页眉校验，补齐独立审查历史提醒的复核与链接校验。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.39。沿用数据库结构 7 和既有四个部署步骤。20 个受管监看界面文件只变化 xiaoba-monitor.html。"
+    },
+    {
+      "version": "v1.6.41",
+      "release_date": "2026-12-24",
+      "status": "candidate",
+      "summary": "裁决队列刷新时保持滚动位置和键盘焦点。监看中心的限定颜色、间距、圆角、滚动槽和静态图标可以通过可复算的视觉数据走补丁档。界面脚本、数据与裁决变更仍走双审。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.40。沿用数据库结构 7 和已有四个部署步骤。20 个受管文件中更新 xiaoba-monitor.html 与 monitor-review-center.js。"
+    },
+    {
+      "version": "v1.6.42",
+      "release_date": "2026-12-24",
+      "status": "candidate",
+      "summary": "监看中心采用定版桌面界面，修复拖动、导航、拓扑连线和导演台布局。后续监看中心纯界面变更走免双审补丁，涉及核心逻辑、数据或权限的改动继续独立双审。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.41。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新监看首页和前端脚本，导演台配套核验。"
+    },
+    {
+      "version": "v1.6.43",
+      "release_date": "2026-12-25",
+      "status": "candidate",
+      "summary": "修复监看中心裁决页切走返回底部滚动偏移、拓扑分组外框首载 R27.411 偏差与“已退回”分组标题键盘焦点；修复直办任务应用带 history_pack 交付时 validation_basis 提议事件字段契约并安全兼容既有历史事件。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.42。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新 xiaoba-monitor.html 与 monitor-review-center.js，导演台无变化。"
+    },
+    {
+      "version": "v2.0.0",
+      "release_date": "2026-12-25",
+      "status": "candidate",
+      "summary": "落地全链路三阶段性能优化与安全加固：单事务读快照验链复用与批量预取，监看与裁决轻重接口拆分、并发归并、探活配置指纹核对与查询前后双签名防旧缓存，以及 CLI 延迟加载、发布清单校验哈希复用、复用评分与工作日台账单遍聚合。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.43。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新 monitor_overview.py、monitor_review.py、workflow_query.py、server.py 与 monitor-review-center.js，导演台与 xiaoba-monitor.html 无变化。"
+    },
+    {
+      "version": "v2.0.1",
+      "release_date": "2026-12-25",
+      "status": "candidate",
+      "summary": "主运行目录与统一权威仓库收口为 /Users/suzhizhou/Documents/小八AgentOS 2.0：裁决中心 Center 动态跟随配置 project_dir 解析运行根（消除写死旧目录名），监看默认项目根、导演台安装脚本与盘点脚本同步对齐小八AgentOS 2.0并保留切换窗口平滑回退。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v2.0.0。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新 monitor_config.py 与 server.py 共 2 项，导演台与 xiaoba-monitor.html 无变化。"
+    },
+    {
+      "version": "v2.0.2",
+      "release_date": "2026-12-26",
+      "status": "candidate",
+      "summary": "清理根目录 README.md 早期历史候选草稿残留并按 2.0 统一目录架构精简重写说明文档（纯文档补丁档）。",
+      "tests": {
+        "source": "补丁档由正式构包实跑全量四套件回归测试核验。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v2.0.1。沿用数据库结构 7 和四个部署步骤。20 个受管监看与裁决目标全部无变化。"
+    },
+    {
+      "version": "v2.0.3",
+      "release_date": "2026-12-26",
+      "status": "candidate",
+      "summary": "清理剩余历史交接文档与旧版草稿措辞：移除 monitor/ 及 src/xiaoba_monitor_shared/ 下 3 份 2026 年 10 月旧交接说明文档，并更新 docs/EXPERIENCE_LOOP.md 现行规则措辞；零运行代码、配置与界面变更。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的四套件测试记录和独立双审回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v2.0.2。沿用数据库结构 7 和四个部署步骤。20 个受管监看与裁决目标及导演台全部无变化。"
     }
   ]
 }

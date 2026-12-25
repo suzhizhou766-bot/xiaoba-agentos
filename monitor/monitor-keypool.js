@@ -42,12 +42,12 @@
     return (n.live && n.live.status) || "idle";
   }
   const errCode = e => String(e || "").split("：")[0] || "出错";
-  const errText = e => { const c = errCode(e); return c === "network" ? "连接失败" : (c === "401" || c === "403") ? "Key 无效或无额度" : c; };
-  const left = s => s >= 60 ? Math.ceil(s/60) + " 分" : (s || 0) + " s";
+  const errText = e => { const c = errCode(e); return c === "network" ? "连接失败" : (c === "401" || c === "403") ? "密钥无效或无额度" : c; };
+  const left = s => s >= 60 ? Math.ceil(s/60) + " 分" : (s || 0) + " 秒";
   function nodeSub(n){
     const s = nodeStatus(n), L = n.live || {};
     if(s === "disabled") return "已停用";
-    if(s === "reauth") return "地址换了站点 · 旧 Key 已停用 · 重新填 Key 恢复";
+    if(s === "reauth") return "站点已更换 · 旧密钥已停用 · 请重新填写密钥";
     if(s === "quarantined") return `安全拦截 · ${L.quarantineReason || "危险操作"}`;
     if(s === "unknown") return "代理未连接";
     if(s === "cooling") return `${errCode(L.lastError)} · 冷却 ${left(L.cooldownLeft)}`;
@@ -119,7 +119,7 @@
     label(client, 16, 33, "name", "客户端"); label(client, 16, 53, "sub", "本机应用");
     const hub = svgEl("g", {class:"hub"}, layers.nodes);
     svgEl("rect", {width:HUB.w, height:HUB.h, rx:22}, hub);
-    label(hub, 20, 34, "eyebrow", "KEY POOL"); label(hub, 20, 62, "big", "合并入口");
+    label(hub, 20, 34, "eyebrow", "密钥池"); label(hub, 20, 62, "big", "合并入口");
     layers.hubPort = label(hub, 20, 86, "mono", ""); layers.hubStat = label(hub, 20, 120, "stat", "");
     const ghost = svgEl("g", {class:"ghost", tabindex:"0", role:"button", "aria-label":"添加节点"}, layers.nodes);
     svgEl("rect", {width:NODE_W, height:NODE_H, rx:12}, ghost);
@@ -283,10 +283,10 @@
     el("kpEndpoint").textContent = (data.endpoint || "").replace("http://", "");
     el("kpKeyMasked").textContent = data.masterKeyMasked || "—";
     let text = "", info = false, restart = false;
-    if(!online){ text = "Key 池代理没有在运行：" + (h.detail || "未知原因") + "。请求暂时转发不了。"; restart = h.status !== "starting"; }
+    if(!online){ text = "密钥池代理没有在运行：" + (h.detail || "未知原因") + "。请求暂时转发不了。"; restart = h.status !== "starting"; }
     else if(data.configError){ text = data.configError; }
     else if(!data.nodes.length){ text = "还没有节点。点「＋ 添加节点」接入第一个中转站，填好后建议先测试连通。"; info = true; }
-    else if(!data.nodes.some(n => ["ok", "idle", "busy"].includes(nodeStatus(n)))){ text = "现在没有可用节点：请求会返回错误。检查节点是否被停用、Key 是否有效。"; }
+    else if(!data.nodes.some(n => ["ok", "idle", "busy"].includes(nodeStatus(n)))){ text = "现在没有可用节点：请求会返回错误。检查节点是否被停用、密钥是否有效。"; }
     el("kpBanner").hidden = !text;
     el("kpBanner").classList.toggle("info", info);
     el("kpBannerText").textContent = text;
@@ -324,7 +324,7 @@
       <span class="nm" title="${esc(e.asked && e.asked !== e.model ? "客户端要的是 " + e.asked + "，实际发的是 " + e.model : e.model || "")}">${esc(e.nodeName || "无可用节点")}${e.model ? ` · ${esc(e.model)}${e.asked && e.asked !== e.model ? "（要的是 " + esc(e.asked) + "）" : ""}` : ""}${e.route ? ` · ${ROUTE[e.route]}` : ""}${e.attempt > 1 ? ` · 第${e.attempt}次` : ""}</span>
       <span class="st${e.ok ? "" : " err"}">${esc(e.status === "network" ? "断开" : e.status)}</span>
       <span class="ms${e.buffered ? " slow" : ""}" title="首字 / 总耗时${e.buffered ? "（整段返回）" : ""}">${e.total != null ? dur(e.ttfb) + " / " + dur(e.total) : dur(e.ms)}</span></li>`).join("")
-      : `<li class="empty">还没有请求。客户端接上合并 Key 后，这里会实时滚动。</li>`;
+      : `<li class="empty">还没有请求。客户端接上合并密钥后，这里会实时滚动。</li>`;
   }
 
   // ---- 安全检测面板 ----
@@ -389,7 +389,7 @@
     if(hbox){
       hbox.hidden = !hold.length;
       if(hold.length) hbox.innerHTML = hold.map(n =>
-        `<span>🔒 <b>${esc(n.name)}</b> ${esc((n.live&&n.live.reauthReason)||"地址换了站点")}；重新填写 Key 才会恢复发请求。</span>`).join("");
+        `<span>🔒 <b>${esc(n.name)}</b> ${esc((n.live&&n.live.reauthReason)||"地址换了站点")}。重新填写密钥后才会恢复请求。</span>`).join("");
     }
     const list = secRecent.slice(-12).reverse();
     el("kpSecList").innerHTML = list.length ? list.map(e => { const [cls] = SEC_TAG[e.kind] || ["",""];
@@ -419,8 +419,8 @@
     const box = el("kpPanel");
     const ep = data ? data.endpoint : "http://127.0.0.1:8780";
     const html = `<div class="kp-idle"><div><h3>怎么用</h3>
-      <p class="kp-howto">客户端里的 API 地址填 <code>${esc(ep)}</code>（要求带 /v1 的填 <code>${esc(ep)}/v1</code>），
-      API Key 填上方的<b>合并 Key</b>（点「复制」）。OpenAI 格式与 Anthropic 格式都可以。</p>
+      <p class="kp-howto">客户端里的 接口地址填 <code>${esc(ep)}</code>（要求带 /v1 的填 <code>${esc(ep)}/v1</code>），
+      接口密钥填上方的<b>合并密钥</b>（点「复制」）。OpenAI 格式与 Anthropic 格式都可以。</p>
       <p class="kp-howto">每个请求会交给当前最空闲的节点；某个节点限流、出错或连不上时，自动换下一个，出错的节点先冷却一会儿。</p>
       <p class="kp-howto">启用、停用直接点上方「节点」列表里的开关；点节点名或拓扑里的节点打开设置；拖动拓扑里的节点可以调整位置。</p>` + stationsHtml() + `</div><div>` + publishedHtml() + `</div></div>`;
     // 站点的实时情况（在途数、限流暂停倒计时）单独更新，不触发重画
@@ -477,7 +477,7 @@
   function formHtml(n){
     const st = n ? STATUS[nodeStatus(n)] : null;
     const sum = {
-      routes: n ? [n.hasKey && "套餐 Key", n.hasPayKey && "余额 Key"].filter(Boolean).join(" + ") + (n.hasKey && n.hasPayKey ? (n.payFirst ? " · 先余额" : " · 先套餐") : "") : "可选",
+      routes: n ? [n.hasKey && "套餐密钥", n.hasPayKey && "余额密钥"].filter(Boolean).join(" + ") + (n.hasKey && n.hasPayKey ? (n.payFirst ? " · 先余额" : " · 先套餐") : "") : "可选",
       tune: n ? `权重 ${n.weight} · 并发 ${n.maxConcurrency || "不限"}` : "权重 1 · 并发不限",
       bal: n && n.hasBalance ? "已填写" : "未填写",
     };
@@ -491,21 +491,21 @@
         <details class="kp-fs" open><summary>基本信息</summary><div class="kp-fsb">
         <label class="field">名称<input id="kpfName" maxlength="40" autocomplete="off" value="${esc(n ? n.name : "")}" placeholder="例如：中转A"></label>
         <label class="field">地址<input id="kpfUrl" class="mono" inputmode="url" autocomplete="off" spellcheck="false" value="${esc(n ? n.baseUrl : "")}" placeholder="https://api.example.com/v1"></label>
-        <label class="field">套餐 Key（只有一个 Key 就填这里）<input id="kpfKey" class="mono" type="password" autocomplete="new-password" spellcheck="false" placeholder="${n && n.hasKey ? "已保存 " + esc(n.keyMasked) + "，留空不修改" : "sk-…"}"></label>
-        <label class="field">余额 Key（可选，按量结算的那一个）<input id="kpfPayKey" class="mono" type="password" autocomplete="new-password" spellcheck="false" placeholder="${n && n.hasPayKey ? "已保存 " + esc(n.payKeyMasked) + "，留空不修改" : "可选"}"></label>
+        <label class="field">套餐密钥（只有一个密钥就填这里）<input id="kpfKey" class="mono" type="password" autocomplete="new-password" spellcheck="false" placeholder="${n && n.hasKey ? "已保存 " + esc(n.keyMasked) + "，留空不修改" : "sk-…"}"></label>
+        <label class="field">余额密钥（可选，按量结算的那一个）<input id="kpfPayKey" class="mono" type="password" autocomplete="new-password" spellcheck="false" placeholder="${n && n.hasPayKey ? "已保存 " + esc(n.payKeyMasked) + "，留空不修改" : "可选"}"></label>
         </div></details>
         <details class="kp-fs" data-fs="routes"><summary>两路与模型<span class="sum">${esc(sum.routes)}</span></summary><div class="kp-fsb">
         <div class="kp-two">
           <label class="field">两路的先后<select id="kpfPayFirst"><option value="">先套餐，后余额</option><option value="1"${n && n.payFirst ? " selected" : ""}>先余额，后套餐</option></select></label>
           <label class="field">余额底线（元）<input id="kpfPayFloor" type="number" min="0" step="1" value="${esc(n && Number(n.payFloor) > 0 ? n.payFloor : "")}" placeholder="不设"></label>
         </div>
-        <p class="kp-hint">两个 Key 都填就是双路：前一路额度用完或被拒时，同一个节点自动换后一路重发。余额底线：按量余额降到这个数就不再走余额路，需要下面填了余额查询会话才能判断。${n && n.hasKey && n.hasPayKey ? ` <button class="kp-chipbtn" type="button" id="kpPayClear">去掉余额 Key</button>` : ""}</p>
+        <p class="kp-hint">两个密钥都填就是双路：前一路额度用完或被拒时，同一个节点自动换后一路重发。余额底线：按量余额降到这个数就不再走余额路，需要下面填了余额查询会话才能判断。${n && n.hasKey && n.hasPayKey ? ` <button class="kp-chipbtn" type="button" id="kpPayClear">去掉余额密钥</button>` : ""}</p>
         <div class="tr-row" style="display:flex;gap:8px;align-items:end">
           <label class="field" style="flex:1;min-width:0">缺模型时改用（套餐路）<select id="kpfModel">${modelOptions("原样发出（不改模型名）", n && n.model, n && n.models)}</select></label>
           <button class="btn" type="button" id="kpModels">读取模型</button>
         </div>
         <label class="field">缺模型时改用（余额路）<select id="kpfPayModel">${modelOptions("和套餐路相同", n && n.payModel, n && n.payModels)}</select></label>
-        <p class="kp-hint">客户端要的模型，哪一路有就原样发给哪一路。只有整个 Key 池没有任何线路有这个模型时，才改用这里选的模型。</p>
+        <p class="kp-hint">客户端要的模型，哪一路有就原样发给哪一路。只有整个密钥池没有任何线路有这个模型时，才改用这里选的模型。</p>
         ${n ? `<p class="kp-hint">${n.hasKey ? "套餐路的模型：" + esc((n.models || []).join("、") || "还没读到") : ""}${n.hasKey && n.hasPayKey ? "<br>" : ""}${n.hasPayKey ? "余额路的模型：" + esc((n.payModels || []).join("、") || "还没读到") : ""}</p>` : ""}
         <label class="field">模型别名（每行一条：客户端要的模型名 = 这个节点上的模型名）<textarea id="kpfAliases" class="mono" rows="2" spellcheck="false" placeholder="Qwen3.8-Flash = Qwen3.8-Flash-Next">${esc(Object.entries((n && n.aliases) || {}).map(([a, b]) => a + " = " + b).join("\n"))}</textarea></label>
         <p class="kp-hint">同一个模型在这个中转站名字不一样时用：客户端要左边的名字，发给这个节点时换成右边的。两边其实是不同模型的话，回答质量会随线路变化。</p>
@@ -524,7 +524,7 @@
           <label class="field">余额查询 · Session Cookie<input id="kpfBalCookie" class="mono" type="password" autocomplete="new-password" spellcheck="false" placeholder="${n && n.hasBalance ? "已保存，重新登录后在这里填新的" : "可选"}"></label>
           <label class="field">余额查询 · TF-User<input id="kpfBalUser" class="mono" type="password" autocomplete="new-password" spellcheck="false" placeholder="${n && n.hasBalance ? "已保存，留空不修改" : "可选"}"></label>
         </div>
-        <p class="kp-hint">可选。填站点网页登录后的 Session Cookie 值和 Session Token（TF-User）值，两个都要填。只保存在本机，只发往这个节点自己的站点。${n && n.hasBalance ? ` <button class="kp-chipbtn" type="button" id="kpBalClear">清除已保存的会话</button>` : ""}</p>
+        <p class="kp-hint">可选。填站点网页登录后的 Session Cookie 值和 Session 词元（TF-User）值，两个都要填。只保存在本机，只发往这个节点自己的站点。${n && n.hasBalance ? ` <button class="kp-chipbtn" type="button" id="kpBalClear">清除已保存的会话</button>` : ""}</p>
         </div></details>
         ${n ? `<details class="kp-fs" data-fs="live" open><summary>实时数据</summary><div class="kp-fsb"><div id="kpLive"></div></div></details>` : ""}
       </div>
@@ -590,8 +590,8 @@
       const b = values(), button = el("kpModels"); button.disabled = true; msg("正在读取这个节点的模型…");
       try{
         // 两个 Key 能用的模型不一样：各读各的，分别填进各自的下拉框
-        const jobs = [["key", "套餐 Key", "kpfModel", "原样发出（不改模型名）", b.key || (n && n.hasKey)],
-                      ["pay", "余额 Key", "kpfPayModel", "和套餐路相同", b.payKey || (n && n.hasPayKey)]].filter(x => x[4]);
+        const jobs = [["key", "套餐密钥", "kpfModel", "原样发出（不改模型名）", b.key || (n && n.hasKey)],
+                      ["pay", "余额密钥", "kpfPayModel", "和套餐路相同", b.payKey || (n && n.hasPayKey)]].filter(x => x[4]);
         const out = [];
         for(const [which, name, id, blank] of jobs){
           const r = await api("api/keypool/nodes/test", {id:n ? n.id : undefined, baseUrl:b.baseUrl, key:b.key, payKey:b.payKey, userAgent:b.userAgent, which}, true);
@@ -605,7 +605,7 @@
           select.value = current;
           out.push({ok:true, text:head + `${r.modelList.length} 个模型`});
         }
-        if(!out.length) throw new Error("先填一个 Key");
+        if(!out.length) throw new Error("先填一个密钥");
         msg(out.map(x => x.text).join("；") + (out.some(x => x.ok) ? "，选好后点保存" : ""), out.every(x => x.ok) ? "ok" : "err");
       }catch(e){ msg(e.message, "err"); }
       button.disabled = false;
@@ -614,13 +614,13 @@
       const b = values(); msg("测试中…");
       try{
         // 两个 Key 分别测一次
-        const which = [["key", "套餐 Key", b.key || (n && n.hasKey)], ["pay", "余额 Key", b.payKey || (n && n.hasPayKey)]].filter(x => x[2]);
+        const which = [["key", "套餐密钥", b.key || (n && n.hasKey)], ["pay", "余额密钥", b.payKey || (n && n.hasPayKey)]].filter(x => x[2]);
         const out = [];
         for(const [w, name] of which){
           const r = await api("api/keypool/nodes/test", {id:n ? n.id : undefined, baseUrl:b.baseUrl, key:b.key, payKey:b.payKey, userAgent:b.userAgent, which:w}, true);
           out.push({ok:r.ok, text:(which.length > 1 ? name + "：" : "") + (r.ok ? `${r.detail} · ${r.ms} ms` : `${r.detail}${r.status ? `（HTTP ${r.status}）` : ""}`)});
         }
-        if(!out.length) throw new Error("先填一个 Key");
+        if(!out.length) throw new Error("先填一个密钥");
         msg(out.map(x => x.text).join("；"), out.every(x => x.ok) ? "ok" : "err");
       }catch(e){ msg(e.message, "err"); }
     });
@@ -638,8 +638,8 @@
     });
     const payClear = el("kpPayClear");
     if(payClear) payClear.addEventListener("click", async () => {
-      if(!confirm("去掉这个节点的余额 Key？之后它只走套餐 Key。")) return;
-      try{ await api("api/keypool/nodes", {node:{id:n.id, payKeyClear:true}}); await refresh(); renderPanel(); msg("已去掉余额 Key", "ok"); }
+      if(!confirm("去掉这个节点的余额密钥？之后它只走套餐密钥。")) return;
+      try{ await api("api/keypool/nodes", {node:{id:n.id, payKeyClear:true}}); await refresh(); renderPanel(); msg("已去掉余额密钥", "ok"); }
       catch(e){ msg(e.message, "err"); }
     });
     const balClear = el("kpBalClear");
@@ -673,7 +673,7 @@
     if(!b) return "还没查询";
     if(!b.ok) return `<span style="color:var(--crit)">${esc(b.error)}</span> · ${clock(b.at)}`;
     return `<span class="num">¥${money(b.total)}</span> · 按量 ${money(b.payAsYouGo)} + 套餐 ${money(b.plan)}`
-      + (b.basicTokens ? ` · 基础 token 剩余 ${Number(b.basicTokens).toLocaleString("zh-CN")}` : "")
+      + (b.basicTokens ? ` · 基础词元剩余 ${Number(b.basicTokens).toLocaleString("zh-CN")}` : "")
       + (b.note ? ` · <span style="color:var(--warn)">${esc(b.note)}</span>` : "") + ` · ${clock(b.at)}`;
   }
   function balanceShort(n){
@@ -691,7 +691,7 @@
     if(good){
       lines.push(`总余额　¥${money(good.total)}`, `按量　　¥${money(good.payAsYouGo)}`,
                  `套餐　　¥${money(good.plan)}（${good.activePlans} 个生效）`);
-      if(good.basicTokens) lines.push(`基础 token 剩余　${Number(good.basicTokens).toLocaleString("zh-CN")}（不折算金额）`);
+      if(good.basicTokens) lines.push(`基础词元剩余　${Number(good.basicTokens).toLocaleString("zh-CN")}（不折算金额）`);
       if(good.note) lines.push("⚠ " + good.note);
       lines.push(`更新于 ${clock(good.at)}`);
     }
@@ -764,7 +764,7 @@
         ? `<span style="color:var(--warn)">${L.buffered}/${L.streams} 次整段返回</span>` : `正常（${L.streams} 次）`}</dd>
       ${n.hasBalance ? `<dt>账户余额</dt><dd>${balanceText(n.balance)}</dd>` : ""}
       <dt>最近错误</dt><dd>${L.lastError ? esc((L.lastErrorAt ? clock(L.lastErrorAt) + " · " : "") + clip(L.lastError, 60)) : "无"}</dd>
-    </dl>${s === "quarantined" ? `<div class="kp-quar" style="margin-top:10px"><span>⚠️ 因 ${esc(L.quarantineReason||"危险操作")} 被安全检测隔离，已停止分流。</span><button class="btn" type="button" id="kpRelease">放行</button></div>` : ""}${s === "reauth" ? `<div class="kp-quar" style="margin-top:10px"><span>🔒 ${esc(L.reauthReason||"地址换了站点")}；重新填写 Key 才会恢复发请求。</span></div>` : ""}
+    </dl>${s === "quarantined" ? `<div class="kp-quar" style="margin-top:10px"><span>⚠️ 因 ${esc(L.quarantineReason||"危险操作")} 被安全检测隔离，已停止分流。</span><button class="btn" type="button" id="kpRelease">放行</button></div>` : ""}${s === "reauth" ? `<div class="kp-quar" style="margin-top:10px"><span>🔒 ${esc(L.reauthReason||"地址换了站点")}。重新填写密钥后才会恢复请求。</span></div>` : ""}
     <p class="kp-hint" style="margin-top:8px">计数从代理本次启动开始。“整段返回”指流式请求的首字几乎等于总耗时：中转站等全部生成完才一次性发回，首字会很慢。</p>`;
     const rel = el("kpRelease");
     if(rel) rel.addEventListener("click", async () => {
@@ -793,7 +793,7 @@
           <td data-c="routes"></td><td class="num" data-c="inflight"></td><td class="num" data-c="rpm"></td><td class="num" data-c="ttfb"></td>
           <td class="num" data-c="okfail"></td><td class="num" data-c="bal"></td>
           <td class="kpn-act"><button class="kp-chipbtn" type="button" data-test>测试</button><button class="kp-chipbtn" type="button" data-edit>设置</button></td></tr>`).join("")).join("")
-        : `<tr class="kpn-empty"><td colspan="9">还没有节点。点右上角「＋ 添加节点」，填上中转站的地址和 Key。</td></tr>`;
+        : `<tr class="kpn-empty"><td colspan="9">还没有节点。点右上角「＋ 添加节点」，填上中转站的地址和密钥。</td></tr>`;
     }
     const now = Date.now(), stations = (data.stations || []);
     let shown = 0;
@@ -812,7 +812,7 @@
       sub.className = "kpn-sub " + (note ? note.cls : ["cooling","quarantined","reauth"].includes(s) ? "warn" : s === "down" ? "err" : "");
       sub.title = (s === "reauth" ? L.reauthReason : L.lastError) || "";
       const cur = routeNow(n);
-      const routes = [n.hasKey && ["plan", n.hasPayKey ? "套餐" : "单 Key"], n.hasPayKey && ["pay", "余额"]].filter(Boolean)
+      const routes = [n.hasKey && ["plan", n.hasPayKey ? "套餐" : "单密钥"], n.hasPayKey && ["pay", "余额"]].filter(Boolean)
         .map(([id, name]) => `<span class="kpn-badge${cur === id ? " now" : ""}"${cur === id ? ` title="现在走这一路"` : ""}>${name}</span>`).join("");
       if(cell("routes").innerHTML !== routes) cell("routes").innerHTML = routes;
       cell("inflight").textContent = `${L.inflight || 0} / ${n.maxConcurrency || "∞"}`;
@@ -913,7 +913,7 @@
       renderNodes(); renderBand();
     }catch(e){
       el("kpBanner").hidden = false; el("kpBanner").classList.remove("info");
-      el("kpBannerText").textContent = "读不到 Key 池状态：" + e.message;
+      el("kpBannerText").textContent = "读不到密钥池状态：" + e.message;
     }finally{ busy = false; }
   }
   // ---- 用量统计 ----
@@ -940,7 +940,7 @@
       const box = el(id), key = unit || mode, top = Math.max(1, ...items.map(x => x[key] || 0));
       const shown = items.filter(x => (x[key] || 0) > 0 || key === "requests").slice(0, 8);
       box.innerHTML = shown.length ? shown.map(x => `<div class="kps-row"><span class="nm" title="${esc(x.label)}">${esc(x.label)}</span>
-        <span class="v">${key === "tokens" ? big(x.tokens) + " token" : x.requests + " 次" + (x.requests - x.ok ? ` · ${x.requests - x.ok} 失败` : "")}</span>
+        <span class="v">${key === "tokens" ? big(x.tokens) + " 词元" : x.requests + " 次" + (x.requests - x.ok ? ` · ${x.requests - x.ok} 失败` : "")}</span>
         <span class="bar"><i style="width:${Math.max(2, (x[key] || 0) / top * 100)}%"></i></span></div>`).join("") : `<div class="kps-empty">暂无数据</div>`;
     }
     function cards(d){
@@ -948,7 +948,7 @@
       const rows = [
         ["总请求数", d.calls, d.requests > d.calls ? `含重试共 ${d.requests} 次尝试` : "所选范围内"],
         ["成功率", rate == null ? "—" : rate + "%", d.fail ? `${d.fail} 次失败` : "没有失败"],
-        ["总 Token", big(tokens), `输入 ${big(d.tokensIn)} / 输出 ${big(d.tokensOut)} / 缓存 ${big(d.tokensCache)}`],
+        ["总 词元", big(tokens), `输入 ${big(d.tokensIn)} / 输出 ${big(d.tokensOut)} / 缓存 ${big(d.tokensCache)}`],
         ["花费（估算）", "¥" + Number(d.spend.total).toFixed(4), d.spend.readings ? `按量 ${Number(d.spend.pay).toFixed(2)} + 套餐 ${Number(d.spend.plan).toFixed(2)}` : "还没有余额读数"],
         ["平均耗时", d.avgMs == null ? "—" : dur(d.avgMs), d.avgTtfbMs == null ? "" : "首字 " + dur(d.avgTtfbMs)]];
       el("kpsCards").innerHTML = rows.map(([a, b, c]) => `<div class="kpi"><span class="label">${a}</span><span class="val num">${esc(b)}</span><span class="label">${esc(c)}</span></div>`).join("");
@@ -963,9 +963,9 @@
       if(!cells.some(height)){ el("kpsTrend").innerHTML = `<div class="kps-empty">暂无数据</div>`; return; }
       el("kpsTrend").innerHTML = `<div class="kps-trend">${cells.map(c => {
         const a = unit === "tokens" ? c.in : c.requests - c.fail, b = unit === "tokens" ? c.out : c.fail;
-        const tip = `${stamp(c.t)}　${c.requests} 次请求${c.fail ? `（${c.fail} 失败）` : ""}　输入 ${big(c.in)} / 输出 ${big(c.out)} token`;
+        const tip = `${stamp(c.t)}　${c.requests} 次请求${c.fail ? `（${c.fail} 失败）` : ""}　输入 ${big(c.in)} / 输出 ${big(c.out)} 词元`;
         return `<div class="col" title="${tip}"><i class="${unit === "tokens" ? "out" : "fail"}" style="height:${b / top * 100}%"></i><i class="in" style="height:${a / top * 100}%"></i></div>`;
-      }).join("")}</div><div class="kps-axis"><span>${stamp(cells[0].t)}</span><span>最高 ${unit === "tokens" ? big(top) + " token" : top + " 次"} / ${byDay ? "天" : "小时"}</span><span>${stamp(cells[cells.length - 1].t)}</span></div>`;
+      }).join("")}</div><div class="kps-axis"><span>${stamp(cells[0].t)}</span><span>最高 ${unit === "tokens" ? big(top) + " 词元" : top + " 次"} / ${byDay ? "天" : "小时"}</span><span>${stamp(cells[cells.length - 1].t)}</span></div>`;
     }
     function spendBox(d){
       const m = d.spend;
@@ -1001,7 +1001,7 @@
         el("kpsBase").hidden = !d.baseline;
         if(d.baseline){ const x = new Date(d.baseline * 1000), p = n => String(n).padStart(2, "0");
           el("kpsBaseText").textContent = `只统计 ${x.getMonth()+1}/${x.getDate()} ${p(x.getHours())}:${p(x.getMinutes())}:${p(x.getSeconds())} 之后的请求，更早的记录还在。`; }
-        el("kpsUpdated").textContent = "更新于 " + clock(Date.now() / 1000) + (d.tokenCounted < d.succeeded ? ` · ${d.succeeded - d.tokenCounted} 次成功请求上游没给 token 数` : "");
+        el("kpsUpdated").textContent = "更新于 " + clock(Date.now() / 1000) + (d.tokenCounted < d.succeeded ? ` · ${d.succeeded - d.tokenCounted} 次成功请求上游没给 词元 数` : "");
         await table();
       }catch(e){ el("kpsUpdated").textContent = "读不到统计：" + e.message; }
       finally{ loading = false; }
@@ -1031,7 +1031,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     if(!meta){
-      el("kpPanel").innerHTML = `<p class="kp-howto">Key 池只能在监看中心里使用：请打开 <code>http://127.0.0.1:8799/#keypool</code>。</p>`;
+      el("kpPanel").innerHTML = `<p class="kp-howto">密钥池只能在监看中心里使用：请打开 <code>http://127.0.0.1:8799/#keypool</code>。</p>`;
       return;
     }
     el("kpAddBtn").addEventListener("click", openAdd);
@@ -1045,11 +1045,11 @@
       button.disabled = false; button.textContent = "立即查询";
     });
     el("kpCopy").addEventListener("click", async () => {
-      try{ const r = await api("api/keypool/master-key", {}); await navigator.clipboard.writeText(r.key); flash("合并 Key 已复制，粘贴到客户端的 API Key 里"); }
+      try{ const r = await api("api/keypool/master-key", {}); await navigator.clipboard.writeText(r.key); flash("合并密钥已复制，粘贴到客户端的 接口密钥里"); }
       catch(e){ flash("复制失败：" + e.message, true); }
     });
     armed(el("kpRotate"), "确认更换？", async () => {
-      try{ await api("api/keypool/master-key/rotate", {}); flash("已更换合并 Key，旧的立即失效：记得在客户端里换成新的（点复制）"); refresh(); }
+      try{ await api("api/keypool/master-key/rotate", {}); flash("已更换合并密钥，旧的立即失效：记得在客户端里换成新的（点复制）"); refresh(); }
       catch(e){ flash("更换失败：" + e.message, true); }
     });
     el("kpRestart").addEventListener("click", async () => {

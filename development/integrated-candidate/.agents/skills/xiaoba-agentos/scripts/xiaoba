@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 
-DEFAULT_CONFIG = Path("/Users/suzhizhou/Documents/小八AgentOS/config/agentos.json")
+DEFAULT_CONFIG = Path("/Users/suzhizhou/Documents/小八AgentOS 2.0/config/agentos.json")
 VERIFY_ONLY = False
 
 

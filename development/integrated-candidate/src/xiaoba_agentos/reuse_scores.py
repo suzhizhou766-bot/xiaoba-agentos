@@ -10,6 +10,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .fingerprints import sha256_file
+
 
 SCORED = 'memory.reuse_scored'
 SKIPPED = 'memory.reuse_scoring_skipped'
@@ -34,7 +36,7 @@ def source_version(conn, application):
         raise ValueError('formal source must be a regular file')
     if path.stat().st_size > MAX_FORMAL_SOURCE_BYTES:
         raise ValueError(f'formal source exceeds {MAX_FORMAL_SOURCE_BYTES}-byte limit (same as retrieval)')
-    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    sha = sha256_file(path)
     if application['candidate_sha256'] != sha:
         raise ValueError('formal source version changed')
     return source, sha
@@ -114,21 +116,27 @@ def score_events_tx(conn):
     return scores, active, reversed_ids, [f"{p['event_id']}#{p['sequence']} {p['event_type']}: {p['reason']}" for p in problems]
 
 
-def projection_tx(conn):
-    """Net permanent contributions (formal_reuse_score); malformed rows are isolated."""
-    scores, active, reversed_ids, _ = score_events_tx(conn)
+def _aggregate_scores(scores, reversed_ids, *, include_use_count=False):
     result = {}
     for event_id, event in scores.items():
         v = event['value']
-        item = result.setdefault(
-            v['source_task_id'],
-            {'score': 0, 'formal_reuse_score': 0, 'last_used_at': None},
-        )
+        default = {'score': 0, 'formal_reuse_score': 0, 'last_used_at': None}
+        if include_use_count:
+            default['use_count'] = 0
+        item = result.setdefault(v['source_task_id'], default)
         if event_id not in reversed_ids:
             item['score'] += v['score']
             item['formal_reuse_score'] = item['score']
+            if include_use_count:
+                item['use_count'] += 1
         item['last_used_at'] = max(item['last_used_at'] or v['used_at'], v['used_at'])
     return result
+
+
+def projection_tx(conn):
+    """Net permanent contributions (formal_reuse_score); malformed rows are isolated."""
+    scores, _, reversed_ids, _ = score_events_tx(conn)
+    return _aggregate_scores(scores, reversed_ids)
 
 
 def snapshot_tx(conn):
@@ -140,10 +148,7 @@ def snapshot_tx(conn):
             'scores': {}, 'items': [], 'problems': [{'reason': 'event chain is invalid'}],
         }
     scores, _, reversed_ids, problems = score_events_tx(conn)
-    totals = projection_tx(conn)
-    for source_id, value in totals.items():
-        value['use_count'] = sum(1 for event_id, event in scores.items()
-                                 if event['value']['source_task_id'] == source_id and event_id not in reversed_ids)
+    totals = _aggregate_scores(scores, reversed_ids, include_use_count=True)
     return {
         'ok': not problems, 'available': True, 'version': 1, 'metric': 'formal_reuse_score',
         'scores': totals,
@@ -171,7 +176,7 @@ def _read_regular_markdown_sha256(path: Path) -> str:
             raise ValueError('formal source must be a regular file')
         if st.st_size > MAX_FORMAL_SOURCE_BYTES:
             raise ValueError(f'formal source exceeds {MAX_FORMAL_SOURCE_BYTES}-byte limit (same as retrieval)')
-        chunks = []
+        digest = hashlib.sha256()
         total = 0
         with os.fdopen(fd, 'rb', closefd=False) as handle:
             while True:
@@ -181,10 +186,10 @@ def _read_regular_markdown_sha256(path: Path) -> str:
                 total += len(chunk)
                 if total > MAX_FORMAL_SOURCE_BYTES:
                     raise ValueError(f'formal source exceeds {MAX_FORMAL_SOURCE_BYTES}-byte limit (same as retrieval)')
-                chunks.append(chunk)
+                digest.update(chunk)
     finally:
         os.close(fd)
-    return hashlib.sha256(b''.join(chunks)).hexdigest()
+    return digest.hexdigest()
 
 
 def _reject_forbidden_keys(obj, forbidden):

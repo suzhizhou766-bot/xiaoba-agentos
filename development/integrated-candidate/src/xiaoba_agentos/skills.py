@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from .fingerprints import sha256_file as _sha256
 from .config import AppConfig
 
 
@@ -24,10 +25,6 @@ _DISALLOWED_ACTIVE_CONTEXT_MARKERS = (
     "弃用部署：",
     "旧路由：",
 )
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 # 受限实体 metadata：只有列明技能可以声明共享实体，身份与路径规则集中在这里，不散布到调用方。

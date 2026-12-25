@@ -7,9 +7,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+
+def _default_agentos_project():
+    preferred = Path("/Users/suzhizhou/Documents/小八AgentOS 2.0")
+    legacy = Path("/Users/suzhizhou/Documents/小八AgentOS")
+    if not preferred.exists() and legacy.exists():
+        return str(legacy)
+    return str(preferred)
+
+
 DEFAULTS = {
     "port": 8799,
-    "agentos_project": "/Users/suzhizhou/Documents/小八AgentOS",
+    "agentos_project": "/Users/suzhizhou/Documents/小八AgentOS 2.0",
     # 留空则与 Worker 用同一份（读取 Worker 的 LaunchAgent），见 agentos_config_path
     "agentos_config": "",
     "page_file": "xiaoba-monitor.html",
@@ -81,6 +90,7 @@ def _merge(base, extra):
 def load(path=None, overrides=None):
     """返回配置字典。monitor.json 不存在时全部用默认值；写错了直接报错，不带病运行。"""
     config = copy.deepcopy(DEFAULTS)
+    config["agentos_project"] = _default_agentos_project()
     path = Path(path) if path else ROOT / "monitor.json"
     if path.exists():
         with open(path, "r", encoding="utf-8") as handle:

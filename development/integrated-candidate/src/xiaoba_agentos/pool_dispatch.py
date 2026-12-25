@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .config import AgentConfig
+from .skill_review_gate import REVIEW_HEADER_FIELDS, normalize_run_id
 from .legacy_compat import (
     LEGACY_AGENT_NAMES,
     WORKBUDDY_RETIRED_CODE,
@@ -669,7 +670,7 @@ def _frozen_execution_meta(store: Any, task_id: str) -> Tuple[Dict[str, Dict[str
                 continue
             if not isinstance(payload, dict):
                 continue
-            run_id = str(payload.get("run_id") or "")
+            run_id = normalize_run_id(payload.get("run_id"))
             if run_id:
                 started_by_run[run_id] = payload
     return runs_by_id, started_by_run
@@ -737,11 +738,18 @@ def select_resume_reviewers(
     preserved_ids: List[str] = []
     seat_reasons: List[Dict[str, Any]] = []
 
+    from .skill_review_gate import evaluate_skill_receipt, is_managed_skill_review, load_run_receipt_meta
+    skill_review = is_managed_skill_review(task)
+    receipt_meta_by_run: Dict[str, Dict[str, Any]] = {}
+    if skill_review:
+        with store.read_only() as db:
+            receipt_meta_by_run = load_run_receipt_meta(db, str(task["id"]))
+
     # 1. Preserve valid frozen completed seats (immune to ranking/week rotation).
     for item in frozen.get("completed_runs") or []:
         if not isinstance(item, dict):
             continue
-        run_id = str(item.get("run_id") or "")
+        run_id = normalize_run_id(item.get("run_id"))
         nid = str(item.get("agent") or "")
         if not run_id or not nid or nid in chosen_ids:
             continue
@@ -755,6 +763,9 @@ def select_resume_reviewers(
         actual_sha = hashlib.sha256(str(run.get("output") or "").encode()).hexdigest()
         if actual_sha != item.get("output_sha256") or detect_reasoning_leak(str(run.get("output") or "")):
             seat_reasons.append({"node_id": nid, "action": "dropped", "reason": "frozen_run_hash_or_hygiene_invalid", "run_id": run_id})
+            continue
+        if skill_review and not evaluate_skill_receipt(run.get("output"), receipt_meta=receipt_meta_by_run.get(run_id))["ok"]:
+            seat_reasons.append({"node_id": nid, "action": "dropped", "reason": "invalid_skill_review_receipt", "run_id": run_id})
             continue
 
         live = by_id.get(nid)
@@ -1141,27 +1152,33 @@ def review_vote_runs(db: Any, task_id: str) -> Dict[str, Dict[str, Any]]:
             continue
         if not isinstance(payload, dict):
             continue
-        run_id = str(payload.get("run_id") or "")
+        run_id = normalize_run_id(payload.get("run_id"))
         if not run_id:
             continue
         execution = payload.get("execution") if isinstance(payload.get("execution"), dict) else {}
         purposes[run_id] = execution.get("purpose")
-    votes: Dict[str, Dict[str, Any]] = {}
+    runs_by_agent: Dict[str, List[Dict[str, Any]]] = {}
     for run in runs:
-        if purposes.get(str(run.get("id"))) not in REVIEW_RUN_PURPOSES:
+        if purposes.get(normalize_run_id(run.get("id"))) not in REVIEW_RUN_PURPOSES:
             continue
-        votes[str(run.get("agent_name"))] = run
-    return votes
+        runs_by_agent.setdefault(str(run.get("agent_name")), []).append(run)
+
+    task_row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    from .skill_review_gate import is_managed_skill_review, load_run_receipt_meta, select_agent_skill_vote
+    if task_row is not None and is_managed_skill_review(dict(task_row)):
+        meta_map = load_run_receipt_meta(db, task_id)
+        votes: Dict[str, Dict[str, Any]] = {}
+        for agent_name, agent_runs in runs_by_agent.items():
+            picked = select_agent_skill_vote(agent_runs, receipt_meta_by_run=meta_map)
+            if picked is not None:
+                votes[agent_name] = picked
+        return votes
+
+    return {agent_name: agent_runs[-1] for agent_name, agent_runs in runs_by_agent.items()}
 
 
 # 保留已通过文件回执校验的页眉审查字段；与正文一起进入现有 output 和摘要。
 # 不复制任务身份、路径等运行资料，也不生成 FINAL_ACCEPTANCE 代替节点正文。
-REVIEW_HEADER_FIELDS = (
-    "审查结论", "结论", "verdict", "审查类型", "review_type", "评分", "score",
-    "适用条件", "适用条件与限制", "applicability", "重复经验", "与已有经验重复", "duplicate_of",
-)
-
-
 def pool_receipt_output(result: Dict[str, Any]) -> str:
     """文件回执的审查页眉和正文只在入口合并一次，后续取证统一读取 output。
 

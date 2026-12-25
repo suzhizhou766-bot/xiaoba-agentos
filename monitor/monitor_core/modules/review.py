@@ -23,6 +23,7 @@ FrozenModule 放在此受管文件中，使普通 UI 同步即可更新该模块
 兼容：如果旧的独立裁决服务（legacy_port，默认 8797）又被别人启动了，就直接使用它，不重复拉起，
 避免两个后端同时改写第二大脑的待审队列。
 """
+import hashlib
 import json
 import os
 import re
@@ -62,6 +63,34 @@ RETAINED_ACTIONS = {"trash": "--trash", "confirm_deleted": "--confirm-deleted"}
 def short(value, limit=160):
     text = str(value or "").replace("\n", " ").strip()
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _coalesce_inflight(lock, table, key, fn):
+    with lock:
+        flight = table.get(key)
+        owner = flight is None
+        if owner:
+            flight = [threading.Event(), None, None]
+            table[key] = flight
+    if owner:
+        try:
+            flight[1] = fn()
+        except BaseException as exc:
+            flight[2] = exc
+            raise
+        finally:
+            with lock:
+                if table.get(key) is flight:
+                    table.pop(key, None)
+            flight[0].set()
+    else:
+        flight[0].wait()
+        if flight[2] is not None:
+            raise flight[2]
+    code, payload = flight[1]
+    if isinstance(payload, (dict, list)):
+        payload = json.loads(json.dumps(payload, ensure_ascii=False))
+    return code, payload
 
 
 def legacy_port_decision(previous, previous_alive, legacy_alive, probe_warning, manage, script_exists):
@@ -114,6 +143,9 @@ class ReviewModule(Module):
         self._stop = threading.Event()
         self._thread = None
         self.probe_warning = ""       # 端口监听检测不可用时的说明，只在健康状态里给人看
+        self._cached_csrf = None      # (port, csrf) 仅保存在服务端内存，绝不下发浏览器
+        self._read_lock = threading.Lock()
+        self._inflight_reads = {}
 
     @property
     def base(self):
@@ -197,11 +229,23 @@ class ReviewModule(Module):
             time.sleep(1)
 
     def _alive(self, port=None):
-        if port is None:
-            code, data = self.call("/api/state", timeout=4)
-        else:
-            code, data = self.call("/api/state", timeout=4, port=port)
-        return code == 200 and isinstance(data, dict) and bool(data.get("ok"))
+        code, data = (self.call("/api/health", timeout=4) if port is None
+                      else self.call("/api/health", timeout=4, port=port))
+        if code == 404:
+            code, data = (self.call("/api/state", timeout=4) if port is None
+                          else self.call("/api/state", timeout=4, port=port))
+        if code != 200 or not isinstance(data, dict) or not data.get("ok"):
+            return False
+        remote_cfg_sha = data.get("config_sha256")
+        cfg_path = getattr(self, "config_path", None)
+        if isinstance(remote_cfg_sha, str) and remote_cfg_sha and isinstance(cfg_path, Path) and cfg_path.is_file():
+            try:
+                local_cfg_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+            except OSError:
+                return False
+            if remote_cfg_sha != local_cfg_sha:
+                return False
+        return True
 
     def _spawn(self):
         watchdog = self.ctx.config["watchdog"]
@@ -310,15 +354,44 @@ class ReviewModule(Module):
             return "裁决后端暂不可用：%s" % health["detail"]
         return "裁决后端没有响应：%s" % short(exc, 120)
 
-    def _post(self, path, body, timeout):
+    def _coalesced_call(self, key, fn):
+        lock = getattr(self, "_read_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._read_lock = lock
+            self._inflight_reads = {}
+        return _coalesce_inflight(lock, self._inflight_reads, key, fn)
+
+    def _fetch_csrf(self):
         code, state = self.call("/api/state")
         csrf = state.get("csrf") if isinstance(state, dict) else None
-        if code != 200 or not csrf:
+        if code == 200 and csrf:
+            self._cached_csrf = (self.port, csrf)
+            return csrf
+        return None
+
+    def _post(self, path, body, timeout):
+        cached = getattr(self, "_cached_csrf", None)
+        csrf = cached[1] if (cached and cached[0] == self.port) else self._fetch_csrf()
+        if not csrf:
             return 502, {"ok": False, "error": "无法连接裁决后端，未提交任何内容"}
-        return self.call(path, body=body, csrf=csrf, timeout=timeout)
+        code, result = self.call(path, body=body, csrf=csrf, timeout=timeout)
+        current = getattr(self, "_cached_csrf", None)
+        if code == 403 and current and current[0] == self.port:
+            # 后端重启后 csrf 会轮换；刷新一次新令牌重发，避免因旧缓存误报 403。
+            fresh = self._fetch_csrf()
+            if fresh and fresh != csrf:
+                code, result = self.call(path, body=body, csrf=fresh, timeout=timeout)
+        return code, result
 
     def state(self):
-        code, data = self.call("/api/state")
+        def load():
+            code, data = self.call("/api/state")
+            if code == 200 and isinstance(data, dict) and data.get("csrf"):
+                self._cached_csrf = (self.port, data["csrf"])
+            return code, data
+
+        code, data = self._coalesced_call(("state", self.port), load)
         if isinstance(data, dict):
             data.pop("csrf", None)  # 后端的 csrf 只在服务端使用，不下发给浏览器
         return code, data
@@ -360,7 +433,8 @@ class ReviewModule(Module):
         task_id = req.param("id")
         if not UUID_RE.match(task_id):
             return 400, {"ok": False, "error": "候选编号无效"}
-        return self.call("/api/candidate?id=" + task_id)
+        return self._coalesced_call(("candidate", self.port, task_id),
+                                    lambda: self.call("/api/candidate?id=" + task_id))
 
     def decisions(self, req):
         body = req.json()
@@ -415,17 +489,20 @@ class ReviewModule(Module):
         return isinstance(obj, dict) and obj.get("retained_path") and obj.get("manual_verification", "pending") == "pending"
 
     def retained(self, req):
-        data, error = self._retained_raw()
-        if data is None:
-            return 502, {"ok": False, "error": error}
-        items = [self._retained_item(o) for o in data["objects"] if self._pending(o)]
-        return 200, {
-            "ok": True, "checkedAt": data.get("checked_at"), "items": items, "pending": len(items),
-            "enumerationOk": bool(data.get("enumeration_ok", False)),
-            "anomalies": [short(a.get("detail") or a.get("kind"), 200) if isinstance(a, dict) else short(a, 200)
-                          for a in (data.get("anomalies") or [])][:10],
-            "problems": [short(p, 200) for p in (data.get("problems") or [])][:10],
-        }
+        def load_retained():
+            data, error = self._retained_raw()
+            if data is None:
+                return 502, {"ok": False, "error": error}
+            items = [self._retained_item(o) for o in data["objects"] if self._pending(o)]
+            return 200, {
+                "ok": True, "checkedAt": data.get("checked_at"), "items": items, "pending": len(items),
+                "enumerationOk": bool(data.get("enumeration_ok", False)),
+                "anomalies": [short(a.get("detail") or a.get("kind"), 200) if isinstance(a, dict) else short(a, 200)
+                              for a in (data.get("anomalies") or [])][:10],
+                "problems": [short(p, 200) for p in (data.get("problems") or [])][:10],
+            }
+
+        return self._coalesced_call(("retained", str(self.cli)), load_retained)
 
     def retained_resolve(self, req):
         body = req.json()
@@ -461,7 +538,16 @@ class ReviewModule(Module):
         out = {"online": False, "items": [], "pending": 0, "byStage": {}, "recentDecisions": []}
         health = self.health()
         out["mode"], out["backend"] = health.get("mode"), health.get("status")
-        code, data = self.call("/api/state", timeout=2)
+
+        def load_summary():
+            code, data = self.call("/api/summary", timeout=3)
+            if code == 404:
+                code, data = self.call("/api/state", timeout=3)
+                if code == 200 and isinstance(data, dict) and data.get("csrf"):
+                    self._cached_csrf = (self.port, data["csrf"])
+            return code, data
+
+        code, data = self._coalesced_call(("summary", self.port), load_summary)
         if code != 200 or not isinstance(data, dict):
             out["error"] = short(data.get("error") if isinstance(data, dict) else "", 120)
             out["starting"] = health.get("status") == "starting"
@@ -519,6 +605,8 @@ class FrozenModule(Module):
         self.cli = Path(settings.get("cli") or (Path.home() / ".agents/skills/xiaoba-agentos/scripts/xiaoba"))
         self.config_path = cfg.agentos_config_path(ctx.config)   # 默认跟随 Worker，见 config.agentos_config_path
         self._resume_lock = threading.Lock()
+        self._read_lock = threading.Lock()
+        self._inflight_reads = {}
 
     def routes(self):
         return [
@@ -618,7 +706,16 @@ class FrozenModule(Module):
         options = ["--limit", limit]
         if cursor:
             options += ["--cursor", cursor]
-        code, data = self._frozen_read(options)
+        lock = getattr(self, "_read_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._read_lock = lock
+            self._inflight_reads = {}
+        code, data = _coalesce_inflight(
+            lock, self._inflight_reads,
+            ("frozen", str(self.cli), str(self.config_path), limit, cursor or ""),
+            lambda: self._frozen_read(options),
+        )
         if code != 200:
             return code, data
         rows, total, after = data.get("tasks"), data.get("total"), data.get("next_cursor")

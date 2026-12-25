@@ -1,22 +1,17 @@
 """Audited work contributions followed by a separate, frozen review task."""
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
+from .fingerprints import json_digest, sha256_file, sha256_text as digest
 from .receipts import ExecutionReceiptStore
 from .task_context import freeze_context, render_context
 
 
-def digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
 def verified_snapshot(task):
     snapshot = json.loads(task["execution_snapshot_json"])
-    canonical = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    if digest(canonical) != task["execution_snapshot_hash"]:
+    if json_digest(snapshot) != task["execution_snapshot_hash"]:
         raise ValueError("workflow execution snapshot integrity mismatch")
     return snapshot
 
@@ -99,7 +94,7 @@ def contribution_records(config, store, task_id, names):
                 or record.get("command_hash") != digest(expected_command)):
             raise ValueError("work contribution receipt integrity mismatch: " + name)
         records.append({"agent": name, "run_id": run["id"], "output_sha256": digest(run["output"]),
-                        "receipt_sha256": hashlib.sha256(receipt.path.read_bytes()).hexdigest()})
+                        "receipt_sha256": sha256_file(receipt.path)})
     return records
 
 
@@ -138,7 +133,7 @@ def review_plan(config, store, work_task_id, context, artifacts, *, frozen_revie
     manifest = []
     for value in sorted(set(artifacts)):
         path = Path(value).resolve(strict=True)
-        manifest.append({"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+        manifest.append({"path": str(path), "sha256": sha256_file(path)})
     return {"version": 1, "phase": "review", "agents": names, "work_task_id": work_task_id,
             "work_snapshot_sha256": task["execution_snapshot_hash"], "contributions": records,
             "artifacts": manifest}

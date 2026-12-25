@@ -228,6 +228,7 @@ class AgentResult:
     provider: str = ""
     model: str = ""
     route_source: str = ""
+    receipt_meta: Optional[Dict[str, Any]] = None
 
 
 def _redact_error(value: str) -> str:
@@ -1153,6 +1154,8 @@ class PoolCliAdapter(BaseAdapter):
             failure.pool_failure_code = failure.failure_class = "receipt_policy_rejected"
             raise failure
         from .pool_dispatch import pool_receipt_output
+        from .skill_review_gate import build_receipt_meta
+        receipt_meta = build_receipt_meta(result, cleaned)
         body = pool_receipt_output({**result, "body": cleaned})
         evidence = result.get("execution_evidence") if isinstance(result.get("execution_evidence"), dict) else {}
         return AgentResult(
@@ -1162,6 +1165,7 @@ class PoolCliAdapter(BaseAdapter):
             str(evidence.get("provider") or "pool_cli"),
             str(self.config.raw.get("model") or evidence.get("model") or ""),
             str(evidence.get("route_source") or "cli_worklog"),
+            receipt_meta=receipt_meta,
         )
 
 

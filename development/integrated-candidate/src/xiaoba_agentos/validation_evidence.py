@@ -5,12 +5,8 @@ import math
 from pathlib import Path
 import time
 
+from .fingerprints import json_digest as checksum
 from .workflow import verified_snapshot
-
-
-def checksum(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":")).encode()).hexdigest()
 
 
 # 审查结论只有三种：通过、未通过、需补材料。FAIL 比 NEEDS_INFO 更不利。
@@ -236,10 +232,18 @@ def current_pool_review_participants(conn, task_id, *, allow_partial=False):
 
 
 def protect_final_decision(conn, candidate):
-    final = conn.execute(
-        "SELECT decision FROM memory_reviews WHERE task_id=? AND stage='final' ORDER BY created_at DESC,rowid DESC LIMIT 1",
-        (candidate["task_id"],)).fetchone()
-    if candidate["status"] in {"final_rejected", "retired", "published"} or (final and final[0] in {"reject", "revise", "retire"}):
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    if snap is not None:
+        row = snap.latest_review(candidate["task_id"], "final")
+        decision = row["decision"] if row else None
+    else:
+        final = conn.execute(
+            "SELECT decision FROM memory_reviews WHERE task_id=? AND stage='final' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (candidate["task_id"],)).fetchone()
+        decision = final[0] if final else None
+    if candidate["status"] in {"final_rejected", "retired", "published"} or (decision in {"reject", "revise", "retire"}):
         raise ValueError("人工终审决定或已结束状态禁止自动推进候选")
 
 

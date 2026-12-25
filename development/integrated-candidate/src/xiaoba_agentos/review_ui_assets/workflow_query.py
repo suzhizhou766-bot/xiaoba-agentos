@@ -17,11 +17,18 @@ def assessment_projection(conn, task_id):
     """
     out = {"available": False, "value_assessed": None, "validation_paused": None, "problems": []}
     readable = []
+    from xiaoba_agentos.read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    preloaded = snap.get_task_events(task_id, ("memory.value_assessed", "memory.validation_paused")) if snap is not None else None
     for event_type in ("memory.value_assessed", "memory.validation_paused"):
         try:
-            row = conn.execute(
-                "SELECT payload_json FROM events WHERE task_id=? AND event_type=? "
-                "ORDER BY sequence DESC LIMIT 1", (task_id, event_type)).fetchone()
+            if preloaded is not None:
+                row = next((r for r in reversed(preloaded) if r.get("event_type") == event_type), None)
+            else:
+                row = conn.execute(
+                    "SELECT payload_json FROM events WHERE task_id=? AND event_type=? "
+                    "ORDER BY sequence DESC LIMIT 1", (task_id, event_type)).fetchone()
             readable.append(True)
             if row is None:
                 continue
@@ -96,22 +103,27 @@ def main():
         else:
             delivery = pending_tasks(store)
         return {'ok': True, 'delivery': delivery}
+    from xiaoba_agentos.formal_review import items_tx as formal_items_tx
+    from xiaoba_agentos.read_snapshot import read_tx_scope
+
     with store.read_only() as conn:
         conn.execute('BEGIN')
-        if request.get('task_id'):
-            rows=conn.execute('SELECT * FROM memory_candidates WHERE task_id=?',(request['task_id'],)).fetchall()
-        else:
-            rows=conn.execute("SELECT * FROM memory_candidates WHERE status IN ('pending_delivery_review','revision_requested','delivery_approved','pending_final_review','publication_failed','revalidation_required')").fetchall()
-        items={}
-        if not request.get('task_id'):
-            items['_staging'] = staging_rows(conn)
-        for row in rows:
-            summary = trial_summary(conn, row)
-            # 卡07 C07-03：附加价值分/暂停投影，按动态节点身份展示，不覆盖旧 experience_validation。
-            summary["assessment"] = assessment_projection(conn, row['task_id'])
-            items[row['task_id']] = summary
-    from xiaoba_agentos.formal_review import items as formal_items
-    items['_formal'] = formal_items(store, include_closed=True)
+        with read_tx_scope(conn) as snap:
+            if request.get('task_id'):
+                rows=conn.execute('SELECT * FROM memory_candidates WHERE task_id=?',(request['task_id'],)).fetchall()
+            else:
+                rows=conn.execute("SELECT * FROM memory_candidates WHERE status IN ('pending_delivery_review','revision_requested','delivery_approved','pending_final_review','publication_failed','revalidation_required')").fetchall()
+            if snap is not None and rows:
+                snap.register_candidates(row['task_id'] for row in rows)
+            items={}
+            if not request.get('task_id'):
+                items['_staging'] = staging_rows(conn)
+            for row in rows:
+                summary = trial_summary(conn, row)
+                # 卡07 C07-03：附加价值分/暂停投影，按动态节点身份展示，不覆盖旧 experience_validation。
+                summary["assessment"] = assessment_projection(conn, row['task_id'])
+                items[row['task_id']] = summary
+            items['_formal'] = formal_items_tx(conn, include_closed=True)
     return {'ok':True,'supported':True,'items':items}
 
 if __name__=='__main__':

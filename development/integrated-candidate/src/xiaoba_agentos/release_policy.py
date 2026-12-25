@@ -9,7 +9,7 @@
 - 规则来源：``rules_path`` 为空时读取 ``baseline_root`` 下的
   ``config/release_policy.json``，即上一版的规则；候选改自己的规则或工具
   影响不到自己这一版的档位。
-- 不做内容分析：不提取迁移语句、不比对 JSON 格式骨架、不检测目录内字节
+- 除版本簿记及监看界面呈现，不做内容分析：不提取迁移语句、不比对 JSON 格式骨架、不检测目录内字节
   不变的移动或改名。这些情况一律按普通新增/删除/修改走路径规则。
 - 迁移档只认五样：数据库 schema 常量、``docs/DEPLOYMENT.json`` 的 ``steps``、
   ``contract_declarations`` 版本号、受管顶层目录或根文件集合的增减、
@@ -680,6 +680,220 @@ def _release_bookkeeping(path: str, baseline: SideTree, candidate: SideTree) -> 
     return None
 
 
+# 只认上一版解释的视觉数据，绝不加载候选代码，也不对任意 CSS 做“安全”猜测。
+_VISUAL_DATA = "src/xiaoba_monitor_shared/tools/visual.json"
+_VISUAL_PAGE = "src/xiaoba_monitor_shared/xiaoba-monitor.html"
+_VISUAL_INSTALLED = "src/xiaoba_agentos/review_ui_assets/xiaoba-monitor.html"
+_VISUAL_INDEX = "src/xiaoba_agentos/review_ui_assets/manifest.json"
+_VISUAL_PATHS = frozenset((_VISUAL_DATA, _VISUAL_PAGE, _VISUAL_INSTALLED, _VISUAL_INDEX))
+_VISUAL_START = b'<style id="xb-visual-v1">'
+_VISUAL_END = b'</style>'
+_VISUAL_LIMITS = {
+    'edge': (6, 10), 'gap': (4, 12), 'selectedBottom': (18, 26),
+    'logRadius': (12, 24), 'thumbPercent': (34, 58),
+}
+_ICON_TARGETS = {
+    "agy": "[data-xb-brand=agy]", "dsh": "[data-xb-brand=dsh]",
+    "codex": "[data-xb-brand=codex]", "codexDark": "[data-dark] [data-xb-brand=codex]",
+    "codebuddy": "[data-xb-brand=codebuddy]",
+}
+
+
+def _visual_icon(value: Any) -> str:
+    """只接收固定 64×64 RGBA 像素。自己写无附加块的 PNG，拒绝 URL、SVG 和任意压缩流。"""
+    import base64
+    import struct
+    import zlib
+    if type(value) is not str or len(value) != 21848:
+        raise ValueError("icon requires 64x64 RGBA")
+    data = base64.b64decode(value, validate=True)
+    if len(data) != 16384 or base64.b64encode(data).decode('ascii') != value:
+        raise ValueError("noncanonical RGBA")
+    if sum(alpha >= 128 for alpha in data[3::4]) < 128:
+        raise ValueError("icon has insufficient visible pixels")
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (struct.pack(">I", len(payload)) + tag + payload
+                + struct.pack(">I", zlib.crc32(tag + payload)))
+
+    raw = b''.join(b'\0' + data[i:i+256] for i in range(0, len(data), 256))
+    # 单个不压缩的 DEFLATE 块，不受机器上压缩器版本影响。
+    packed = (b'\x78\x01\x01' + struct.pack('<HH', len(raw), 65535-len(raw))
+              + raw + struct.pack('>I', zlib.adler32(raw)))
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>2I5B', 64, 64, 8, 6, 0, 0, 0))
+           + chunk(b'IDAT', packed) + chunk(b'IEND', b''))
+    return base64.b64encode(png).decode('ascii')
+
+
+def visual_css(raw: bytes) -> bytes:
+    """从规范 JSON 生成唯一的、有限值域的视觉块。选择器和属性均由可信实现持有。"""
+    if len(raw) > 120000:
+        raise ValueError("visual file too large")
+    v = json.loads(raw.decode("ascii"))
+    if type(v) is not dict or set(v) != set(_VISUAL_LIMITS) | {'ink', 'icons'}:
+        raise ValueError("visual fields mismatch")
+    if (json.dumps(v, sort_keys=True, indent=2) + "\n").encode("ascii") != raw:
+        raise ValueError("noncanonical visual data")
+    for key, (low, high) in _VISUAL_LIMITS.items():
+        if type(v[key]) is not int or not low <= v[key] <= high:
+            raise ValueError("invalid visual value: " + key)
+    ink = v['ink']
+    if (type(ink) is not str or not re.fullmatch(r'#[0-9a-f]{6}', ink)
+            or any(int(ink[i:i+2], 16) > cap for i, cap in ((1, 48), (3, 64), (5, 96)))):
+        raise ValueError("ink must be dark")
+    icons = v['icons']
+    if type(icons) is not dict or not set(icons) <= set(_ICON_TARGETS):
+        raise ValueError("icon slot mismatch")
+    radius = v['logRadius']
+    css = [
+        'html[data-ag35] body{--ink:%s}' % ink,
+        'html body .wrap .panel.rc-queue{--edge:%dpx;--inset:%dpx}' % (v['edge'], v['edge']+12),
+        'html body .wrap .rc-queue #rcList{gap:%dpx}' % v['gap'],
+        'html[data-ag35] body .wrap .rc-list .rc-item[aria-current=true]{padding-bottom:%dpx}' % v['selectedBottom'],
+        'html body .wrap #log{border-radius:0 0 %dpx %dpx!important}' % (radius, radius),
+        'html body .wrap :is(.rc-list,#log,.table-scroll,.rc-items,#xbPool,#xbReview,.rc-body)'
+        '{scrollbar-color:color-mix(in srgb,var(--xbFg) %d%%,transparent) transparent!important}' % v['thumbPercent'],
+    ]
+    for slot in sorted(icons):
+        css.append(_ICON_TARGETS[slot] + '{--xbBrandUrl:url(data:image/png;base64,' + _visual_icon(icons[slot]) + ')}')
+    return ''.join(css).encode('ascii')
+
+
+def render_visual(page: bytes, raw: bytes) -> bytes:
+    if page.count(_VISUAL_START) != 1:
+        raise ValueError("visual slot missing or ambiguous")
+    before, tail = page.split(_VISUAL_START)
+    _, end, after = tail.partition(_VISUAL_END)
+    if not end:
+        raise ValueError("unclosed visual slot")
+    return before + _VISUAL_START + visual_css(raw) + end + after
+
+
+def _visual_changes(baseline: SideTree, candidate: SideTree) -> frozenset:
+    """只有视觉数据、两个逐字生成的页面和严格衔接的安装清单可联合降档。"""
+    if not all(baseline.has(p) and candidate.has(p) for p in _VISUAL_PATHS):
+        return frozenset()
+    if baseline.sha(_VISUAL_DATA) == candidate.sha(_VISUAL_DATA):
+        return frozenset()
+
+    def content(side: SideTree, name: str) -> bytes:
+        raw = side.physical(name).read_bytes()
+        if _sha256_bytes(raw) != side.sha(name):
+            raise ValueError("visual input changed")
+        return raw
+
+    try:
+        old = content(baseline, _VISUAL_PAGE)
+        new = content(candidate, _VISUAL_PAGE)
+        if (old == new or old != content(baseline, _VISUAL_INSTALLED)
+                or new != content(candidate, _VISUAL_INSTALLED)
+                or old != render_visual(old, content(baseline, _VISUAL_DATA))
+                or new != render_visual(old, content(candidate, _VISUAL_DATA))):
+            return frozenset()
+        # 根据旧清单重造整个新清单，不能改目标路径、其他资源、历史或新增字段。
+        index = json.loads(content(baseline, _VISUAL_INDEX).decode("utf-8"))
+        rows = index["files"]
+        if len(rows) != 20 or len({row["asset"] for row in rows}) != 20:
+            return frozenset()
+        if sum(row["asset"] == "xiaoba-monitor.html" for row in rows) != 1:
+            return frozenset()
+        for row in rows:
+            row["before_sha256"] = row["after_sha256"]
+            if row["asset"] == "xiaoba-monitor.html":
+                if row["before_sha256"] != _sha256_bytes(old):
+                    return frozenset()
+                row["after_sha256"] = _sha256_bytes(new)
+        encoded = (json.dumps(index, ensure_ascii=False, indent=2) + '\n').encode("utf-8")
+        if content(candidate, _VISUAL_INDEX) != encoded:
+            return frozenset()
+        return _VISUAL_PATHS
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return frozenset()
+
+
+
+_MONITOR_ROOT = "src/xiaoba_monitor_shared/"
+_REVIEW_ROOT = "src/xiaoba_review/"
+_INSTALLED_ROOT = "src/xiaoba_agentos/review_ui_assets/"
+_PAIRED_UI = ("xiaoba-monitor.html", "monitor-review-center.js", "monitor-keypool.js")
+_MONITOR_UI = frozenset(
+    [_MONITOR_ROOT + f for f in (*_PAIRED_UI, "director.html", "tools/aurora-glass.js",
+        "tools/aurora-glass.css", "小八3D导演台/src/glass.css", "小八3D导演台/src/style.css",
+        "小八3D导演台/dist/workspace/ocean-theme.css", "小八3D导演台/public/workspace/ocean-theme.css")]
+    + [_REVIEW_ROOT + f for f in ("agent-pool-native.js", "agent-pool.css", "agent-pool.html",
+                                 "agent-pool.js", "page.html", "page.js", "native-center.js")])
+_UI_CHECK_SHA256 = "0a8a2c2694f684eedcc287b7bc44a4e596de884e0655dc9b94281ed10158676b"
+
+
+def _monitor_ui_changes(baseline: SideTree, candidate: SideTree) -> frozenset:
+    """纯呈现按内容证明。只信任已发布的分析器，候选文件只作字节输入。"""
+    import subprocess
+
+    def data(side, path):
+        raw = side.physical(path).read_bytes()
+        if len(raw) > 2_000_000 or _sha256_bytes(raw) != side.sha(path):
+            raise ValueError("unverified input")
+        return raw
+
+    try:
+        changed = {f for f in _MONITOR_UI if baseline.has(f) and candidate.has(f)
+                   and baseline.sha(f) != candidate.sha(f)}
+        if not changed:
+            return frozenset()
+        pairs = []
+        approved = set(changed)
+        for path in sorted(changed):
+            old, new = data(baseline, path), data(candidate, path)
+            if path == _VISUAL_PAGE:
+                a, b = data(baseline, _VISUAL_DATA), data(candidate, _VISUAL_DATA)
+                if old != render_visual(old, a) or new != render_visual(new, b):
+                    return frozenset()
+                # Remove only the canonical generated block from the comparison.
+                if a != b:
+                    old = render_visual(old, b)
+                    approved.add(_VISUAL_DATA)
+            pairs.append((path, old.decode("utf-8"), new.decode("utf-8")))
+
+        # A projected script/page must match both copies and the canonical
+        # predecessor transition. No exemptions for redirection or new fields.
+        paired = {f for f in _PAIRED_UI if _MONITOR_ROOT + f in changed}
+        if paired or (baseline.has(_VISUAL_INDEX) and candidate.has(_VISUAL_INDEX)
+                      and baseline.sha(_VISUAL_INDEX) != candidate.sha(_VISUAL_INDEX)):
+            index = json.loads(data(baseline, _VISUAL_INDEX))
+            rows = index["files"]
+            names = {row["asset"] for row in rows}
+            if len(rows) != 20 or len(names) != 20 or not paired <= names:
+                return frozenset()
+            for row in rows:
+                row["before_sha256"] = row["after_sha256"]
+                f = row["asset"]
+                if f in paired:
+                    installed, source = _INSTALLED_ROOT + f, _MONITOR_ROOT + f
+                    if (row["before_sha256"] != baseline.sha(source)
+                            or any(data(s, installed) != data(s, source) for s in (baseline, candidate))):
+                        return frozenset()
+                    row["after_sha256"] = candidate.sha(source)
+                    approved.add(installed)
+            expected = (json.dumps(index, ensure_ascii=False, indent=2) + "\n").encode()
+            if data(candidate, _VISUAL_INDEX) != expected:
+                return frozenset()
+            approved.add(_VISUAL_INDEX)
+
+        helper = Path(__file__).resolve().parents[2] / "scripts/monitor_ui_scope.cjs"
+        if helper.is_symlink() or _sha256_file(helper) != _UI_CHECK_SHA256:
+            return frozenset()
+        executable = Path.home() / ".local/bin/node"
+        result = subprocess.run([str(executable), "--expose-internals", "--max-old-space-size=256",
+                                 "--disallow-code-generation-from-strings", str(helper)],
+                                input=json.dumps(pairs, ensure_ascii=False).encode(), capture_output=True,
+                                timeout=12, env={"PATH": "/usr/bin:/bin"}, cwd=helper.parent)
+        if result.returncode == 0 and result.stdout == b"ui":
+            return frozenset(approved)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
+        pass
+    return frozenset()
+
+
 def _tier_change(path: str, change_type: str, baseline: SideTree, candidate: SideTree,
                  rules: Dict[str, Any], protected: List[str], baseline_refs: List[str],
                  candidate_refs: List[str], db_values: Dict[str, Any],
@@ -711,7 +925,15 @@ def _tier_change(path: str, change_type: str, baseline: SideTree, candidate: Sid
             # 源码布局下唯一可重算的派生清单是 SOURCE_MANIFEST.json：建侧阶段
             # 已按真实文件逐项实算校验，不一致会先失败关闭，走不到这里。
             reasons.append("SOURCE_MANIFEST.json 已按真实文件重算校验一致")
-        if change_type == _CHANGE_MODIFIED and tier != "patch":
+        if (change_type == _CHANGE_MODIFIED and tier == "regular"
+                and rule["id"] == "runtime-source" and path in rules.get("_verified_visual", ())):
+            tier = "patch"
+            floor_exempt = True
+            reasons.append("上一版验明的监看呈现改动及精确重建的安装清单")
+        elif (change_type == _CHANGE_MODIFIED and tier != "patch"
+              and path not in _VISUAL_PATHS and path not in _MONITOR_UI
+              and path != "scripts/monitor_ui_scope.cjs" and not path.startswith("src/xiaoba_monitor_shared/")
+              and not path.startswith("src/xiaoba_agentos/review_ui_assets/")):
             bookkeeping = _release_bookkeeping(path, baseline, candidate)
             if bookkeeping is not None:
                 tier = "patch"
@@ -925,6 +1147,8 @@ def classify_release(baseline_root: Any, candidate_root: Any, *,
             contracts_by_path.setdefault(spec["path"], spec)
         marks_paths = _effective_marks_paths(rules)
         rules_view = dict(rules)
+        rules_view["_verified_visual"] = (_visual_changes(baseline, candidate)
+                                          | _monitor_ui_changes(baseline, candidate))
         rules_view["_contracts_by_path"] = contracts_by_path
         rules_view["_marks_paths"] = marks_paths
 

@@ -880,6 +880,118 @@ class BuiltinFloorTest(PolicyTestCase):
         self.assertIsNone(result["calculated_tier"])
 
 
+class VisualTierTest(PolicyTestCase):
+    """Real classifier and manifests. No network, production files or external databases."""
+    raw_path = 'src/xiaoba_monitor_shared/tools/visual.json'
+    page_path = 'src/xiaoba_monitor_shared/xiaoba-monitor.html'
+    html_path = 'src/xiaoba_agentos/review_ui_assets/xiaoba-monitor.html'
+    index_path = 'src/xiaoba_agentos/review_ui_assets/manifest.json'
+
+    def visual_pair(self, **updates):
+        from xiaoba_agentos.release_policy import render_visual
+        a, b = self.source_pair()
+        seed = dict(edge=6, gap=6, ink='#081c38', logRadius=16, thumbPercent=38,
+                    selectedBottom=18, icons={})
+        tpl = b'<style id="xb-visual-v1"></style><button>audit</button>'
+        old = '0' * 64
+        for root, data in ((a, seed), (b, dict(seed, **updates))):
+            raw = json.dumps(data, sort_keys=True, indent=2) + '\n'
+            root.write(self.raw_path, raw)
+            page = render_visual(tpl, raw.encode())
+            for rel in (self.page_path, self.html_path):
+                root.write(rel, page.decode())
+            digest = hashlib.sha256(page).hexdigest()
+            rows = [dict(asset='xiaoba-monitor.html', base='assistant', relative='tools/page',
+                         before_sha256=old, after_sha256=digest)]
+            rows += [dict(asset='x'+str(i), before_sha256='a'*64, after_sha256='a'*64)
+                     for i in range(19)]
+            root.write(self.index_path, json.dumps(dict(version=1, files=rows), indent=2)+'\n')
+            old = digest
+            root.rebuild_manifest()
+        return a, b
+
+    def verdict(self, a, b, expected):
+        b.rebuild_manifest()
+        result = self.classify(a.root, b.root)
+        self.assertTrue(result["ok"], result["problems"])
+        self.assertEqual(expected, result['calculated_tier'], result.get('changes'))
+        return result
+
+    def test_bounded_layout_and_color_patch(self):
+        a,b = self.visual_pair(ink='#203050', gap=11, edge=8, selectedBottom=24, logRadius=20, thumbPercent=48)
+        result = self.verdict(a,b,'patch')
+        for path in (self.raw_path, self.page_path, self.html_path, self.index_path):
+            self.assertChange(result, path, 'modified', 'patch')
+
+    def test_rgba_asset_reencoded_as_static_png(self):
+        import base64
+        import zlib
+        import re
+        pixels = bytes([20,100,220,255])*4096
+        a,b = self.visual_pair(icons={'agy':base64.b64encode(pixels).decode('ascii')})
+        self.verdict(a,b,'patch')
+        url = re.search(rb'data:image/png;base64,([A-Za-z0-9+/=]+)', (b.root/self.html_path).read_bytes())
+        raw = base64.b64decode(url.group(1), validate=True)
+        self.assertEqual(raw[:8], b'\x89PNG\r\n\x1a\n')
+        self.assertEqual(b'IDAT',raw[37:41])
+        self.assertEqual(zlib.decompress(raw[41:-16]), (b'\0'+pixels[:256])*64)
+
+    def test_non_visual_and_mixed_changes_still_reviewed(self):
+        a,b = self.visual_pair(edge=9)
+        b.write('src/xiaoba_monitor_shared/monitor-review-center.js', 'alert(1)')
+        self.verdict(a,b,'regular')
+
+    def test_reject_embedded_executable_or_undeclared_style(self):
+        a,b = self.visual_pair(gap=10)
+        for path in (self.page_path,self.html_path):
+            b.write(path, (b.root/path).read_text()+'<script>void 0</script>')
+        manifest = json.loads((b.root/self.index_path).read_text())
+        manifest['files'][0]['after_sha256'] = _sha256_file(b.root/self.html_path)
+        b.write(self.index_path, json.dumps(manifest,indent=2)+'\n')
+        self.verdict(a,b,'regular')
+
+    def test_manifest_redirection_rejected(self):
+        a,b = self.visual_pair(gap=5)
+        b.write(self.index_path,(b.root/self.index_path).read_text().replace('tools/page','elsewhere'))
+        self.verdict(a,b,'regular')
+
+    def test_both_html_projections_must_match(self):
+        a,b = self.visual_pair(logRadius=17)
+        b.write(self.page_path,(a.root/self.page_path).read_text())
+        self.verdict(a,b,'regular')
+
+    def test_only_typed_canonical_visual_fields(self):
+        from xiaoba_agentos.release_policy import visual_css
+        a,b = self.visual_pair(gap=5)
+        good = (b.root/self.raw_path).read_text()
+        for delta in [dict(ink='#ffffff'), dict(ink='red}html{display:none'),dict(ink=1),
+                      dict(edge=4),dict(gap=True),dict(gap=12.0),dict(thumbPercent=0),
+                      dict(selectedBottom=17),dict(logRadius=300),dict(url='https://invalid'),
+                      dict(icons={'dsh':'<svg/>'}),dict(icons={'unknown':'x'}),
+                      dict(icons={'dsh':'A'*21846+'=='})]:
+            value=json.dumps(dict(json.loads(good),**delta),sort_keys=True,indent=2)+'\n'
+            with self.subTest(fields=list(delta)):
+                with self.assertRaises(ValueError):
+                    visual_css(value.encode())
+                b.write(self.raw_path,value)
+                self.verdict(a,b,'regular')
+        b.write(self.raw_path,good.replace('  "gap": 5,','  "gap": 6,\n  "gap": 5,'))
+        self.verdict(a,b,'regular')
+
+    def test_regular_when_vision_manifest_does_not_derive_from_predecessor(self):
+        a,b = self.visual_pair(gap=8)
+        b.write(self.index_path,(a.root/self.index_path).read_text())
+        self.verdict(a,b,'regular')
+
+    def test_duplicate_render_slots_rejected(self):
+        from xiaoba_agentos.release_policy import render_visual
+        a,b = self.visual_pair(edge=7)
+        page=(b.root/self.html_path).read_bytes()
+        for invalid in (b'',page+page,page.split(b'</style>')[0]):
+            with self.assertRaises(ValueError):
+                render_visual(invalid, (b.root/self.raw_path).read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()
 

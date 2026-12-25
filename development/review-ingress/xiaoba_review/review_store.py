@@ -20,16 +20,9 @@ import threading
 import time
 import uuid
 
+from xiaoba_agentos.fingerprints import sha256_file, strict_json as canonical, strict_json_digest as digest
 from xiaoba_agentos.value_scoring import duplicate_reference, duplicate_fields
 from xiaoba_agentos.output_hygiene import detect_reasoning_leak, contains_non_answer_markers
-
-
-def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
 def identifier():
@@ -585,7 +578,7 @@ class ReviewStore:
             if (summary_path.resolve(strict=True).parent!=root
                     or old_path.resolve(strict=False).parent!=root):
                 return False
-            if hashlib.sha256(summary_path.read_bytes()).hexdigest()!=item['summary_sha256']:
+            if sha256_file(summary_path)!=item['summary_sha256']:
                 return False
             summary_sidecar=summary_path.with_suffix(summary_path.suffix+'.status.json')
             if summary_sidecar.is_symlink():
@@ -595,11 +588,11 @@ class ReviewStore:
                     or metadata.get('evidence_sha256')!=item['summary_sha256']):
                 return False
             old_sidecar=old_path.with_suffix(old_path.suffix+'.status.json')
-            if old_path.exists() and hashlib.sha256(old_path.read_bytes()).hexdigest()!=item['old_sha256']:
+            if old_path.exists() and sha256_file(old_path)!=item['old_sha256']:
                 return False
             if old_sidecar.exists():
                 if (old_sidecar.is_symlink() or item['old_sidecar_sha256'] is None
-                        or hashlib.sha256(old_sidecar.read_bytes()).hexdigest()!=item['old_sidecar_sha256']):
+                        or sha256_file(old_sidecar)!=item['old_sidecar_sha256']):
                     return False
             self._file_state.undo.extend((
                 (old_path,old_path.read_bytes() if old_path.exists() else None),
@@ -1556,11 +1549,12 @@ class ReviewStore:
                 packet['data'] = json.loads(packet['data'])
         return {'sources': sources, 'requests': requests, 'decision_packets': packets}
 
-    def decision_materials(self):
+    def decision_materials(self, *, with_context=False):
         """Project acknowledged packets and human decisions without running intake or replay."""
         uri = Path(self.path).resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
             db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             rows = db.execute('''
                 WITH materials AS (
@@ -1589,6 +1583,49 @@ class ReviewStore:
                 )
                 ORDER BY m.ack_at DESC, m.id DESC
             ''').fetchall()
+            sources = {r[0]: (r[1], r[2]) for r in db.execute('''
+                SELECT id, json_extract(data, '$.source_ref'), json_extract(data, '$.node.name')
+                FROM ri_sources WHERE json_valid(data)
+            ''')}
+            # Current labels only. Never substitute the name of a reassigned source.
+            def public_vote(review):
+                receipt = review['receipt']
+                public = {k: receipt.get(k) for k in ('reviewer_id', 'verdict', 'score')}
+                ref, name = sources.get(public['reviewer_id'], (None, None))
+                if (isinstance(ref, str) and ref and receipt.get('source_ref') == ref
+                        and isinstance(name, str) and name.strip() and len(name) <= 80
+                        and name.isprintable()):
+                    public['reviewer_name'] = name.strip()
+                return public
+
+            gaps = []
+            history_only = []
+            frozen_count = 0
+            if with_context:
+                from xiaoba_agentos.store_tasks import FROZEN_TASK_STATUSES
+                states = tuple(FROZEN_TASK_STATUSES)
+                if states:
+                    marks = ','.join('?' for _ in states)
+                    frozen_count = db.execute('SELECT count(*) FROM tasks WHERE status IN (' + marks + ')',
+                                              states).fetchone()[0]
+                covered = {(row['candidate_id'], row['candidate_sha256']) for row in rows
+                           if row['review_type'] != 'reuse_change' and row['candidate_sha256']}
+                # This projection comes from the current candidate in this transaction.
+                # An obsolete packet can never confer permission or supply an action.
+                active = {(row['candidate_id'], row['candidate_sha256']) for row in rows
+                          if row['review_type'] != 'reuse_change' and row['candidate_sha256']
+                          and row['current'] and row['request_state'] == 'submitted'}
+                for cid, sha, status, stamp in db.execute('''
+                    SELECT task_id, evidence_sha256, status, created_at FROM memory_candidates
+                    WHERE status IN ('delivery_approved','pending_delivery_review',
+                                     'pending_final_review','revalidation_required','publication_failed')
+                    ORDER BY created_at DESC, task_id
+                '''):
+                    if (cid, sha) in active:
+                        continue
+                    target = history_only if (cid, sha) in covered else gaps
+                    target.append({'candidate_id': cid, 'candidate_sha256': sha,
+                                   'candidate_status': status, 'created_at': stamp})
             formal = {}
             if any(row['review_type'] == 'reuse_change' for row in rows):
                 from xiaoba_agentos.formal_review import projection
@@ -1597,7 +1634,8 @@ class ReviewStore:
             # Reuses trial_summary from the original card; readiness is never derived from
             # candidate_status alone (a pending_final_review card can still be blocked).
             validation_cache = {}
-            for candidate_id in {row['candidate_id'] for row in rows}:
+            for candidate_id in ({row['candidate_id'] for row in rows}
+                                 | {row['candidate_id'] for row in gaps}):
                 view = {"available": False, "state": None, "ready": False, "required": False,
                         "kind": None, "route": None, "checks": [], "reasons": [],
                         "disagreement": False, "rounds_used": 0, "trial_count": 0}
@@ -1644,6 +1682,8 @@ class ReviewStore:
             title = (row['prompt'] or '').strip().split('\n', 1)[0][:84]
             status = row['candidate_status']
             evidence_sha = row['evidence_sha256']
+            version = row['candidate_sha256']
+            valid_version = isinstance(version, str) and re.fullmatch(r'[0-9a-f]{64}', version) is not None
             if row['review_type'] == 'reuse_change':
                 original = formal.get(row['candidate_id'], {})
                 if original.get('entry_type') != 'reuse_change':
@@ -1653,14 +1693,22 @@ class ReviewStore:
                 title = '复用改动终审' if original else ''
                 decisions = []
                 decision = original.get('decision') or {}
-                if decision.get('reviewed_sha256') == row['candidate_sha256'] and decision.get('decision'):
+                if valid_version and decision.get('reviewed_sha256') == version and decision.get('decision'):
                     decisions.append({'stage': 'final', 'id': row['candidate_id'], 'decision': decision['decision'],
                                       'note': decision.get('note'), 'created_at': decision.get('decided_at')})
-            same_version = bool(evidence_sha and row['candidate_sha256'] == evidence_sha)
+            if not valid_version:
+                decisions = []
+            comparable = (valid_version and isinstance(evidence_sha, str)
+                          and re.fullmatch(r'[0-9a-f]{64}', evidence_sha) is not None)
+            same_version = comparable and version == evidence_sha
             if status is None:
                 action, reason = None, '暂无可定位的原卡。可打开审查任务查看该轮回执。'
+            elif not comparable:
+                action, reason = None, '缺少有效摘要，无法核对正文版本。请在审查任务中查看当时的回执。'
             elif not same_version:
                 action, reason = None, '这份材料对应的正文版本与原卡当前版本不同。可打开审查任务查看当时的回执。'
+            elif not row['current'] or row['request_state'] != 'submitted':
+                action, reason = 'view', '正文同版，原请求已失效或已被替代。仅回看历史，当前进度以原卡为准。'
             elif status == 'pending_delivery_review' or (row['review_type'] == 'reuse_change' and status == 'pending'):
                 action, reason = 'review', '进入原卡可核对正文，并按当前状态作出裁决。'
             else:
@@ -1674,18 +1722,23 @@ class ReviewStore:
                     'awaiting_review': '可在复用改动原卡查看审查进度及当前操作。',
                     'stale': '可在复用改动原卡查看版本变化及当前操作。',
                 }.get(status, '可在原卡查看当前状态及已记录的裁决。')
-            verdicts = [{key: review['receipt'].get(key) for key in ('reviewer_id', 'verdict', 'score')}
-                        for review in packet['reviews']]
+            verdicts = [public_vote(review) for review in packet['reviews']]
             materials.append({
                 'packet_id': row['id'], 'request_id': row['request_id'], 'candidate_id': row['candidate_id'],
                 'candidate_sha256': row['candidate_sha256'], 'title': title,
                 'review_type': packet['subject'].get('review_type'), 'plan_revision': packet['plan_revision'],
                 'ack_at': row['ack_at'], 'current': bool(row['current']), 'request_state': row['request_state'],
-                'candidate_status': status, 'same_version': same_version,
+                'candidate_status': status, 'same_version': same_version, 'version_comparable': comparable,
                 'candidate_action': action, 'candidate_action_reason': reason,
                 'verdicts': verdicts, 'decisions': decisions,
-                'validation': validation_view(row['candidate_id']),
+                'validation': (unavailable if row['review_type'] == 'reuse_change'
+                               else validation_view(row['candidate_id'])),
             })
+        if with_context:
+            for row in gaps + history_only:
+                row['validation'] = validation_view(row['candidate_id'])
+            return {'materials': materials, 'without_materials': gaps,
+                    'cards_with_history_only': history_only, 'frozen_count': frozen_count}
         return materials
 
     # -- 用户介入通道：桌面 / 网页节点的小八出卡、用户发送、用户贴回、小八校验 --

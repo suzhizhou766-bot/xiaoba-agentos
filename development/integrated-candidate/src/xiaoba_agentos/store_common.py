@@ -2,27 +2,15 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import sqlite3
-import time
-import uuid
-import fcntl
-from contextlib import contextmanager
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
-from zoneinfo import ZoneInfo
+from typing import Any, Dict, Optional
 
+from .fingerprints import canonical_json as _canonical
 from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
 
 
 class LeaseLostError(ValueError):
     """Raised inside a write transaction when a Worker's (task_id, attempt) lease is no longer live."""
-
-
-def _canonical(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 # Snapshot fields derived at submission time from memory, skills, config and

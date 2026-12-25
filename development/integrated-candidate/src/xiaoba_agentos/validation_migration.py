@@ -24,7 +24,7 @@ def _resolve_connection(target: Union[sqlite3.Connection, Path, str]) -> tuple[s
     return conn, True
 
 
-def is_validation_extension_installed(conn: sqlite3.Connection) -> bool:
+def _is_validation_extension_installed_uncached(conn: sqlite3.Connection) -> bool:
     """Fail closed on unsupported versions and incomplete extension schemas."""
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
@@ -92,6 +92,16 @@ def is_validation_extension_installed(conn: sqlite3.Connection) -> bool:
     return ("check(roundin(1,2))" in compact
             and "check(statusin('pending','running','passed','failed','paused'))" in compact
             and "check(lineage_statusin('pending_round_1','round_1_running','pending_round_2','round_2_running','ready_for_final','retired','paused','awaiting_check','awaiting_diff_materials'))" in lineage_sql)
+
+
+def is_validation_extension_installed(conn: sqlite3.Connection) -> bool:
+    """Fail closed on unsupported versions and incomplete extension schemas."""
+    from .read_snapshot import get_snapshot
+
+    snap = get_snapshot(conn)
+    if snap is not None:
+        return snap.validation_extension_installed(_is_validation_extension_installed_uncached)
+    return _is_validation_extension_installed_uncached(conn)
 
 
 def apply_validation_schema_migration(

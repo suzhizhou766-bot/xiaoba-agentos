@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
-  "runtime_dir": "/Users/suzhizhou/Documents/小八AgentOS/.runtime",
-  "project_dir": "/Users/suzhizhou/Documents/小八AgentOS",
+  "runtime_dir": "/Users/suzhizhou/Documents/小八AgentOS 2.0/.runtime",
+  "project_dir": "/Users/suzhizhou/Documents/小八AgentOS 2.0",
   "release": {
-    "index_path": "/Users/suzhizhou/Documents/小八AgentOS/.runtime/releases/index.json",
-    "expected_version": "v1.6.35",
+    "index_path": "/Users/suzhizhou/Documents/小八AgentOS 2.0/.runtime/releases/index.json",
+    "expected_version": "v2.0.3",
     "final_publish_requires_human": true
   },
   "worker": {
@@ -32,7 +32,7 @@
     "knowlp_python": "/Users/suzhizhou/Documents/私人助理/.runtime/venvs/knowlp/bin/python",
     "knowlp_module": "/Users/suzhizhou/Documents/Codex/KnowLP/runtime/knowlp_mcp.py",
     "knowlp_vault": "/Users/suzhizhou/Documents/私人助理/第二大脑",
-    "knowlp_graph_dir": "/Users/suzhizhou/Documents/小八AgentOS/.runtime/knowlp",
+    "knowlp_graph_dir": "/Users/suzhizhou/Documents/小八AgentOS 2.0/.runtime/knowlp",
     "knowlp_enabled": true,
     "knowlp_limit": 6
   },
@@ -82,7 +82,7 @@
     "obsidian_vault": "/Users/suzhizhou/Documents/私人助理/第二大脑",
     "knowlp_module": "/Users/suzhizhou/Documents/Codex/KnowLP/runtime/knowlp_mcp.py",
     "knowlp_vault": "/Users/suzhizhou/Documents/私人助理/第二大脑",
-    "knowlp_graph_dir": "/Users/suzhizhou/Documents/小八AgentOS/.runtime/knowlp",
+    "knowlp_graph_dir": "/Users/suzhizhou/Documents/小八AgentOS 2.0/.runtime/knowlp",
     "agy_command": "/Users/suzhizhou/.local/bin/agy"
   }
 }

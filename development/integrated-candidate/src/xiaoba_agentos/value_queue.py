@@ -11,6 +11,8 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
+from .fingerprints import strict_json, strict_json_digest
+
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _DEFER_FIELDS = {
@@ -151,7 +153,7 @@ def _assessment_payload(payload: Any) -> Dict[str, Any]:
 
 
 def _canonical(payload: Dict[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return strict_json(payload)
 
 
 def _event_rows(conn: sqlite3.Connection, event_type: str):
@@ -360,14 +362,14 @@ def assessment_from_review_request_tx(
                 or card.get("reviewer_role") != assignment["role"]
                 or card.get("reviewer_id") != assignment["source_id"]
                 or card.get("candidate_sha256") != candidate_sha256
-                or card.get("input_digest") != hashlib.sha256(_canonical(common).encode("utf-8")).hexdigest()
+                or card.get("input_digest") != strict_json_digest(common)
                 or card.get("review_type") != "new_experience"
                 or card.get("value_review") != {"version": 1}
                 or card.get("channel") not in {"backend_adapter", "external_handoff"}):
             raise ValueError("价值审查任务卡与候选或审查席位不匹配")
         card_material = dict(card)
         card_digest = card_material.pop("card_digest", None)
-        if card_digest != hashlib.sha256(_canonical(card_material).encode("utf-8")).hexdigest():
+        if card_digest != strict_json_digest(card_material):
             raise ValueError("价值审查任务卡摘要无效")
         source_row = conn.execute("SELECT data FROM ri_sources WHERE id=?", (assignment["source_id"],)).fetchone()
         if source_row is None:
@@ -412,7 +414,7 @@ def assessment_from_review_request_tx(
             raise ValueError("价值审查回执损坏") from exc
         if not isinstance(data, dict):
             raise ValueError("价值审查回执损坏")
-        if hashlib.sha256(_canonical(data).encode("utf-8")).hexdigest() != receipt["digest"]:
+        if strict_json_digest(data) != receipt["digest"]:
             raise ValueError("价值审查回执摘要无效")
         for key in (
             "review_request_id", "assignment_id", "reviewer_role", "plan_revision", "reviewer_id",

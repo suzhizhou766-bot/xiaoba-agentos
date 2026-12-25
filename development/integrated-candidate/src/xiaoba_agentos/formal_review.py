@@ -9,6 +9,7 @@ import os
 import re
 import time
 from pathlib import Path
+from .fingerprints import sha256_file
 from .experience_workflow import digest
 from .reuse_scores import REVISION, projection_tx, source_version
 
@@ -84,7 +85,10 @@ def _source(db, item):
 
 
 def review_packet(db, item):
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ri_inbox'").fetchone(): return None
+    from .read_snapshot import get_snapshot
+    snap = get_snapshot(db)
+    has_inbox = snap.table_exists('ri_inbox') if snap is not None else bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ri_inbox'").fetchone())
+    if not has_inbox: return None
     for row in db.execute('SELECT i.data,i.digest FROM ri_inbox i JOIN ri_requests r ON r.id=i.request_id WHERE r.candidate_id=? AND i.current=1 ORDER BY i.ack_at DESC', (item['task_id'],)):
         packet = json.loads(row['data'])
         if digest(packet) != row['digest']: raise ValueError('review packet digest mismatch')
@@ -161,10 +165,15 @@ def _view(item):
     return item
 
 
+def items_tx(db, include_closed=False):
+    _chain(db)
+    return [_view(v) for v in projection(db).values() if include_closed or v['status'] not in {'approved','rejected','withdrawn'}]
+
+
 def items(store, include_closed=False):
-    with store.read_only() as db:
-        _chain(db)
-        return [_view(v) for v in projection(db).values() if include_closed or v['status'] not in {'approved','rejected','withdrawn'}]
+    from .read_snapshot import read_tx_scope
+    with store.read_only() as db, read_tx_scope(db):
+        return items_tx(db, include_closed=include_closed)
 
 
 def subject(db, request_id):
@@ -222,20 +231,28 @@ def record_call(store, source_id, source_sha256):
 
 
 def due(db, now):
+    from .delivery_events import rows
+    from .experience_loop import _event_payload
     events=_clean_events(db); enabled=next((e['value']['enabled_at'] for e in events if e['event_type']==PREFIX+'enabled'),None)
     if enabled is None: return []
     pending={e['source_task_id'] for x in projection(db).values() if x['entry_type']=='unused_batch' and x['status']=='pending' for e in x['entries']}
     scores=projection_tx(db); result=[]
+    app_events, _ = rows(db, ('memory.application_recorded',), _event_payload)
+    formal_calls_by_source = {}
+    for e in app_events:
+        if e['value'].get('formal_reuse'):
+            formal_calls_by_source.setdefault(e['task_id'], []).append(float(e['created_at']))
+    reuse_hits = {
+        row[0]: row[1]
+        for row in db.execute('SELECT source_task_id, max(created_at) FROM memory_reuse GROUP BY source_task_id')
+    }
     for r in db.execute("SELECT mc.*,t.prompt FROM memory_candidates mc JOIN tasks t ON t.id=mc.task_id WHERE mc.status='published' ORDER BY mc.task_id"):
         sid=r['task_id']
         if sid in pending: continue
         resets=[e['value']['decided_at'] for e in events if e['event_type']==PREFIX+'decided' and e['value'].get('entry_type')=='unused_batch' and e['value']['decision']=='approve' and sid in e['value']['source_ids']]
         interval=(14,30,90)[min(len(resets),2)]; start=max(enabled,r['published_at'] or enabled,*resets)
-        from .delivery_events import rows
-        from .experience_loop import _event_payload
-        hit=db.execute('SELECT max(created_at) FROM memory_reuse WHERE source_task_id=?',(sid,)).fetchone()[0]
-        app_events, _ = rows(db, ('memory.application_recorded',), _event_payload)
-        calls=[float(e['created_at']) for e in app_events if e['task_id']==sid and e['value'].get('formal_reuse')]
+        hit=reuse_hits.get(sid)
+        calls=list(formal_calls_by_source.get(sid, ()))
         calls.extend(e['value']['called_at'] for e in events if e['event_type']==PREFIX+'called' and e['value']['source_task_id']==sid)
         calls.extend(e['value']['called_at'] for e in events if e['event_type']==PREFIX+'retrieved' and any(h['source_task_id']==sid for h in e['value']['sources']))
         used=max([v for v in [scores.get(sid,{}).get('last_used_at'),hit,*calls] if v is not None],default=None)
@@ -243,7 +260,7 @@ def due(db, now):
         if now-clock>interval*DAY:
             p=Path(r['published_path'])
             if p.is_symlink() or not p.is_file(): continue
-            result.append({'source_task_id':sid,'source_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'title':r['prompt'],
+            result.append({'source_task_id':sid,'source_sha256':sha256_file(p),'title':r['prompt'],
                 'last_used_at':used,'clock_at':clock,'interval_days':interval,'score':scores.get(sid,{}).get('score',0)})
     return result
 

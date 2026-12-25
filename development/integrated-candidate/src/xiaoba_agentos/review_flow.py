@@ -5,12 +5,12 @@ a decision has the same consequences no matter how it arrived.
 """
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from .fingerprints import sha256_file
 from .config import AppConfig
 from .memory import MemoryBridge, MemoryRecoveryError
 from .store import EventStore, REVIEW_STAGE_ALIASES
@@ -23,7 +23,7 @@ def candidate_sha256(candidate: Dict[str, Any]) -> str:
         path = published_marker if published_marker.is_file() else path
     if not path.is_file():
         raise RuntimeError("memory candidate file is missing")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return sha256_file(path)
 
 
 def _matches_pending_basis_confirmation(verdict: Dict[str, Any], confirmation: Optional[Dict[str, Any]]) -> bool:

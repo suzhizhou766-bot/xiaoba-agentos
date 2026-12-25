@@ -3,44 +3,22 @@ from __future__ import annotations
 
 import base64
 import binascii
-import fcntl
 import hashlib
 import json
 import math
-import os
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
-from zoneinfo import ZoneInfo
+from typing import Any, Dict, Iterable, List, Optional
 
-from .output_hygiene import detect_non_answer_markers, detect_reasoning_leak
+from .fingerprints import sha256_file
 from .task_context import validate_task_input
 from .store_common import (
     LeaseLostError,
     _canonical,
-    _DERIVED_SNAPSHOT_KEYS,
     _submitted_content,
     TASK_SETTLEMENT_SOURCE_STATES,
-    REVIEW_STAGE_ALIASES,
-    normalize_review_stage,
-    REUSE_METRIC_GLOSSARY,
-    _PROTECTED_PUBLIC_EVENTS,
-    b19_write_boundary_reason,
-    MEMORY_CANDIDATE_STATES,
-    MEMORY_ACTIVE_RETRIEVAL_STATES,
-    MEMORY_TERMINAL_STATES,
-    terminal_reregistration_error,
-    MEMORY_CANDIDATE_TRANSITIONS,
-    MEMORY_PUBLICATION_READY_STATES,
-    MEMORY_PUBLICATION_GATE_STATES,
-    MEMORY_REVIEW_STATUS_MAP,
-    LEGACY_DELIVERY_REJECTED,
-    validate_memory_transition,
-    CandidatePublication,
     _view_file_sha256,
 )
 
@@ -443,6 +421,7 @@ class TaskStoreMixin:
         failure_class: Optional[str] = None,
         *,
         expected_attempt: Optional[int] = None,
+        receipt_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         with self.connect() as conn:
             if expected_attempt is not None:
@@ -465,14 +444,20 @@ class TaskStoreMixin:
             receipt_sha256 = _view_file_sha256(receipt_path)
             if receipt_sha256:
                 receipt_reference = {'receipt_path':str(receipt_path), 'receipt_file_sha256':receipt_sha256}
+            finished_payload: Dict[str, Any] = {
+                "agent": row["agent_name"], "run_id": run_id, "status": status, "latency_ms": latency_ms,
+                **receipt_reference, **pool_detail,
+                "receipt_sha256": hashlib.sha256(
+                    json.dumps({'output':output,'status':status},ensure_ascii=False,sort_keys=True,
+                               separators=(',',':'),allow_nan=False).encode()).hexdigest(),
+            }
+            if isinstance(receipt_meta, dict) and receipt_meta:
+                finished_payload["receipt_meta"] = receipt_meta
             self._append_event_tx(
                 conn,
                 row["task_id"],
                 "agent.finished",
-                {"agent": row["agent_name"], "run_id": run_id, "status": status, "latency_ms": latency_ms, **receipt_reference, **pool_detail,
-                 "receipt_sha256": hashlib.sha256(
-                     json.dumps({'output':output,'status':status},ensure_ascii=False,sort_keys=True,
-                                separators=(',',':'),allow_nan=False).encode()).hexdigest()},
+                finished_payload,
             )
 
     def complete(self, task_id: str, result: str, provenance_kind: str = "agentos_multi_adjudicated",
@@ -992,7 +977,7 @@ class TaskStoreMixin:
                     path = receipt_root / task_id / name
                     if not path.is_file():
                         raise ValueError("frozen execution receipt is missing")
-                    if hashlib.sha256(path.read_bytes()).hexdigest() != item.get("sha256"):
+                    if sha256_file(path) != item.get("sha256"):
                         raise ValueError("frozen execution receipt hash mismatch")
             frozen_failures = [
                 item for item in frozen.get("failures", []) if isinstance(item, dict)

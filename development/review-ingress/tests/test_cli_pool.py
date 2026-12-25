@@ -45,7 +45,10 @@ class CliPoolTests(fixtures.FixtureMixin, unittest.TestCase):
                 sys.stderr.write(errors[mode]);sys.exit(2)
             if mode=='noise':
                 for i in range(200):
-                    print(json.dumps({'event':'progress','text':str(i)+'X'*400}),flush=True);time.sleep(.03)
+                    # Fill the 8192-byte reader buffer immediately even on a slow host.
+                    # Keep sending noise well beyond the deadline to detect any reset.
+                    print(json.dumps({'event':'progress','text':str(i)+'X'*400}),flush=True)
+                    if i >= 20: time.sleep(.03)
                 sys.exit(0)
             cardpath=Path(json.loads(prompt.split('XIAOBA_TASK_CARD=',1)[1]))
             card=cardpath.read_text()

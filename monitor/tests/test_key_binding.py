@@ -338,19 +338,13 @@ class PageShowsWaitingForReauthorizationTests(unittest.TestCase):
         keypool_js = monitor_dir / "monitor-keypool.js"
         if keypool_js.is_file():
             text += "\n" + keypool_js.read_text(encoding="utf-8")
-        # 页面文案随 review-ui-install 管理的 html 走；卡 60 保留仓库页时可能尚未合并 Key 绑定 UI。
+        # 本版页面由同一候选提供，缺少中文停用或恢复提示必须失败。
         needles = (
             'reauth:["warn","等待重新授权"]',
-            "地址换了站点 · 旧 Key 已停用 · 重新填 Key 恢复",
+            "站点已更换 · 旧密钥已停用 · 请重新填写密钥",
             'id="kpReauth"',
-            "重新填写 Key 才会恢复发请求",
+            "重新填写密钥后才会恢复请求",
         )
-        missing = [item for item in needles if item not in text]
-        if missing:
-            self.skipTest(
-                "xiaoba-monitor.html 缺 Key 绑定文案（由 review-ui-install 管理，卡 60 保留仓库页）：%s"
-                % "；".join(missing)
-            )
         for item in needles:
             self.assertIn(item, text)
 

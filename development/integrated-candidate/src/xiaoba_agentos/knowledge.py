@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -8,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .fingerprints import sha256_file
 from .config import AppConfig
 
 
@@ -87,7 +87,7 @@ class KnowledgeCatalog:
             if path.suffix.casefold() in _SENSITIVE_SUFFIXES or lowered_parts & _SENSITIVE_PARTS:
                 problems.append(f"价值文件命中敏感排除边界：{item_id}")
                 continue
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            digest = sha256_file(path)
             if digest != str(entry.get("sha256", "")):
                 problems.append(f"价值文件哈希不匹配：{item_id}")
             if mode == "runtime_binding" and not os.access(path, os.X_OK):
@@ -118,7 +118,7 @@ class KnowledgeCatalog:
         index_path = getattr(self.config, "knowledge_index", None)
         if index_path and Path(index_path).is_file():
             try:
-                return hashlib.sha256(Path(index_path).read_bytes()).hexdigest()
+                return sha256_file(Path(index_path))
             except OSError:
                 return None
         return None

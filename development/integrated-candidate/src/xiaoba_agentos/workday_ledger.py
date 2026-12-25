@@ -16,6 +16,8 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo
 
+from .fingerprints import canonical_json as canonical
+
 REFERENCE_BATCH_LIMIT=500
 REFERENCE_FAILURE_LIMIT=3
 
@@ -352,10 +354,6 @@ def day_of(timestamp):
     return datetime.fromtimestamp(timestamp, ZONE).date().isoformat()
 
 
-def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-
-
 def _directory(path):
     # Refuse symlinked destinations, including an existing parent component.
     for part in (path, *path.parents):
@@ -384,6 +382,21 @@ def _write(path, text):
             except OSError:pass
 
 
+_WORKDAY_EVENT_TYPES = (
+    'agent.started',
+    'memory.candidate_staged',
+    'memory.reused',
+    'workday.output_recorded',
+    'agent.finished',
+    'agent_pool.tmux_job',
+    'memory.application_recorded',
+    'task.delivery_recorded',
+    'workday.render_requested',
+    'session.started',
+)
+_WORKDAY_EVENT_MARKS = ','.join('?' for _ in _WORKDAY_EVENT_TYPES)
+
+
 class WorkdayLedger:
     def __init__(self, store, assistant_root):
         self.store = store
@@ -400,7 +413,10 @@ class WorkdayLedger:
             db.execute('BEGIN')
             if not self.store.verify_event_chain_tx(db)['ok']:
                 raise ValueError('workday requires a valid event chain')
-            events = [dict(row) for row in db.execute('SELECT * FROM events ORDER BY sequence')]
+            events = [dict(row) for row in db.execute(
+                f'SELECT * FROM events WHERE event_type IN ({_WORKDAY_EVENT_MARKS}) ORDER BY sequence',
+                _WORKDAY_EVENT_TYPES,
+            )]
             tasks = {r['id']:dict(r) for r in db.execute('SELECT * FROM tasks')}
             candidates = [dict(r) for r in db.execute('SELECT * FROM memory_candidates ORDER BY created_at,task_id')]
             reuse = [dict(r) for r in db.execute('SELECT * FROM memory_reuse ORDER BY created_at,id')]
@@ -465,9 +481,10 @@ class WorkdayLedger:
         for c in candidates:
             for stage in stages.get(c['task_id'],[]):
                 payload=stage['value']
+                who=identity(c['task_id'],stage['sequence'])
                 add(dict(path=payload.get('staged_path',c['staged_path']),sha256=payload.get('evidence_sha256',c['evidence_sha256']),node='memory',task_id=c['task_id'],
-                     agent=identity(c['task_id'],stage['sequence'])[0],
-                     model=identity(c['task_id'],stage['sequence'])[1],kind='新经验',status='pending_delivery_review'),
+                     agent=who[0],
+                     model=who[1],kind='新经验',status='pending_delivery_review'),
                     stage['created_at'],stage['event_id'])
         for r in reuse:
             event=reuses.get((r['task_id'],r['source_task_id']))
@@ -553,25 +570,44 @@ class WorkdayLedger:
             _write(folder/'台账.md','# '+day+' 小八台账\n\nSQLite 阅读视图；原文件留在项目目录。\n\n'+
                    ''.join('- '+r['kind']+' · '+str(r['task_id'] or '无任务 ID')+' · '+r['status']+' · '+r['path']+' · '+('SHA256 '+r['sha256'] if r.get('sha256') else r.get('hash_state','历史记录未保存文件哈希'))+'\n' for r in daily))
             # The previous ledger day is reconstructed from DB dates, never files.
-            days={r['date'] for r in rows}
+            counts_by_day = {}
+            for r in rows:
+                day_counts = counts_by_day.get(r['date'])
+                if day_counts is None:
+                    day_counts = Counter()
+                    counts_by_day[r['date']] = day_counts
+                day_counts[r['kind']] += 1
+            days = set(counts_by_day)
             days.update(e['value']['date'] for e in events if e['event_type']=='workday.render_requested')
             days.update(day_of(e['created_at']) for e in events if e['event_type']=='session.started')
             previous=max((d for d in days if d<day),default=None)
             unfinished=[]
-            if previous:
-                # Carry all unresolved IDs already present on the most recent day,
-                # including tasks carried there from an older day.
-                unfinished=[t for t in tasks.values() if day_of(t['created_at'])<=previous and t['status'] not in TERMINAL]
+            unfinished_by_day = Counter()
+            for t in tasks.values():
+                if t['status'] in TERMINAL:
+                    continue
+                t_day = day_of(t['created_at'])
+                unfinished_by_day[t_day] += 1
+                if previous and t_day <= previous:
+                    # Carry all unresolved IDs already present on the most recent day,
+                    # including tasks carried there from an older day.
+                    unfinished.append(t)
             unfinished.sort(key=lambda t:(t['created_at'],t['id']))
             _write(folder/'接续清单.md','# 接续清单\n\n最近台账：'+str(previous or '无')+'；任务 ID 跨天接续，以 SQLite 当前状态为准。\n\n'+
                    ''.join('- '+t['id']+' · '+t['status']+'\n' for t in unfinished))
             if checks is not None:_write(folder/'本地检测报告.json',canonical(dict(checks,workday=workday_status(self.store)))+'\n')
             catalog=[]
+            sorted_unfinished_days = sorted(unfinished_by_day.items())
+            u_idx = 0
+            u_len = len(sorted_unfinished_days)
+            running_pending = 0
             for d in sorted(days|{day}):
+                while u_idx < u_len and sorted_unfinished_days[u_idx][0] <= d:
+                    running_pending += sorted_unfinished_days[u_idx][1]
+                    u_idx += 1
                 location=self.root/'工作区'/(d+'-小八台账')
-                counts=Counter(r['kind'] for r in rows if r['date']==d)
-                pending=sum(1 for t in tasks.values() if day_of(t['created_at'])<=d and t['status'] not in TERMINAL)
-                catalog.append(dict(date=d,path=str(location),counts={k:counts[k] for k in KINDS},unfinished=pending,
+                counts=counts_by_day.get(d) or Counter()
+                catalog.append(dict(date=d,path=str(location),counts={k:counts[k] for k in KINDS},unfinished=running_pending,
                                     state='可读取' if (location/'_索引.jsonl').is_file() else '已清理、可重新生成'))
             _write(self.catalog/'_索引.jsonl',''.join(canonical(r)+'\n' for r in catalog))
             _write(self.catalog/'总目录.md','# 每日台账总目录\n\n'+''.join('- '+r['date']+' · '+r['state']+' · '+r['path']+' · '+canonical(r['counts'])+' · 未完成 '+str(r['unfinished'])+'\n' for r in catalog))

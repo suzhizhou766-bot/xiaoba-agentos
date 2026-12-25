@@ -4,6 +4,7 @@ import json
 import math
 import time
 
+from .fingerprints import json_digest, sha256_file
 from .output_hygiene import contains_non_answer_markers, detect_reasoning_leak
 from .pool_dispatch import (needs_review, review_vote_problem, review_vote_runs, select_reviewers,
                             load_nodes, task_exclude_ids, worker_nodes)
@@ -25,7 +26,7 @@ def _settlement_committed(store, task_id):
 
 def complete_host(config, store, task_id, receipt, *, user_chose_host=False):
     if not isinstance(receipt, dict):raise ValueError('需要JSON宿主回执')
-    checksum = hashlib.sha256(json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    checksum = json_digest(receipt)
     staged = []
     try:
         result = _settle_host(config, store, task_id, receipt, checksum,
@@ -198,7 +199,7 @@ def _settle_host(config, store, task_id, receipt, checksum, *, user_chose_host=F
                 store.task_runs(task_id), value_assessment=assessment,
                 skip_value_scoring=score_parse_error)
             staged_out(staged)
-            evidence_sha256 = hashlib.sha256(staged.read_bytes()).hexdigest()
+            evidence_sha256 = sha256_file(staged)
             store._require_staged_evidence(str(staged), evidence_sha256)
         db.execute("UPDATE tasks SET status='completed',result=?,provenance_json=?,last_error=NULL,lease_until=NULL,updated_at=? WHERE id=?",
                    (final,json.dumps(provenance,ensure_ascii=False,sort_keys=True),time.time(),task_id))

@@ -242,7 +242,9 @@ def _is_pure_doc_dir(directory: Path, max_depth: int = 3) -> bool:
 
 
 def _current_release_date(assistant_root: Path) -> str:
-    release_root = assistant_root.parent / "小八AgentOS" / ".runtime" / "releases"
+    preferred = assistant_root.parent / "小八AgentOS 2.0" / ".runtime" / "releases"
+    legacy = assistant_root.parent / "小八AgentOS" / ".runtime" / "releases"
+    release_root = preferred if (preferred.is_dir() or not legacy.is_dir()) else legacy
     index = _json(release_root / "index.json")
     version = index.get("current_release")
     if not isinstance(version, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", version):

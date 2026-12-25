@@ -84,14 +84,14 @@ class OverviewFixes1635Test(unittest.TestCase):
             db.execute(
                 "UPDATE events SET created_at='2026-12-18T16:30:00Z' WHERE json_extract(payload_json,'$.real_task.id')='direct-utc-cross-midnight'"
             )
-            # Corrupt payloads & unparseable timestamps must aggregate into a single problem line (pinned by sequence).
+            # Corrupt payloads & unparseable timestamps must aggregate into a single problem line (pin by returned event ID, independent of the system date).
             bad_ids = []
             for _ in range(2):
                 bad_ids.append(self.store._append_event_tx(db, None, 'task.direct_completed', {}))
             bad_ts_id = self.store._append_event_tx(db, None, 'task.direct_completed', {'version': 1})
             for eid in bad_ids:
-                db.execute("UPDATE events SET created_at=? WHERE sequence=?", (ts, eid))
-            db.execute("UPDATE events SET created_at='not-a-timestamp' WHERE sequence=?", (bad_ts_id,))
+                self.assertEqual(1, db.execute("UPDATE events SET created_at=? WHERE event_id=?", (ts, eid)).rowcount)
+            self.assertEqual(1, db.execute("UPDATE events SET created_at='not-a-timestamp' WHERE event_id=?", (bad_ts_id,)).rowcount)
         res3 = ov.today_ledger(self._ro(), day=day)
         ids = {r['title'] for r in res3['items']}
         self.assertIn('跨日UTC直办', ids)

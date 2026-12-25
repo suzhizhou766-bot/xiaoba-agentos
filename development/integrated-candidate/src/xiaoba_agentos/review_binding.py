@@ -1,12 +1,11 @@
 """Release-only review constraints. Never start a runner or change a node here."""
 from contextlib import contextmanager, closing, nullcontext
-import hashlib
-import json
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 import uuid
 
+from .fingerprints import json_digest as digest, sha256_file
 from .store_common import _canonical
 from .task_context import freeze_materials
 from . import pool_dispatch as pool
@@ -15,10 +14,6 @@ from . import pool_dispatch as pool
 def require(ok, message):
     if not ok:
         raise ValueError(message)
-
-
-def digest(value):
-    return hashlib.sha256(_canonical(value).encode()).hexdigest()
 
 
 @contextmanager
@@ -163,7 +158,7 @@ def verify_dispatch(plan, snapshot, task, config):
     verify_snapshot(plan, snapshot, task['prompt'])
     require(config.config_sha256 == plan['config'], '派工前配置变化')
     require(task.get('execution_snapshot_hash') == digest(snapshot), '发版快照摘要不匹配')
-    require(plan['source'] == hashlib.sha256((config.project_dir/'SOURCE_MANIFEST.json').read_bytes()).hexdigest(),
+    require(plan['source'] == sha256_file(config.project_dir / 'SOURCE_MANIFEST.json'),
             '派工前源码清单变化')
     require(freeze_materials([x['path'] for x in plan['materials']]) == plan['materials'],
             '派工前审查材料变化')

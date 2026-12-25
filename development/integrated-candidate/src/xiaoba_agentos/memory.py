@@ -15,10 +15,14 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .fingerprints import sha256_file
 from .config import AppConfig
 from . import retained as retained_objects
 from .index_generation import generation_pending, generation_write
 from .store import MEMORY_ACTIVE_RETRIEVAL_STATES, b19_write_boundary_reason
+
+
+_KNOWLP_RUNTIME_LOGS = frozenset({"trajectory.jsonl", "feedback_log.jsonl"})
 
 
 class KnowLPLocatorError(RuntimeError):
@@ -331,13 +335,13 @@ class MemoryBridge:
                     problems.append(f"{task_id}:revalidation_catalog_link_present")
         return {"ok": not problems, "checked": checked, "problems": problems}
 
-    def _query_command(self, query: str, limit: int) -> List[str]:
+    def _query_command(self, query: str, limit: int, caller: str = "agentos") -> List[str]:
         memory = self.config.memory
         bridge = self.config.project_dir / "scripts" / "knowlp_query.py"
         graph = self.graph_dir()
         if graph is None:
             raise KnowLPLocatorError("未配置 KnowLP 索引位置")
-        return [
+        cmd = [
             memory["knowlp_python"],
             str(bridge),
             "--module",
@@ -348,9 +352,11 @@ class MemoryBridge:
             str(graph),
             "--query",
             query[:500],
-            "--limit",
-            str(limit),
         ]
+        if caller and str(caller).strip():
+            cmd.extend(["--caller", str(caller).strip()[:32]])
+        cmd.extend(["--limit", str(limit)])
+        return cmd
 
     def graph_dir(self) -> Optional[Path]:
         return resolve_knowlp_graph_dir(self.config.memory)
@@ -385,9 +391,11 @@ class MemoryBridge:
         if not graph_dir.is_dir():
             return None
         try:
+            # KnowLP v3.0.12 每次查询会追加被动轨迹/反馈日志，不计入静态图谱索引指纹，避免检索触发假漂移。
             files = [
                 p for p in sorted(graph_dir.iterdir())
                 if not p.name.startswith(".")
+                and p.name not in _KNOWLP_RUNTIME_LOGS
                 and not p.is_symlink()
                 and p.is_file()
                 # 保留物不参与索引指纹：私有保留名与实际发现结果两道门。
@@ -411,7 +419,10 @@ class MemoryBridge:
         try:
             files = []
             for file in sorted(graph.iterdir()):
-                if file.name.startswith(".") or file.is_symlink() or not file.is_file():
+                if (file.name.startswith(".")
+                        or file.name in _KNOWLP_RUNTIME_LOGS
+                        or file.is_symlink()
+                        or not file.is_file()):
                     continue
                 info = file.stat()
                 files.append((file.name, info.st_dev, info.st_ino, info.st_size,
@@ -1467,7 +1478,7 @@ class MemoryBridge:
         staged = graph_dir / f".{source.name}.{os.getpid()}.tmp"
         shutil.copy2(source, staged)
         os.chmod(staged, 0o600)
-        installed = hashlib.sha256(staged.read_bytes()).hexdigest()
+        installed = sha256_file(staged)
         os.replace(staged, target)
         self._index_installs[str(target.relative_to(graph_dir))] = {
             "installed": installed,

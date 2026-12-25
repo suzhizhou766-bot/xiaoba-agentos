@@ -740,6 +740,13 @@ def snapshot(layout: Layout, spec: dict, overrides=None, ignored=()) -> dict:
             for rel in tuple(values):
                 if Path(rel).name == '.DS_Store' or re.fullmatch(r'\.obsidian/workspace[^/]*\.json', rel):
                     values.pop(rel)
+        elif root == layout.graph:
+            # KnowLP appends passive search/feedback logs on every query
+            # (including doctor's own KnowLP health probe during preflight/apply).
+            # Exclude only these two append-only runtime logs after files() symlink checks.
+            for rel in tuple(values):
+                if rel in ('trajectory.jsonl', 'feedback_log.jsonl'):
+                    values.pop(rel)
         for path in ignored:
             if path.is_relative_to(root): values.pop(path.relative_to(root).as_posix(), None)
         for name, value in overrides.items():

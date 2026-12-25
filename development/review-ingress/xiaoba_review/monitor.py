@@ -107,7 +107,7 @@ class OpenReviewModule(Module):
         return Response(200, Path(__file__).with_name('native-center.js').read_bytes(), 'text/javascript; charset=utf-8')
 
     def materials(self, req):
-        return 200, {'ok': True, 'materials': self.store.decision_materials()}
+        return 200, {'ok': True, **self.store.decision_materials(with_context=True)}
 
     def state(self, req):
         # 监看页面刷新时自动收取桌面节点已写完的文件回执（小八自动收）。

@@ -188,7 +188,7 @@ function matches(node, selector) {
   return node.tagName === selector;
 }
 
-async function hydrate(materials = MATERIALS) {
+async function hydrate(materials = MATERIALS, context = null) {
   const parent = new Element('div');
   const byId = {viewReview: parent, rcRefresh: new Element('button')};
   const document = {
@@ -207,14 +207,14 @@ async function hydrate(materials = MATERIALS) {
     document,
     fetch: async url => {
       assert.equal(url, '/api/open-review/materials');
-      return {ok: true, json: async () => ({ok: true, materials})};
+      return {ok: true, json: async () => ({ok: true, materials, ...context})};
     },
     setInterval: () => 1,
     MutationObserver: class { observe() {} },
   };
   vm.runInNewContext(SRC, sandbox, {filename: SCRIPT});
   for (let i = 0; i < 24; i++) await Promise.resolve();
-  return parent.querySelectorAll('article');
+  return context ? parent : parent.querySelectorAll('article');
 }
 
 function rowFor(rows, id) {
@@ -339,4 +339,87 @@ test('complete review evidence stays visible: packets, decisions and request lin
   assert.ok(text.includes('第 1 版任务卡'), 'packet revision must remain in the history');
   assert.ok(rowLinks(finalRow).some(link => link.href.includes('/open-review?request=')),
     'request evidence link must remain');
+});
+
+test('v1.6.39 UI regressions: closed folding, filter switching, read-only closed view, and reviewer name fallback', async () => {
+  const mixed = [
+    material('open_mine', {
+      verdicts: [
+        {reviewer_id: '42024917-1234-5678-90ab-abcdef123456', reviewer_name: 'DSH', verdict: 'PASS', score: 9},
+        {reviewer_id: '99887766-1234-5678-90ab-abcdef123456', verdict: 'PASS', score: 8},
+      ],
+    }),
+    material('closed_retired', {candidate_status: 'retired', candidate_action: 'view'}),
+    material('closed_published', {candidate_status: 'published', candidate_action: 'view'}),
+    material('closed_final_rejected', {candidate_status: 'final_rejected', candidate_action: 'view'}),
+  ];
+  const parent = new Element('div');
+  const byId = {viewReview: parent, rcRefresh: new Element('button')};
+  const document = {
+    activeElement: null,
+    hidden: false,
+    getElementById: id => byId[id] || new Element(),
+    createElement: tag => new Element(tag),
+    createTextNode: text => {
+      const node = new Element('#text');
+      node._text = String(text);
+      return node;
+    },
+    addEventListener: () => {},
+  };
+  const sandbox = {
+    document,
+    fetch: async url => {
+      assert.equal(url, '/api/open-review/materials');
+      return {ok: true, json: async () => ({ok: true, materials: mixed, without_materials: [], cards_with_history_only: []})};
+    },
+    setInterval: () => 1,
+    MutationObserver: class { observe() {} },
+  };
+  vm.runInNewContext(SRC, sandbox, {filename: SCRIPT});
+  for (let i = 0; i < 24; i++) await Promise.resolve();
+
+  // Default "all" view collapses closed items into a folded <details> section.
+  const closedSection = parent.querySelectorAll('details').find(
+    d => d.dataset.materialGroup === 'closed'
+  );
+  assert.ok(closedSection, 'closed items must be grouped into folded closed section');
+  assert.equal(closedSection.open, false, 'closed section must default to collapsed');
+  const closedArticles = closedSection.querySelectorAll('article');
+  assert.equal(closedArticles.length, 3, 'retired/published/final_rejected must all fold into closed');
+  for (const card of closedArticles) {
+    assert.ok(!rowLinks(card).some(link => link.className.includes('primary')),
+      'closed items must remain strictly read-only without primary decision button');
+  }
+
+  // Readable reviewer_name preferred; unknown long UUID falls back to short prefix.
+  const openRow = rowFor(parent.querySelectorAll('article'), 'open_mine');
+  assert.ok(openRow, 'open_mine row missing');
+  const openText = rowText(openRow);
+  assert.ok(openText.includes('DSH 通过 9 分'), 'must render readable reviewer_name');
+  assert.ok(openText.includes('99887766… 通过 8 分'), 'unknown long UUID must truncate to short fallback');
+
+  // Filter buttons switch visible buckets cleanly.
+  const buttons = parent.querySelectorAll('button');
+  const closedFilter = buttons.find(b => b.textContent.startsWith('已办结历史'));
+  const mineFilter = buttons.find(b => b.textContent.startsWith('待我处理'));
+  assert.ok(closedFilter && mineFilter, 'filter buttons must be rendered');
+  for (const fn of (closedFilter.listeners.get('click') || [])) fn();
+  assert.equal(parent.querySelectorAll('article').length, 3, 'closed filter shows 3 closed rows');
+  for (const fn of (mineFilter.listeners.get('click') || [])) fn();
+  assert.equal(parent.querySelectorAll('article').length, 1, 'mine filter shows 1 actionable row');
+});
+
+test('历史重验进入待验证且只指向同版原卡，无合格摘要或编号不生成跳转', async () => {
+  const recheck = {candidate_id: 'again', candidate_status: 'revalidation_required', candidate_sha256: SHA};
+  const parent = await hydrate([], {cards_with_history_only: [
+    recheck, {...recheck, candidate_id:'invalid', candidate_sha256:'bad'},
+    {...recheck, candidate_id:''}, {...recheck, candidate_id:'closed', candidate_status:'retired'}
+  ]});
+  const waiting = parent.querySelectorAll('button').find(b => b.textContent.startsWith('待验证'));
+  for (const fn of waiting.listeners.get('click') || []) fn();
+  assert.match(parent.textContent, /审查节点需重新验证/);
+  const links = rowLinks(parent).filter(a => a.href?.includes('candidate='));
+  assert.deepEqual(links.map(a=>a.href), ['/?candidate=again&sha='+SHA+'&focus=candidate#review']);
+  assert.ok(!parent.textContent.includes('原卡提醒 · closed'));
 });

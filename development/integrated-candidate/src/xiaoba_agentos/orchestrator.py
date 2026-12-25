@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 
+from .fingerprints import sha256_file
 from .adapters import AdapterError, AgentResult, PermanentAdapterError, build_adapter
 from .adjudication import (
     asks_for_restatement,
@@ -321,7 +322,14 @@ def _substitution_payload(
     }
 
 
-def _reusable_run(run: Optional[Dict[str, Any]], task=None, is_pool: bool = True, *, host_review=False) -> bool:
+def _reusable_run(
+    run: Optional[Dict[str, Any]],
+    task=None,
+    is_pool: bool = True,
+    *,
+    host_review=False,
+    receipt_meta: Optional[Dict[str, Any]] = None,
+) -> bool:
     """A finished run whose answer may stand as this side's conclusion as-is.
 
     Reusing an answer that still carries model reasoning only gets it
@@ -330,13 +338,15 @@ def _reusable_run(run: Optional[Dict[str, Any]], task=None, is_pool: bool = True
     conclusion, so it is also a side the standby must never be swapped in for.
     """
     from .value_scoring import settlement_value_receipt_problem
-    return bool(
-        run
-        and run["status"] == "completed"
-        and run.get("output")
-        and not detect_reasoning_leak(run["output"])
-        and not (task and is_pool and settlement_value_receipt_problem(task, run["output"], host_review=host_review))
-    )
+    from .skill_review_gate import evaluate_skill_receipt, is_managed_skill_review
+    if not (run and run["status"] == "completed" and run.get("output") and not detect_reasoning_leak(run["output"])):
+        return False
+    if task and is_pool and settlement_value_receipt_problem(task, run["output"], host_review=host_review):
+        return False
+    if task and is_managed_skill_review(task):
+        if not evaluate_skill_receipt(run["output"], receipt_meta=receipt_meta)["ok"]:
+            return False
+    return True
 
 
 class Orchestrator:
@@ -612,6 +622,7 @@ class Orchestrator:
         run_status = "completed" if associated else "receipt_association_failed"
         self.store.finish_agent_run(
             run_id, run_status, result.output, None, result.latency_ms, expected_attempt=lease_attempt,
+            receipt_meta=getattr(result, "receipt_meta", None),
         )
         result.run_id = run_id
         result.associated = associated
@@ -1067,14 +1078,17 @@ class Orchestrator:
 
         latest = self.store.latest_agent_runs(task["id"])
         runs_by_id = {str(r["id"]): r for r in self.store.task_runs(task["id"])}
+        from .skill_review_gate import load_run_receipt_meta
+        with self.store.read_only() as db:
+            receipt_meta_by_run = load_run_receipt_meta(db, task["id"])
         try:
             frozen_record = json.loads(task.get("freeze_json") or "{}")
         except (TypeError, json.JSONDecodeError):
             frozen_record = {}
         resume_failed_agents = {
-            str(item.get("agent"))
+            str(item.get("agent") or item.get("node_id"))
             for item in frozen_record.get("failures", [])
-            if item.get("agent")
+            if item.get("agent") or item.get("node_id")
         }
         resumed_after_freeze = int(task.get("resume_generation") or 0) > int(
             frozen_record.get("resume_generation") or 0
@@ -1153,8 +1167,12 @@ class Orchestrator:
             previous = runs_by_id.get(str(frozen_run_id)) if frozen_run_id else latest.get(agent.name)
             if previous is None:
                 previous = latest.get(agent.name)
-            if _reusable_run(previous, task, bool(agent.raw.get("pool_node")), host_review=host_review):
-                reused = AgentResult(agent.name, previous["output"], int(previous.get("latency_ms") or 0))
+            prev_meta = receipt_meta_by_run.get(str(previous["id"])) if previous and previous.get("id") else None
+            if _reusable_run(previous, task, bool(agent.raw.get("pool_node")), host_review=host_review, receipt_meta=prev_meta):
+                reused = AgentResult(
+                    agent.name, previous["output"], int(previous.get("latency_ms") or 0),
+                    receipt_meta=prev_meta,
+                )
                 reused.run_id = previous["id"]
                 reused.is_new_run = False
                 results.append(reused)
@@ -1517,12 +1535,27 @@ class Orchestrator:
             return task_result({**bundle, "status": "completed", "task_id": task["id"], "next_stage": "integration"})
 
         from .value_scoring import settlement_value_receipt_problem
+        from .skill_review_gate import evaluate_skill_receipt, is_managed_skill_review
         pool_agents = {agent.name for agent in enabled if agent.raw.get("pool_node")}
         incomplete = [{"node_id": result.agent, "run_id": getattr(result, "run_id", None),
                        "error": problem, "verdict": "NEEDS_INFO"}
                       for result in results
                       if result.agent in pool_agents and (problem := settlement_value_receipt_problem(
                           task, result.output, host_review=host_review))]
+        if not incomplete and is_managed_skill_review(task):
+            # 池派工只在此处检查实际审查席。宿主补票另行核验，旧式非池任务仍逐席检查。
+            for result in results:
+                if roster.get("mode") == "pool" and result.agent not in pool_agents:
+                    continue
+                verdict = evaluate_skill_receipt(result.output, receipt_meta=getattr(result, "receipt_meta", None))
+                if not verdict["ok"]:
+                    incomplete.append({
+                        "node_id": result.agent,
+                        "run_id": getattr(result, "run_id", None),
+                        "error": verdict["reason"],
+                        "reason_code": verdict["reason_code"],
+                        "verdict": verdict["verdict"] or "NEEDS_INFO",
+                    })
         if incomplete:
             # A semantic receipt problem is repairable input, not a backend
             # outage. Freeze without changing node health or settling scores.
@@ -1601,6 +1634,18 @@ class Orchestrator:
             f"\n- 判定依据：{basis}（{_DECISION_BASIS_LABEL[basis]}）"
             + ("\n- 违反题面输出约束：\n" + "\n".join(breaches) if breaches else "")
         )
+        from .skill_review_gate import evaluate_skill_receipt, is_managed_skill_review
+        if is_managed_skill_review(task):
+            seat_verdicts = {
+                r.agent: evaluate_skill_receipt(r.output, receipt_meta=getattr(r, "receipt_meta", None))["verdict"]
+                for r in sorted(results, key=lambda item: item.agent)
+            }
+            if "FAIL" in seat_verdicts.values():
+                summary_line = "、".join(f"{agent}={verdict}" for agent, verdict in seat_verdicts.items())
+                final = (
+                    f"【本轮双审存在有效否决（FAIL），禁止放行发布】各席结论：{summary_line}\n\n"
+                    + final
+                )
         if roster.get("label"):
             final = roster["label"] + "\n\n" + final
         judge_events: List[Tuple[str, Dict[str, Any]]] = [
@@ -1685,12 +1730,21 @@ class Orchestrator:
             from .experience_workflow import policy, complete_audit
             audit_only = policy(task)["kind"] == "audit"
             if audit_only:
+                from .skill_review_gate import normalize_run_id
+                selected_runs = [
+                    {"agent": r.agent, "run_id": normalize_run_id(r.run_id)}
+                    for r in sorted(results, key=lambda item: item.agent)
+                    if normalize_run_id(getattr(r, "run_id", None))
+                ]
+                if is_managed_skill_review(task) and roster.get("mode") == "pool" and len(selected_runs) != len(results):
+                    raise ValueError("受管技能审查缺少可绑定的运行号")
                 complete_audit(
                     self.store,
                     task["id"],
                     final,
                     expected_attempt=int(task["attempts"]),
                     extra_events=judge_events,
+                    selected_runs=selected_runs if len(selected_runs) == len(results) else None,
                 )
             else:
                 staged = self.memory.staged_path(task["id"])
@@ -1700,7 +1754,7 @@ class Orchestrator:
                     path = self.memory.stage_experience(
                         task["id"], task["prompt"], final, runs, skip_value_scoring=True,
                     )
-                    evidence_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+                    evidence_sha256 = sha256_file(path)
                     return path
 
                 self.store.complete_worker_with_memory_candidate(
@@ -1838,7 +1892,7 @@ class Orchestrator:
                         "agent": agent,
                         "run_id": run["id"],
                         "name": path.name,
-                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                        "sha256": sha256_file(path),
                     }
                 )
         return receipts

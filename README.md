@@ -1,48 +1,26 @@
-# 小八 AgentOS
+# 小八 AgentOS 2.0 权威源码与档案总仓
 
-## 现行入口（先读这里）
+本目录（`/Users/suzhizhou/Documents/小八AgentOS 2.0/xiaoba-agentos`）是小八 AgentOS 的**唯一可编辑源码仓、版本历史库与发版档案归档处**。
 
-先读[源码导航与常用命令](START_HERE.md)。改动核心、监看或接入口前，在该页定位权威目录。查询本机运行版本时使用同页的 `verify-release`。
+## 1. 外层运行底座与本仓分工
 
-用户最新确认决定设计意图。既有设计见[架构拓扑与裁决](docs/architecture-topology/README.md)，工作入口的构包来源见[候选接口卡](development/interface/SKILL.md)。下方保留项目历史。
+- **外层统一运行根目录（`/Users/suzhizhou/Documents/小八AgentOS 2.0`）**：承载线上后台服务实时执行的受管运行代码（受 `SOURCE_MANIFEST.json` 数字指纹校验保护）及 `.runtime/` 生产数据库、待审经验原件与不可变发布包集合。**禁止直接手工修改外层运行文件。**
+- **内层权威源码总仓（本目录 `xiaoba-agentos/`）**：所有功能开发、性能优化、文档修订与测试均在本目录内修改，经构包与切换脚本原子发布至外层运行根。
 
-## 架构拓扑（Agent 先读）
+## 2. 本仓核心目录导航
 
-用户维护的架构设计底座快照见 [docs/architecture-topology](docs/architecture-topology/README.md)：从 [AGENT_READER.md](docs/architecture-topology/AGENT_READER.md) 读每个模块的状态、用户意图、问题与待办和按日期的变更历史；待裁决项和旧规则覆盖见 [DECISIONS.md](docs/architecture-topology/DECISIONS.md)，图上画不出来的规则见 [CONTRACTS.md](docs/architecture-topology/CONTRACTS.md)。
+| 目录 / 文件 | 作用说明 |
+| --- | --- |
+| [START_HERE.md](START_HERE.md) | 源码模块地图与 8 条常用运维/构包命令 |
+| `development/integrated-candidate/` | AgentOS 核心引擎、命令行入口、发版工具与主测试集（软件版本号唯一声明于 `pyproject.toml`） |
+| `monitor/` | 小八监看中心（`127.0.0.1:8799`）唯一权威源码与前端测试集 |
+| `development/review-ingress/` | 动态 Agent 池、开放审查接入口与原生评分模块 |
+| `development/architecture-center/` | 架构规格中心与模块边界定义 |
+| `scripts/release_pipeline/` | 隔离场地验收、演练与发版编排辅助脚本 |
+| `agentos.sqlite3` | `2.0` 升级前在线一致性复制的元数据库快照副本（已被 `.gitignore` 忽略，不上传远端） |
+| `发版档案-v2.0.*` | `2.0` 系列各版本正式发布包、双审记录、终端切换脚本与独立回验凭据 |
 
-## 当前云端开发
+## 3. 仓库安全边界
 
-本节记录 2026-10-27 起的云端开发起点，下面的状态句是当时的时点记录。当前线上版本以运行根 `/Users/suzhizhou/Documents/小八AgentOS/.runtime/releases/index.json` 的 `current_release` 指针为准；进行中的版本、待办和候选目录见 `私人助理/工作区/README.md`。
-
-2026-10-27 用户授权在本仓库开展实现并提交。新增 [DSH＋开放第二方审查接入](development/review-ingress/README.md)：身份任务卡、外部/后台回执、来源核对、可靠归集与运行监看。该目录 2026-11-08 起按卡 51 改为按审查/协作角色选节点，固定 DSH 槽位与「真实 DSH 未联调」是早期实现的描述；现行口径以该目录 README 开头、`development/architecture-center/modules/task-scoring/SPEC.md` 和 `development/integrated-candidate/docs/OPERATIONS.md` 为准。验证记录见 [TEST-RESULTS](development/review-ingress/TEST-RESULTS.md)（2026-10-27 的开发验证记录，不是发版验收）。
-
-新增 [架构与升级发布中心](development/architecture-center/README.md)：HTML 模块规范编辑、待发布文件夹、跨 Agent 接续、版本源码记录，以及受原生预检约束的正式发版按钮。
-
-2026-10-27 当时这些是开发代码，未完成真实 DSH 模型联调或本机生产切换；`architecture-package-20261027/implementation/` 下的 `active-v1.6.4` 与 `candidate-v1.6.5` 是当时的活动版与冻结候选材料，仍原样保留、未被本次扩展改写。当前线上版本不从本仓库目录推断。
-
-## 历史 v1.6.1 定版快照
-
-2026-10-13 上线的定版快照。以下目录说明仅描述历史留存，不代表当前开发或生产版本。
-
-## 内容
-
-| 目录 | 是什么 |
-|---|---|
-| `release/` | v1.6.1 不可变发布包的原样拷贝（232 个文件加 `FILES.sha256` 清单）。包含 `agentos/`（源码、脚本、配置、测试、文档）、`interface/`（已安装入口）、`second-brain/`（发布生成的 31 个规则与发布状态文件）、`RELEASE.json`。可用 `FILES.sha256` 逐文件核对；其中 `./agentos/SOURCE_MANIFEST.json` 和 `./agentos/docs/VERSIONING.md` 两项不符，是提交 `6eea89f` 在定版快照之后改的，清单保留定版时的样子，不重算 |
-| `content/skills/` | 上线时的 8 个技能，连同 `catalog.json` 与 `index.json`。自 v1.6.1 起技能不在发布包内，线上位置是 `私人助理/skills/` |
-| `content/价值文件索引/` | 价值文件的目录与索引。原文不在这里（它们是项目材料） |
-| `monitor/` | 小八监看中心与 Key 池代理的定版快照（本机仓库 `私人助理/工具/小八监看` 的提交 `24c6eb9`，2026-10-14），含冻结任务列表与单个恢复。监看中心不随 AgentOS 发布，在本机独立仓库开发，这里只是留存。`keypool.json`、`run/`、`logs/`、`monitor.log` 被 `.gitignore` 排除，不在这里 |
-
-## 这一版的状态
-
-- 发布分三档（补丁、常规、迁移），档位由上一版包内的工具按改动路径算出。
-- 第二大脑里的内容笔记、技能、价值文件都不随发布：改它们不用发版。
-- 改技能走“草稿、审查、发布”：`xiaoba skill-review-prompt`、`xiaoba submit`、`xiaoba skill-publish`。
-- 详见 `release/agentos/docs/RELEASE_V1.6.1.md`、`RELEASE_V1.6.0.md`、`RELEASE_V1.5.6.md`。
-
-## 没有放进来的
-
-运行数据库、凭据、配置里的模型线路覆盖文件、第二大脑里的经验与内容笔记、项目素材。发布包本身不含这些。
-
-这个仓库是用户有意公开的（2026-10-30 确认）。文件里有本机的目录路径（`/Users/…`）和工作记录；继续上传时不放凭据、运行数据库和真实 Agent 工作原文。测试文件里形如 `sk-…`、`AKIA…EXAMPLE` 的字符串是测试用的假凭据，不是真的。
-
+- 线上当前激活版本以 `/Users/suzhizhou/Documents/小八AgentOS 2.0/.runtime/releases/index.json` 的 `current_release` 指针与 `~/.agents/skills/xiaoba-agentos/scripts/verify-release` 回读结果为准。
+- 推送公开远端仓库时，严禁纳入任何登录凭据、模型线路私有配置、`.runtime/` 生产数据库或未经审核的模型原始工作输出。

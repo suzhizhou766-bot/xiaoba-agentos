@@ -1244,8 +1244,34 @@ def build(args: argparse.Namespace) -> dict:
     patch_tier = tier_record is not None and tier_record["tier"] == "patch"
     if args.acceptance_complete and patch_tier:
         parallel = bool(getattr(args, "parallel_suites", False))
-        if args.test_result != "passed" or run_full_tests(source_root, parallel_suites=parallel) != args.test_count:
-            raise RuntimeError("patch-tier build: declared test count/result differs from the actual full run")
+        if any(f.startswith(("src/xiaoba_monitor_shared/", "src/xiaoba_agentos/review_ui_assets/",
+                             "src/xiaoba_review/"))
+               for f in tier_record.get("changed_paths", {}).get("patch", ())):
+            # A visual patch cannot silently use the core-only fallback.
+            repo = source_root.parents[1]
+            if not all((repo / rel).is_dir() for rel in (
+                    "development/review-ingress/tests", "development/architecture-center/tests", "monitor/tests")):
+                raise RuntimeError("visual patch requires all four source suites")
+            run_verify([CORE_PYTHON, "-B", "scripts/render_visual.py", "--check"], source_root)
+            run_verify(["node", "-e",
+                        "const m=require('./monitor/tools/inline-glass.cjs');"
+                        "const h=require('node:fs').readFileSync('monitor/xiaoba-monitor.html','utf8');"
+                        "if(m.inline(h)!==h)throw Error('glass sources diverged')"], repo)
+            tests = sorted(str(p) for p in (repo / "monitor/tests").glob("test_*.cjs"))
+            if not tests:
+                raise RuntimeError("visual patch requires monitor frontend tests")
+            run_verify(["node", "--test", *tests], repo)
+            parallel = True
+        old_base = os.environ.get("XIAOBA_TEST_PREDECESSOR")
+        try:
+            os.environ["XIAOBA_TEST_PREDECESSOR"] = str(Path(args.previous_release).resolve() / "agentos")
+            if args.test_result != "passed" or run_full_tests(source_root, parallel_suites=parallel) != args.test_count:
+                raise RuntimeError("patch-tier build: declared test count/result differs from the actual full run")
+        finally:
+            if old_base is None:
+                os.environ.pop("XIAOBA_TEST_PREDECESSOR", None)
+            else:
+                os.environ["XIAOBA_TEST_PREDECESSOR"] = old_base
     elif args.acceptance_complete:
         if args.acceptance_database is None or not args.acceptance_task_id:
             raise RuntimeError(

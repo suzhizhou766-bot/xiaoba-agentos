@@ -22,7 +22,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-ROOT = Path('/Users/suzhizhou/Documents/小八AgentOS')
+ROOT = Path('/Users/suzhizhou/Documents/小八AgentOS 2.0')
+_LEGACY_ROOT = Path('/Users/suzhizhou/Documents/小八AgentOS')
 HERE = Path(__file__).resolve().parent
 PENDING = {'pending_delivery_review','revision_requested','delivery_approved','pending_final_review','publication_failed','revalidation_required'}
 LABELS = {'pending_delivery_review':'待初审','revision_requested':'待修改','delivery_approved':'待终审','pending_final_review':'终审发布待完成','publication_failed':'发布失败待处理','revalidation_required':'待重新验证','delivery_rejected':'初审不采用','final_rejected':'终审不采用','published':'已发布','retired':'已退役'}
@@ -130,11 +131,14 @@ def unresolved_files(folder, names, pending):
 
 
 class Center:
-    def __init__(self, root=ROOT, port=8797, config_path=None):
-        self.root=Path(root); self.config_path=Path(config_path) if config_path else self.root/'config/agentos.json'
+    def __init__(self, root=None, port=8797, config_path=None):
+        default_root = ROOT if (ROOT.exists() or not _LEGACY_ROOT.exists()) else _LEGACY_ROOT
+        base_root = Path(root) if root is not None else default_root
+        self.config_path=Path(config_path) if config_path else base_root/'config/agentos.json'
         raw_bytes=self.config_path.read_bytes()
         self.config_sha256=hashlib.sha256(raw_bytes).hexdigest()
         self.config=json.loads(raw_bytes.decode('utf-8'))
+        self.root=Path(root) if root is not None else Path(self.config.get('project_dir') or base_root)
         # Database and working directory follow the configuration, not the code location.
         runtime_dir=Path(self.config['runtime_dir'])
         self.db=runtime_dir/'agentos.sqlite3'
@@ -146,6 +150,9 @@ class Center:
         self.url=f'http://127.0.0.1:{port}'
         self.verifier=Path.home()/'.agents/skills/xiaoba-agentos/scripts/verify-release'
         self.lock=threading.RLock(); self.csrf=secrets.token_urlsafe(32)
+        self._inflight_lock=threading.Lock(); self._inflight={}
+        self._probe_lock=threading.Lock(); self._probe_conn=None; self._probe_ident=None
+        self._cached_formal_paths=(); self._views_cache=None
         self.sync_status={'ok':False,'state':'starting'}; self.last_fingerprint=None; self.binding={}
         self.journal_path=self.runtime/'submissions.sqlite3'
         with contextlib.closing(sqlite3.connect(self.journal_path)) as conn, conn:
@@ -167,17 +174,153 @@ class Center:
         if managed_by is not None: record['managed_by']=managed_by
         return record
 
-    def verify(self):
-        try:
-            current_sha=hashlib.sha256(self.config_path.read_bytes()).hexdigest()
-        except OSError as exc:
-            raise RuntimeError('裁决中心配置文件不可读，请检查后重启') from exc
-        if current_sha!=self.config_sha256:
-            raise RuntimeError('裁决中心配置内容在启动后已变化，请重启裁决中心以保持 B09 一致')
-        if self.db_identity.get('exists'):
+    def _coalesce_read(self, key, fn):
+        lock = getattr(self, '_inflight_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._inflight_lock = lock
+            self._inflight = {}
+        with lock:
+            flight = self._inflight.get(key)
+            owner = flight is None
+            if owner:
+                flight = [threading.Event(), None, None]
+                self._inflight[key] = flight
+        if owner:
+            try:
+                flight[1] = fn()
+            except BaseException as exc:
+                flight[2] = exc
+                raise
+            finally:
+                with lock:
+                    if self._inflight.get(key) is flight:
+                        self._inflight.pop(key, None)
+                flight[0].set()
+        else:
+            flight[0].wait()
+            if flight[2] is not None:
+                raise flight[2]
+        return json.loads(json.dumps(flight[1], ensure_ascii=False))
+
+    def _check_local_identity(self):
+        if hasattr(self, 'config_path') and hasattr(self, 'config_sha256'):
+            try:
+                current_sha=hashlib.sha256(self.config_path.read_bytes()).hexdigest()
+            except OSError as exc:
+                raise RuntimeError('裁决中心配置文件不可读，请检查后重启') from exc
+            if current_sha!=self.config_sha256:
+                raise RuntimeError('裁决中心配置内容在启动后已变化，请重启裁决中心以保持 B09 一致')
+        db_id = getattr(self, 'db_identity', None)
+        if isinstance(db_id, dict) and db_id.get('exists'):
             live_db=file_identity(self.db)
-            if not live_db.get('exists') or (live_db['dev'],live_db['ino'])!=(self.db_identity['dev'],self.db_identity['ino']):
+            if not live_db.get('exists') or (live_db['dev'],live_db['ino'])!=(db_id['dev'],db_id['ino']):
                 raise RuntimeError('裁决中心绑定的运行数据库已被替换，请重启裁决中心')
+
+    def health_status(self):
+        """Lightweight liveness check; never exposes CSRF or write credentials."""
+        self._check_local_identity()
+        binding = getattr(self, 'binding', None) or {}
+        return {
+            'ok': True,
+            'release': binding.get('current_release'),
+            'config_sha256': getattr(self, 'config_sha256', None),
+            'process_generation': getattr(self, 'generation', None),
+        }
+
+    def _db_data_version(self):
+        lock = getattr(self, '_probe_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._probe_lock = lock
+        with lock:
+            live = file_identity(self.db)
+            if not live.get('exists'):
+                return None
+            ident = (live['dev'], live['ino'])
+            conn = getattr(self, '_probe_conn', None)
+            if conn is None or getattr(self, '_probe_ident', None) != ident:
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
+                conn = sqlite3.connect('file:'+str(self.db)+'?mode=ro', uri=True, timeout=5, check_same_thread=False)
+                self._probe_conn = conn
+                self._probe_ident = ident
+            dv = int(conn.execute('PRAGMA data_version').fetchone()[0])
+            head = conn.execute('SELECT count(*), max(sequence) FROM events').fetchone()
+            holds = conn.execute("SELECT count(*), sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) FROM constraint_holds").fetchone()
+            revs = conn.execute('SELECT count(*), coalesce(max(rowid), 0) FROM memory_reviews').fetchone()
+            return (
+                ident,
+                self._stat_sig(self.db),
+                self._stat_sig(str(self.db) + '-wal'),
+                dv,
+                int(head[0] or 0),
+                int(head[1] or 0),
+                int(holds[0] or 0),
+                int(holds[1] or 0),
+                int(revs[0] or 0),
+                int(revs[1] or 0),
+            )
+
+    @staticmethod
+    def _stat_sig(path):
+        try:
+            st = Path(path).lstat()
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, stat.S_ISLNK(st.st_mode))
+        except OSError:
+            return None
+
+    def _views_signature(self):
+        self._check_local_identity()
+        db_ver = self._db_data_version()
+        if db_ver is None:
+            return None
+        cfg = getattr(self, 'config', None) or {}
+        rel_cfg = cfg.get('release') if isinstance(cfg.get('release'), dict) else {}
+        idx_path = Path(str(rel_cfg.get('index_path', ''))).expanduser() if rel_cfg.get('index_path') else None
+        idx_sha = None
+        if idx_path and idx_path.is_file() and not idx_path.is_symlink():
+            idx_sha = hashlib.sha256(idx_path.read_bytes()).hexdigest()
+        binding = getattr(self, 'binding', None) or {}
+        rel_dir = Path(binding['release_dir']) if binding.get('release_dir') else None
+        files_sig = self._stat_sig(rel_dir / 'FILES.sha256') if rel_dir else None
+        runtime_manifest_sig = self._stat_sig(getattr(self, 'root', ROOT) / 'SOURCE_MANIFEST.json')
+        folder = self.db.parent / 'memory-outbox'
+        outbox_dir_sig = self._stat_sig(folder)
+        outbox_sigs = []
+        if folder.is_dir() and not folder.is_symlink():
+            for entry in sorted(folder.iterdir()):
+                if entry.suffix in {'.md', '.published'}:
+                    outbox_sigs.append((entry.name, self._stat_sig(entry)))
+        candidate_sigs = []
+        with self.read() as conn:
+            for row in conn.execute('SELECT task_id,status,evidence_sha256,updated_at,staged_path,published_path FROM memory_candidates ORDER BY task_id'):
+                sp = row['staged_path']
+                pp = row['published_path']
+                candidate_sigs.append((
+                    row['task_id'], row['status'], row['evidence_sha256'], row['updated_at'],
+                    self._stat_sig(sp) if sp else None,
+                    self._stat_sig(Path(sp).with_suffix('.published')) if sp else None,
+                    self._stat_sig(pp) if pp else None,
+                ))
+        formal_draft_sigs = [
+            (p, self._stat_sig(p)) for p in getattr(self, '_cached_formal_paths', ())
+        ]
+        return (
+            getattr(self, 'config_sha256', None),
+            idx_sha,
+            files_sig,
+            runtime_manifest_sig,
+            db_ver,
+            outbox_dir_sig,
+            tuple(outbox_sigs),
+            tuple(candidate_sigs),
+            tuple(formal_draft_sigs),
+        )
+
+    def verify(self):
+        self._check_local_identity()
         r=subprocess.run([str(self.verifier),'--config',str(self.config_path)],capture_output=True,text=True,timeout=45)
         value=json.loads(r.stdout)
         if r.returncode or not value.get('ok'): raise RuntimeError('AgentOS 发布完整性检查未通过')
@@ -242,7 +385,7 @@ class Center:
             'published_path':x.get('published_path'),
             'assessment': (validation or {}).get('assessment')}
 
-    def workflow_views(self, task_id=None):
+    def _query_workflow_views(self, task_id=None):
         self.verify()
         request={'verifier':str(self.verifier),'config_path':str(self.config_path),'binding_sha256':self.binding['files_manifest_sha256'],'task_id':task_id}
         proc=subprocess.run([sys.executable,'-B',str(HERE/'workflow_query.py')],input=json.dumps(request),capture_output=True,text=True,timeout=55)
@@ -250,7 +393,40 @@ class Center:
         if proc.returncode or not value.get('ok'): raise RuntimeError(value.get('error','经验验证状态读取失败'))
         return value.get('items',{})
 
-    def state(self):
+    def workflow_views(self, task_id=None):
+        if task_id is not None:
+            return self._coalesce_read(('views', task_id), lambda: self._query_workflow_views(task_id))
+
+        def load_all():
+            sig = None
+            try:
+                sig = self._views_signature()
+            except sqlite3.Error:
+                sig = None
+            cached = getattr(self, '_views_cache', None)
+            now = time.monotonic()
+            if sig is not None and cached is not None and cached[0] == sig and (now - cached[1]) < 15.0:
+                return cached[2]
+            items = self._query_workflow_views(None)
+            draft_paths = tuple(sorted({
+                str(x['draft']['path'])
+                for x in (items.get('_formal') or [])
+                if isinstance(x, dict) and isinstance(x.get('draft'), dict) and isinstance(x['draft'].get('path'), str)
+            }))
+            self._cached_formal_paths = draft_paths
+            try:
+                post_sig = self._views_signature()
+            except (sqlite3.Error, RuntimeError):
+                post_sig = None
+            if sig is not None and post_sig is not None and sig[:-1] == post_sig[:-1]:
+                self._views_cache = (post_sig, time.monotonic(), json.loads(json.dumps(items, ensure_ascii=False)))
+            else:
+                self._views_cache = None
+            return items
+
+        return self._coalesce_read(('views', None), load_all)
+
+    def _build_state(self):
         candidates,reviews,holds,orphans=self.snapshot()
         views=self.workflow_views()
         orphans=unresolved_files(self.db.parent/'memory-outbox', orphans, views.pop('_staging', None))
@@ -261,8 +437,37 @@ class Center:
                 'updated':time.strftime('%Y-%m-%d %H:%M:%S'), 'csrf':self.csrf,
                 'revision':digest([(x['task_id'],x['status'],x['updated_at'],x['evidence_sha256']) for x in candidates]+reviews+[views,orphans])}
 
+    def state(self):
+        if 'workflow_views' in getattr(self, '__dict__', {}):
+            return self._build_state()
+        return self._coalesce_read('state', self._build_state)
+
+    def summary(self):
+        """Lightweight read-only queue summary for Overview; no body, hash or CSRF."""
+        full = self.state()
+        items = [
+            {k: x.get(k) for k in ('task_id', 'title', 'stage', 'status', 'status_label', 'created_at', 'updated_at')}
+            for x in (full.get('items') or []) if isinstance(x, dict)
+        ]
+        reviews = [
+            {k: r.get(k) for k in ('task_id', 'stage', 'decision', 'created_at')}
+            for r in (full.get('reviews') or [])[-5:] if isinstance(r, dict)
+        ]
+        return {
+            'ok': True,
+            'items': items,
+            'total': full.get('total', 0),
+            'holds': full.get('holds', 0),
+            'reviews': reviews,
+            'sync': full.get('sync'),
+            'release': full.get('release'),
+            'updated': full.get('updated'),
+            'revision': full.get('revision'),
+        }
+
     def detail(self,task_id):
-        for x in self.workflow_views(task_id).get('_formal',[]):
+        views=self.workflow_views(task_id)
+        for x in views.get('_formal',[]):
             if x['task_id']==task_id: return self.item(x)
         with self.read() as conn:
             row=conn.execute('SELECT mc.*,t.prompt FROM memory_candidates mc JOIN tasks t ON t.id=mc.task_id WHERE mc.task_id=?',(task_id,)).fetchone()
@@ -275,7 +480,7 @@ class Center:
         body=p.read_bytes()
         if len(body)>4*1024*1024: raise ValueError('候选过大，请使用本机审核入口')
         valid=hashlib.sha256(body).hexdigest()==x['evidence_sha256']
-        x['experience_validation']=self.workflow_views(task_id).get(task_id)
+        x['experience_validation']=views.get(task_id)
         return self.item(x)|{'body':body.decode('utf-8'), 'hash_matches':valid,'reviews':reviews}
 
     def sync(self, force=False):
@@ -468,6 +673,8 @@ class Handler(BaseHTTPRequestHandler):
             if path.path=='/api/delivery':
                 q=parse_qs(path.query)
                 return self.respond(200,self.center.delivery_detail(q['id'][0], q.get('version',[None])[0]))
+            if path.path=='/api/health': return self.respond(200,self.center.health_status())
+            if path.path=='/api/summary': return self.respond(200,self.center.summary())
             if path.path=='/api/state': return self.respond(200,self.center.state())
             if path.path=='/api/candidate': return self.respond(200,self.center.detail(parse_qs(path.query)['id'][0]))
             return self.respond(404,{'error':'not found'})

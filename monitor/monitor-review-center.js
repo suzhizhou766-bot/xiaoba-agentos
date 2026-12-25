@@ -5,15 +5,33 @@
 const Tabs = (() => {
   const views = {overview:$("viewOverview"), review:$("viewReview"), director:$("viewDirector"), stage:$("viewStage"), atlas:$("viewAtlas"), keypool:$("viewKeypool"), taskcards:$("viewTaskcards"), guardrails:$("viewGuardrails")};
   const listeners = [];
-  let current = "overview";
-  function show(name, push=true){
+let current = "overview", shortcut = "";
+  function show(name, push=true, anchor=""){
     if(!views[name]) name="overview";
+    const was=current, fromJump=!!shortcut;
     current = name;
+    shortcut = name==="overview" ? anchor : "";
+    const focusView=shortcut || name;
+    const jumping=!!shortcut || fromJump;
+    document.body.toggleAttribute("data-xb-jump",jumping);
+    if(jumping)document.body.setAttribute("data-xb-positioning","");
     Object.entries(views).forEach(([k,el])=>{ el.hidden = k!==name; });
-    document.querySelectorAll(".tab").forEach(t=>t.setAttribute("aria-selected", String(t.dataset.view===name)));
+    document.querySelectorAll(".wrap>.tabs [data-view]").forEach(t=>t.setAttribute("aria-selected", String(t.dataset.view===focusView)));
     if(push && location.hash.slice(1).split("=")[0]!==name) history.replaceState(null,"","#"+name);
     listeners.forEach(fn=>fn(name));
-    if(name==="overview" && State.ts) renderAll();
+    if(name==="overview" && State.ts && (!jumping || was!==name)) renderAll();
+    if(shortcut){
+      const target=views.overview.querySelector(shortcut==="pool"?".main":".lower");
+      target?.scrollIntoView({block:"start",behavior:"instant"});
+      const title=target?.querySelector("h2");
+      if(title){ title.tabIndex=-1; title.focus({preventScroll:true}); }
+    }else if(fromJump){
+      window.scrollTo({left:0,top:0,behavior:"instant"});
+    }
+    if(jumping){
+      void views.overview.offsetWidth;
+      document.body.removeAttribute("data-xb-positioning");
+    }
   }
   document.querySelectorAll(".tab").forEach(t=>t.addEventListener("click",()=>show(t.dataset.view)));
   addEventListener("hashchange",()=>show(location.hash.slice(1).split("=")[0]||"overview", false));
@@ -112,20 +130,21 @@ const ReviewCenter = (() => {
       if(!items.length){ const row=document.createElement("tr"), cell=document.createElement("td"); cell.colSpan=5; cell.className="none"; cell.textContent="当前没有待价值评分候选"; row.append(cell); rows.append(row); return; }
       for(const item of items){
         const row=document.createElement("tr"), idCell=document.createElement("td"), hashCell=document.createElement("td"), statusCell=document.createElement("td"), dispatchCell=document.createElement("td"), actionCell=document.createElement("td");
-        idCell.textContent=item.task_id||"—";
+        idCell.textContent=item.title?item.title+" · "+item.task_id:item.task_id||"—";
         const hash=document.createElement("code"); hash.textContent=item.candidate_sha256||"—"; hash.style.overflowWrap="anywhere"; hashCell.append(hash);
-        statusCell.textContent=item.queue_status==="blocked_event"?"待人工核对":"待价值评分";
-        // 卡07 C07-03：顶层 item.reason 是未评分/回执缺项的原因，必须与派工状态分开显示。
-        if(item.reason){ const why=document.createElement("div"); why.className="foot"; why.textContent=item.reason; statusCell.append(why); }
-        if(item.queue_error){ const diag=document.createElement("div"); diag.className="foot"; diag.textContent="诊断："+item.queue_error; statusCell.append(diag); }
         const dispatch=item.dispatch, key=valueKey(item);
         const stale=dispatch.block_code==="binding_invalidated";
+        // 先设置状态，再追加原因和诊断，避免 textContent 清空已写入的原文。
+        statusCell.textContent=stale||item.queue_status==="blocked_event"?"待人工核对":
+          dispatch.status==="needs_info"?"待补材料":"待价值评分";
+        // 卡07 C07-03：顶层 item.reason 是未评分/回执缺项的原因，必须与派工状态分开显示。
+        if(item.reason){ const why=document.createElement("div"); why.className="foot"; why.textContent=typeof xbUI==="undefined"?item.reason:xbUI.readable(item.reason); statusCell.append(why); }
+        if(item.queue_error){ const diag=document.createElement("div"); diag.className="foot"; diag.textContent="诊断："+(typeof xbUI==="undefined"?item.queue_error:xbUI.readable(item.queue_error)); statusCell.append(diag); }
         const running=item.in_progress===true || valuePending.has(key);
         dispatchCell.textContent=item.queue_status==="blocked_event"?"事件阻断":stale?"原请求已失效":
           running?"评分处理中":VALUE_DISPATCH_LABEL[dispatch.status];
         if(dispatch.reason){ const reason=document.createElement("div"); reason.className="foot"; reason.textContent=dispatch.reason; dispatchCell.append(reason); }
         if(stale){
-          statusCell.textContent="待人工核对";
           if(dispatch.request_id){
             const link=document.createElement("a");
             link.href="/open-review?request="+encodeURIComponent(dispatch.request_id);
@@ -140,7 +159,6 @@ const ReviewCenter = (() => {
           continue;
         }
         if(dispatch.status==="needs_info"){
-          statusCell.textContent="待补材料";
           if(dispatch.request_id){
             const link=document.createElement("a");
             link.href="/open-review?request="+encodeURIComponent(dispatch.request_id);
@@ -222,11 +240,12 @@ const ReviewCenter = (() => {
     if(!items.length&&!problems.length){const row=document.createElement("li");row.className="none";row.textContent=taskDeliveries?"当前没有待确认的任务交付。":"正在读取…";list.append(row);}
     for(const item of items){
       const row=document.createElement("li"), body=document.createElement("div"), name=document.createElement("div"), meta=document.createElement("p"), button=document.createElement("button");
-      name.className="delivery-name";name.textContent=item.task_id||"—";
+      name.className="delivery-name";const title=item.real_task?.description||item.title||item.description;
+      name.textContent=title||"任务交付确认";
       const artifact=item.artifact||{};
       const accepted=(item.expected&&item.expected.latest_delivery_event_id)||null;
       meta.className="delivery-meta";
-      meta.textContent=[artifact.version||"版本未标记",artifact.path||"",artifact.sha256?"SHA-256 "+artifact.sha256:"",accepted?"已有验收记录":"尚无验收记录"].filter(Boolean).join(" · ");
+      meta.textContent=[item.task_id,artifact.version||"版本未标记",artifact.path||"",artifact.sha256?"SHA-256 "+artifact.sha256:"",accepted?"已有验收记录":"尚无验收记录"].filter(Boolean).join(" · ");
       button.type="button";button.className="btn";button.textContent="核对";button.addEventListener("click",()=>openTaskDelivery(item.task_id,artifact.version));
       body.append(name,meta);row.append(body,button);list.append(row);
     }
@@ -242,6 +261,41 @@ const ReviewCenter = (() => {
       if(!taskDeliveries){taskDeliveries={items:[],problems:[{reason:String(error.message||error)}]};renderTaskDeliveries();}
       $("taskDeliverySummary").textContent="读取失败";
     }finally{taskDeliveryBusy=false;}
+  }
+  // 只格式化已公开的交付字段。核对使用原始记录，提交对象保持原样。
+  function deliveryText(record){
+    const fields=new Map(Object.entries({
+      application_id:"应用编号",candidate_id:"候选编号",candidate_sha256:"候选校验值",artifact:"成品",
+      application_location:"应用位置",steps_applied:"已应用步骤",deviations:"偏差",reuse_assessment:"复用评估",
+      event_id:"事件编号",decision:"裁决",message_id:"消息编号",delivery_record:"交付记录",created_at:"登记时间",
+      task_id:"任务编号",version:"版本",path:"位置",sha256:"校验值",reason:"原因",status:"状态",description:"说明",
+      location:"位置",result:"结果",note:"备注",evidence:"证据",assessment:"评估",step:"步骤",applied:"是否已应用",
+      accepted:"是否接受",summary:"摘要",conclusion:"结论",scope:"范围",method:"方法",impact:"影响",value:"内容"
+    }));
+    const format=(v,depth=0,k="")=>{
+      if(v==null||v==="")return "未记录";
+      if(typeof v==="boolean")return v?"是":"否";
+      if(typeof v!=="object"){
+        if(k==="decision"&&v==="accept")return "已接受";
+        if(k==="decision"&&v==="withdraw")return "已撤回";
+        return k==="status"&&typeof xbUI!=="undefined"?xbUI.zh(v):String(v);
+      }
+      if(depth>5)return JSON.stringify(v);
+      const list=Array.isArray(v), entries=Object.entries(v).filter(([,value])=>value!==undefined);
+      if(!entries.length)return "无";
+      return entries.map(([key,value])=>{
+        const title=list?"第 "+(Number(key)+1)+" 项":fields.get(key)||key;
+        const nested=value!==null&&typeof value==="object";
+        return "  ".repeat(depth)+title+(nested?"\n":"　")+format(value,depth+1,key);
+      }).join("\n");
+    };
+    return format(record);
+  }
+  function deliveryEvidence(id,data){
+    const node=$(id);
+    node.textContent=deliveryText(data);
+    const raw=$(id+"Raw");
+    if(raw)raw.textContent=JSON.stringify(data,null,2);
   }
   function renderTaskDeliveryDetail(){
     const detail=taskDeliveryDetail, panel=$("taskDeliveryDetail");
@@ -259,16 +313,16 @@ const ReviewCenter = (() => {
       ["冻结依据 SHA-256",detail.expected_sha256]
     ];
     const target=$("taskDeliveryFacts");target.replaceChildren();
-    for(const [label,value] of facts){if(value===undefined||value===null||value==="")continue;const dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=label;dd.textContent=typeof value==="object"?JSON.stringify(value):String(value);target.append(dt,dd);}
+    for(const [label,value] of facts){if(value===undefined||value===null||value==="")continue;const dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=label;dd.textContent=typeof value==="object"?deliveryText(value):String(value);target.append(dt,dd);}
     $("taskDeliveryResult").textContent=typeof detail.result==="string"?detail.result:"任务完成内容不可用";
-    $("taskDeliveryApplications").textContent=JSON.stringify((detail.applications||[]).map(app=>({
+    deliveryEvidence("taskDeliveryApplications",(detail.applications||[]).map(app=>({
       application_id:app.application_id,candidate_id:app.candidate_id,candidate_sha256:app.candidate_sha256,
       artifact:app.artifact,application_location:app.application_location,steps_applied:app.steps_applied,
       deviations:app.deviations,reuse_assessment:app.reuse_assessment
-    })),null,2);
+    })));
     $("taskDeliveryHistoryBox").hidden=!history;
-    $("taskDeliveryHistory").textContent=history?JSON.stringify({event_id:history.event_id,decision:history.decision,
-      message_id:history.message_id,delivery_record:history.delivery_record,created_at:history.created_at},null,2):"";
+    deliveryEvidence("taskDeliveryHistory",history?{event_id:history.event_id,decision:history.decision,
+      message_id:history.message_id,delivery_record:history.delivery_record,created_at:history.created_at}:null);
     const allowed=Array.isArray(detail.allowed_decisions)?detail.allowed_decisions:[];
     $("taskDeliveryAccept").hidden=!allowed.includes("accept");
     $("taskDeliveryWithdraw").hidden=!allowed.includes("withdraw");
@@ -535,12 +589,12 @@ const ReviewCenter = (() => {
       list.innerHTML = `<li class="none">${empty}</li>`; return;
     }
     list.innerHTML = items.map((it,i)=>{
-      const fails = it.failures.length? it.failures.map(f=>`<b>${esc(f.agent)}</b> 失败${f.failureClass? "（"+esc(f.failureClass)+"）" : ""}：${esc(f.error||"未记录原因")}`+
+      const fails = it.failures.length? it.failures.map(f=>`<b>${esc(f.agent)}</b> 失败${f.failureClass? "（"+esc(typeof xbUI==="undefined"?f.failureClass:xbUI.zh(f.failureClass,"原因待核实"))+"）" : ""}：${esc(f.error||"未记录原因")}`+
         `<br>${f.outputBudget? "单轮输出预算耗尽：任务过大，建议拆小后重新提交，而不是原样恢复" : esc(fzProbe(f))}`).join("<br>") : esc(it.problem||"没有记录是哪一侧失败");
       const kept = it.succeeded.length? `${esc(it.succeeded.join("、"))}，${it.hasReceipt? "有执行回执（"+it.receipts+" 份）" : "没有执行回执"}` : "没有记录";
       const notes = [it.legacy? "旧版本留下的待恢复记录" : "", it.resumeGeneration? "已恢复过 "+it.resumeGeneration+" 次" : "", it.failures.length? it.problem : ""].filter(Boolean).join(" · ");
-      return `<li><div><div class="name">${esc(it.title)}</div><p class="why">${fails}</p>`+
-        `<p class="where"><b>任务编号</b> ${esc(it.id)}<br><b>冻结时间</b> ${esc(when(it.frozenAt))}${it.failureClass? " · 失败类型 "+esc(it.failureClass) : ""}`+
+      return `<li><div><div class="name" title="${esc(it.title)}">${esc(typeof xbUI==="undefined"?it.title:xbUI.titleFor(it))}</div><p class="why">${fails}</p>`+
+        `<p class="where"><b>任务编号</b> ${esc(it.id)}<br><b>冻结时间</b> ${esc(when(it.frozenAt))}${it.failureClass? " · 失败类型 "+esc(typeof xbUI==="undefined"?it.failureClass:xbUI.zh(it.failureClass,"原因待核实")) : ""}`+
         `<br><b>成功侧</b> ${kept}<br><b>冻结哈希</b> ${esc(it.freezeHash||"—")}${notes? "<br>"+esc(notes) : ""}</p></div>`+
         `<div class="go"><button class="btn" type="button" data-fz="${i}" ${it.freezeHash? "" : "disabled"}>恢复</button>`+
         `<button class="btn" type="button" data-fza="${i}" ${it.freezeHash? "" : "disabled"}>放弃</button></div></li>`;
@@ -690,13 +744,21 @@ const ReviewCenter = (() => {
     b.textContent=partial? (all? all+"+" : "…") : all;
     b.title=partial? "冻结清单未列全，待处理总数未确认" : "";
   }
-  async function refreshBadge(){
+  async function refreshBadge(prefetchedState){
     if(!TOKEN || document.hidden || badgeLoading) return;
     badgeLoading=true;
     const mine=++badgeReadSeq;
     try{
       // Bound all three badge reads together. A hung endpoint must not freeze the last count.
-      const [nextState,nextKept,nextFrozen]=await readQueues("state","retained","frozen");
+      const reuseState = prefetchedState && typeof prefetchedState==="object"
+        && prefetchedState.ok!==false && Array.isArray(prefetchedState.items);
+      let nextState, nextKept, nextFrozen;
+      if(reuseState){
+        nextState = prefetchedState;
+        [nextKept,nextFrozen] = await readQueues("retained","frozen");
+      }else{
+        [nextState,nextKept,nextFrozen] = await readQueues("state","retained","frozen");
+      }
       if(mine!==badgeReadSeq) return;
       if(![nextState,nextKept].every(x=>x&&x.ok!==false&&Array.isArray(x.items)) ||
          nextKept.enumerationOk===false || !validFrozen(nextFrozen))
@@ -733,14 +795,33 @@ const ReviewCenter = (() => {
     const revTimes={}; (state.reviews||[]).forEach(r=>{ if(r.decision==="revise") revTimes[r.task_id]=r.created_at; });
     const row=x=>{ const n=seq.get(x.task_id), isReturned=x.status==="revision_requested", rt=isReturned? revTimes[x.task_id] : null; return `<li><button class="rc-item" type="button" data-id="${esc(x.task_id)}" aria-current="${x.task_id===selected}" aria-label="第 ${n} 条：${esc(x.title)}">
         <span class="rc-seq" aria-hidden="true">#${String(n).padStart(width,"0")}</span>
-        <strong>${esc(x.title)}</strong>
-        <span class="meta"><span class="pill warn">${esc(x.status_label)}</span><span class="num">${esc(day(x.created_at))}</span>${isReturned? `<span class="pill busy">已退回，等作者修改${rt? " · "+esc(day(rt)) : ""}</span>` : ""}${saved[x.task_id]? `<span class="pill ok">已加入 · ${esc(decisionName(saved[x.task_id]))}</span>` : ""}</span>
+        <strong title="${esc(x.title)}">${esc(typeof xbUI==="undefined"?x.title:xbUI.titleFor(x))}</strong>
+        <span class="meta"><span class="pill warn">${esc(typeof xbUI==="undefined"?x.status_label:xbUI.zh(x.status_label||x.status))}</span><span class="num">${esc(day(x.created_at))}</span>${isReturned? `<span class="pill busy">已退回，等作者修改${rt? " · "+esc(day(rt)) : ""}</span>` : ""}${saved[x.task_id]? `<span class="pill ok">已加入 · ${esc(decisionName(saved[x.task_id]))}</span>` : ""}</span>
       </button></li>`; };
     const groupOpen=q&&returned.length? " open" : returnedExpanded? " open" : "";
     const returnedGroup=returned.length? `<li class="rc-returned-group"><details data-returned-list${groupOpen}><summary>已退回，待作者修改（${returned.length}${q?" 条匹配":""}）</summary><ul class="rc-returned-items">${returned.map(row).join("")}</ul></details></li>` : "";
     const content=current.map(row).join("")+returnedGroup;
-    $("rcList").innerHTML = content || `<li><p class="rc-empty">${state.items.length? "暂无匹配的待审内容" : "所有待审已处理"}</p></li>`;
-    const group=$("rcList").querySelector("details[data-returned-list]");
+    const markup=content || `<li><p class="rc-empty">${state.items.length? "暂无匹配的待审内容" : "所有待审已处理"}</p></li>`;
+    const list=$("rcList");
+    // 轮询内容未变时复用原节点。内容更新但选中项未变时保留浏览位置和键盘焦点。
+    if(markup===list.xbRenderedMarkup) return;
+    const previousSelection=list.querySelector('.rc-item[aria-current="true"]');
+    const preserve=!!selected && previousSelection?.dataset?.id===selected;
+    const top=list.scrollTop;
+    const active=typeof document!=="undefined"?document.activeElement:null;
+    const inList=!!active && !!list.contains?.(active);
+    const focusID=preserve && inList ? active?.dataset?.id : null;
+    const focusReturnedSummary=inList && active===list.querySelector?.('details[data-returned-list] > summary');
+    list.innerHTML=markup;
+    list.xbRenderedMarkup=markup;
+    if(preserve){
+      if(focusID) Array.from(list.querySelectorAll('.rc-item')).find(el=>el.dataset.id===focusID)?.focus({preventScroll:true});
+      else if(focusReturnedSummary) list.querySelector?.('details[data-returned-list] > summary')?.focus({preventScroll:true});
+      list.scrollTop=top;
+    }else if(focusReturnedSummary){
+      list.querySelector?.('details[data-returned-list] > summary')?.focus({preventScroll:true});
+    }
+    const group=list.querySelector("details[data-returned-list]");
     if(group) group.addEventListener("toggle",()=>{ returnedExpanded=group.open; });
   }
   function counts(){
@@ -1271,8 +1352,8 @@ const ReviewCenter = (() => {
       if(next?.ok===false || !Array.isArray(next?.items)) throw new Error("待审清单格式错误");
       const previous=state, changed=!previous||previous.revision!==next.revision;
       state = next; renderState();
-      refreshBadge();
       loadKept(force);
+      refreshBadge(next);
       // 已不在待审队列里的候选，从本次清单中移除
       Object.keys(saved).forEach(id=>{ const cur=state.items.find(x=>x.task_id===id); if(!cur || !same(cur.expected, saved[id].expected)) forget(id); });
       if(changed) refreshOpenSummary(previous);
@@ -1314,6 +1395,7 @@ const ReviewCenter = (() => {
     setConn("idle","未连接本机监看服务");
     const n=$("rcNotice"); n.hidden=false; n.className="rc-notice";
     n.textContent="裁决需要本机服务：请在 Mac 上运行 xiaoba_monitor.py，并从 http://127.0.0.1:8799/ 打开本页。当前页面只能查看演示数据，不能读取或提交任何裁决。";
+    $("rcList").xbRenderedMarkup=null;
     blank("裁决中心未连接","—"); $("rcList").innerHTML='<li><p class="rc-empty">未连接</p></li>';
   }
   function open(id){ wanted = id||null; if(id && id===entryCandidate && ["decisions","candidate"].includes(entryFocus)) focusPending=true; Tabs.show("review"); }
@@ -1452,7 +1534,10 @@ const TaskCards = (() => {
     if(error && !data){ body.innerHTML = `<tr><td colspan="7" class="foot">读不到任务卡：${esc(error)}</td></tr>`; return; }
     if(!data) return;
     renderFilters();
-    const warn=$("tcWarn"), warnings=(data.warnings||[]).concat(error? ["刷新失败："+error] : []);
+    const warn=$("tcWarn");
+    const noLedger="尚无发卡台账。历史状态来自卡片文字，首次登记待发卡片时会创建台账。";
+    const warnings=(data.warnings||[]).filter(w=>w!==noLedger || data.cards.length>0 || data.ok!==true || !!error)
+      .concat(error? ["刷新失败："+error] : []);
     warn.hidden=!warnings.length; warn.textContent=warnings.join("；");
     $("tcUpdated").textContent = "更新于 "+new Date(data.generated_at*1000).toLocaleTimeString("zh-CN",{hour12:false});
     const terms=query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1472,7 +1557,7 @@ const TaskCards = (() => {
         <td><button class="tc-open" type="button" aria-label="查看卡 ${esc(r.id)} ${esc(r.title)}">${esc(r.title)}</button>${isNew(r)?'<span class="tc-new">新</span>':""}<span class="sub" title="${esc(r.who||"")}">${esc(r.version||"")}${r.who? " · "+esc(r.who.replace(/（具体谁接[^）]*）$/,"")):""}</span></td>
         <td><span class="pill ${TONE[r.state]||"idle"}" title="${r.state_source==="inferred"?"按卡片原文推断":r.state_source==="found"?"发现了新的回执文件":"来自发卡台账"}">${esc(STATUS[r.state]||r.state_text)}</span><span class="sub">${esc(nextStep(r))}</span></td>
         <td>${esc(r.to||"—")}</td><td class="num">${esc(when(r.issued_at))}</td><td class="num">${rec}</td><td class="num">${esc(when(r.updated))}</td></tr>`;
-    }).join("") : `<tr><td colspan="7" class="foot">${terms.length?"没有符合搜索条件的任务卡":"这个状态暂无任务卡"}</td></tr>`;
+    }).join("") : `<tr><td colspan="7" class="foot">${!data.cards.length?"暂无任务卡":terms.length?"没有符合搜索条件的任务卡":"这个状态暂无任务卡"}</td></tr>`;
     if(focusedCard) body.querySelector(`tr[data-id="${CSS.escape(focusedCard)}"] button`)?.focus({preventScroll:true});
     badge();
     if(current && $("tcDialog").open){

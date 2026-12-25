@@ -1,3 +1,8 @@
 .DS_Store
 __pycache__/
 *.pyc
+agentos.sqlite3*
+发版档案-*/
+统一管理导航说明.md
+_*_artifacts/
+_artifacts-outside-scan-tree/

@@ -4,7 +4,7 @@
 
 ## 1. 线上运行链路（只读区，禁止热改）
 - 稳定命令入口：`~/.agents/skills/xiaoba-agentos/scripts/xiaoba` 与 `verify-release`
-- 当前线上版本指针：`~/Documents/小八AgentOS/.runtime/releases/index.json`（只通过 `switch_release.py` 原子切换，严禁手改 `.runtime/releases/`）
+- 当前线上版本指针：`~/Documents/小八AgentOS 2.0/.runtime/releases/index.json`（只通过 `switch_release.py` 原子切换，严禁手改 `.runtime/releases/`）
 - 线上监看部署副本位于 `~/Documents/私人助理/工具/小八监看/`。包外部署与恢复见[发版工具说明](scripts/release_pipeline/README.md)；下方的 UI 安装指令只同步清单所列的裁决资源。
 
 ## 2. 本仓库权威目录（单源真相）

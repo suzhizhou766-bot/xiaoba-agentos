@@ -939,6 +939,246 @@ class ValidationBasisTests(unittest.TestCase):
                     basis = validate_basis(conn, self.store.get_memory_candidate(bad_cand["task_id"]))
                 self.assertEqual("missing", basis["status"])
 
+    def test_direct_application_with_history_pack_delivery_roundtrips_and_confirms(self):
+        """新增回归测试 ← 踩坑 2026-12-25：直办任务应用带 history_pack 经公开交付入口自动产出合法核验依据并支持终审确认。"""
+        candidate = self.candidate()
+        with self.store.read_only() as conn:
+            review_id = conn.execute(
+                "SELECT id FROM memory_reviews WHERE task_id=? AND stage='delivery' ORDER BY rowid DESC LIMIT 1",
+                (candidate["task_id"],),
+            ).fetchone()[0]
+        work = self.file_ref("direct-script.mjs", "// TEST direct subtitle renderer\n")
+        artifact = self.file_ref("direct-output.mp4", "TEST rendered mp4 bytes") | {"version": "direct-v3"}
+        delivery_doc = self.file_ref("delivery-record.md", "# TEST direct delivery record\n")
+        qc_file = self.file_ref("qc-board.png", "TEST qc image bytes")
+        real_task = {
+            "id": "host:direct-history-pack-20261225",
+            "problem_key": "parse-fixture",
+            "description": "TEST direct artifact task with history_pack",
+            "task_type": "video_subtitles",
+            "workspace": str(self.project),
+            "authorization_ref": "TEST user delivery 2026-12-25",
+        }
+        reg_path = self.root / "direct-result.json"
+        reg_path.write_text(json.dumps({
+            "version": 1, "real_task": real_task, "artifact": artifact, "result": delivery_doc,
+        }, ensure_ascii=False), encoding="utf-8")
+        code, reg = _run_cli(["--config", str(self.config.path), "task-result-register", "--receipt", str(reg_path)])
+        self.assertEqual(0, code, reg)
+
+        history_pack = {
+            "version": 1, "workspace": str(self.project), "task_id": real_task["id"],
+            "original_task_ref": work["path"], "accepted_at": "2026-12-25T10:18:27+08:00",
+            "work_record": work, "original_acceptance": delivery_doc,
+            "artifact": artifact, "execution_evidence": [qc_file],
+        }
+        app_path = self.root / "direct-app.json"
+        app_path.write_text(json.dumps({
+            "candidate_id": candidate["task_id"],
+            "candidate_sha256": candidate["evidence_sha256"],
+            "delivery_review_id": review_id,
+            "real_task": real_task,
+            "conditions_checked": {
+                "applicability": "TEST matching artifact task",
+                "exclusions": "TEST none",
+                "environment": "TEST local workspace",
+            },
+            "application_location": work["path"],
+            "steps_applied": "TEST applied artifact method",
+            "deviations": "TEST none",
+            "artifact": artifact,
+            "execution_evidence": [qc_file],
+            "method_scope": "TEST artifact method scope",
+            "method_claims": [{"claim": "TEST verify rendered artifact output", "class": "artifact"}],
+            "history_pack": history_pack,
+        }, ensure_ascii=False), encoding="utf-8")
+        code, app = _run_cli(["--config", str(self.config.path), "memory-application-record", "--receipt", str(app_path)])
+        self.assertEqual(0, code, app)
+
+        del_path = self.root / "direct-delivery.json"
+        del_path.write_text(json.dumps({
+            "version": 1,
+            "task_id": real_task["id"],
+            "decision": "accept",
+            "user_selected": True,
+            "message_id": "TEST-direct-delivery-20261225",
+            "source_ref": "TEST user delivery",
+            "real_task": real_task,
+            "artifact": artifact,
+            "expected": {
+                "version": 1,
+                "completion_event_id": reg["event_id"],
+                "result_sha256": delivery_doc["sha256"],
+                "artifact": artifact,
+                "application_ids": [app["application_id"]],
+                "latest_delivery_event_id": None,
+            },
+            "delivery_record": delivery_doc,
+        }, ensure_ascii=False), encoding="utf-8")
+        code, delivered = _run_cli(["--config", str(self.config.path), "task-delivery", "--user-decision", "--receipt", str(del_path)])
+        self.assertEqual(0, code, delivered)
+        self.assertTrue(delivered["ok"])
+
+        code, status = _run_cli(["--config", str(self.config.path), "memory-trial-status", candidate["task_id"]])
+        self.assertEqual(0, code, status)
+        self.assertEqual("validation_basis_confirmation_required", status["state"])
+        self.assertEqual("proposed", status["validation_basis"]["status"])
+        self.assertEqual("historical_direct", status["validation_basis"]["task_origin"])
+        self.assertEqual(history_pack, status["validation_basis"]["history_pack"])
+
+        # Complete final confirmation transaction end-to-end
+        basis = status["validation_basis"]
+        self.final_approval(candidate, basis, self.confirm(basis))
+        self.assertEqual(1, self.event_count(candidate["task_id"], "memory.validation_basis_confirmed"))
+        with self.store.read_only() as conn:
+            confirmed = validate_basis(conn, self.store.get_memory_candidate(candidate["task_id"]))
+        self.assertEqual("confirmed", confirmed["status"])
+        self.assertEqual(basis["basis_id"], confirmed["basis_id"])
+
+        # Tampering with a file referenced by history_pack still fails closed
+        Path(work["path"]).write_text("// TEST tampered\n", encoding="utf-8")
+        with self.store.read_only() as conn:
+            with self.assertRaisesRegex(ValueError, "hash changed"):
+                validate_basis(conn, self.store.get_memory_candidate(candidate["task_id"]))
+
+    def test_legacy_v1642_delivery_historical_direct_basis_without_embedded_history_pack_recovers_safely(self):
+        """新增回归测试 ← 踩坑 2026-12-25：兼容 v1.6.42 已写入的缺 history_pack 键直办依据事件，同时拒绝无源应用的伪造事件。"""
+        from xiaoba_agentos.validation_basis import _proposal_payload, digest
+
+        candidate = self.candidate()
+        with self.store.read_only() as conn:
+            review_id = conn.execute(
+                "SELECT id FROM memory_reviews WHERE task_id=? AND stage='delivery' ORDER BY rowid DESC LIMIT 1",
+                (candidate["task_id"],),
+            ).fetchone()[0]
+        work = self.file_ref("legacy-script.mjs", "// TEST legacy direct renderer\n")
+        artifact = self.file_ref("legacy-output.mp4", "TEST legacy mp4 bytes") | {"version": "legacy-v1"}
+        delivery_doc = self.file_ref("legacy-delivery.md", "# TEST legacy delivery\n")
+        qc_file = self.file_ref("legacy-qc.png", "TEST legacy qc bytes")
+        real_task = {
+            "id": "host:legacy-v1642-direct-20261225",
+            "problem_key": "parse-fixture",
+            "description": "TEST legacy v1.6.42 direct delivery",
+            "task_type": "video_subtitles",
+            "workspace": str(self.project),
+            "authorization_ref": "TEST user delivery",
+        }
+        reg_path = self.root / "legacy-result.json"
+        reg_path.write_text(json.dumps({
+            "version": 1, "real_task": real_task, "artifact": artifact, "result": delivery_doc,
+        }, ensure_ascii=False), encoding="utf-8")
+        code, reg = _run_cli(["--config", str(self.config.path), "task-result-register", "--receipt", str(reg_path)])
+        self.assertEqual(0, code, reg)
+
+        history_pack = {
+            "version": 1, "workspace": str(self.project), "task_id": real_task["id"],
+            "original_task_ref": work["path"], "accepted_at": "2026-12-25T10:18:27+08:00",
+            "work_record": work, "original_acceptance": delivery_doc,
+            "artifact": artifact, "execution_evidence": [qc_file],
+        }
+        app_path = self.root / "legacy-app.json"
+        app_path.write_text(json.dumps({
+            "candidate_id": candidate["task_id"],
+            "candidate_sha256": candidate["evidence_sha256"],
+            "delivery_review_id": review_id,
+            "real_task": real_task,
+            "conditions_checked": {
+                "applicability": "TEST matching legacy direct task",
+                "exclusions": "TEST none",
+                "environment": "TEST local workspace",
+            },
+            "application_location": work["path"],
+            "steps_applied": "TEST applied method",
+            "deviations": "TEST none",
+            "artifact": artifact,
+            "execution_evidence": [qc_file],
+            "method_scope": "TEST legacy scope",
+            "method_claims": [{"claim": "TEST verify legacy artifact", "class": "artifact"}],
+            "history_pack": history_pack,
+        }, ensure_ascii=False), encoding="utf-8")
+        code, app = _run_cli(["--config", str(self.config.path), "memory-application-record", "--receipt", str(app_path)])
+        self.assertEqual(0, code, app)
+
+        # Simulate exact v1.6.42 delivery proposer behavior (omitting history_pack key) on a 100% authentic delivery event chain
+        from unittest.mock import patch
+        import xiaoba_agentos.validation_basis as vb_mod
+
+        real_proposal_payload = vb_mod._proposal_payload
+        def _legacy_v1642_proposal_payload(*args, **kwargs):
+            kwargs["include_history_pack"] = False
+            return real_proposal_payload(*args, **kwargs)
+
+        del_path = self.root / "legacy-delivery.json"
+        del_path.write_text(json.dumps({
+            "version": 1,
+            "task_id": real_task["id"],
+            "decision": "accept",
+            "user_selected": True,
+            "message_id": "TEST-legacy-v1642-delivery-20261225",
+            "source_ref": "TEST user delivery",
+            "real_task": real_task,
+            "artifact": artifact,
+            "expected": {
+                "version": 1,
+                "completion_event_id": reg["event_id"],
+                "result_sha256": delivery_doc["sha256"],
+                "artifact": artifact,
+                "application_ids": [app["application_id"]],
+                "latest_delivery_event_id": None,
+            },
+            "delivery_record": delivery_doc,
+        }, ensure_ascii=False), encoding="utf-8")
+        with patch.object(vb_mod, "_proposal_payload", side_effect=_legacy_v1642_proposal_payload):
+            code, delivered = _run_cli(["--config", str(self.config.path), "task-delivery", "--user-decision", "--receipt", str(del_path)])
+        self.assertEqual(0, code, delivered)
+        with self.store.read_only() as conn:
+            legacy_row = conn.execute(
+                "SELECT payload_json FROM events WHERE task_id=? AND event_type='memory.validation_basis_proposed' ORDER BY sequence DESC LIMIT 1",
+                (candidate["task_id"],),
+            ).fetchone()
+            legacy_basis = json.loads(legacy_row[0])
+            self.assertNotIn("history_pack", legacy_basis)
+            self.assertEqual("historical_direct", legacy_basis["task_origin"])
+
+        # Must recover cleanly, support final confirmation, and still fail closed on history_pack file tampering
+        with self.store.read_only() as conn:
+            recovered = validate_basis(conn, self.store.get_memory_candidate(candidate["task_id"]))
+        self.assertEqual("proposed", recovered["status"])
+        self.assertEqual("real_task_acceptance", recovered["route"])
+        self.assertEqual(legacy_basis["basis_id"], recovered["basis_id"])
+        self.final_approval(candidate, recovered, self.confirm(recovered))
+        self.assertEqual(1, self.event_count(candidate["task_id"], "memory.validation_basis_confirmed"))
+        with self.store.read_only() as conn:
+            confirmed = validate_basis(conn, self.store.get_memory_candidate(candidate["task_id"]))
+        self.assertEqual("confirmed", confirmed["status"])
+        Path(work["path"]).write_text("// TEST legacy tampered\n", encoding="utf-8")
+        with self.store.read_only() as conn:
+            with self.assertRaisesRegex(ValueError, "hash changed"):
+                validate_basis(conn, self.store.get_memory_candidate(candidate["task_id"]))
+
+        # Standalone historical_direct event WITHOUT a recorded application and WITHOUT history_pack must still fail closed
+        forged_cand = self.candidate()
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            forged_row = dict(conn.execute("SELECT * FROM memory_candidates WHERE task_id=?", (forged_cand["task_id"],)).fetchone())
+            forged_rev = conn.execute(
+                "SELECT id FROM memory_reviews WHERE task_id=? AND stage='delivery' ORDER BY rowid DESC LIMIT 1",
+                (forged_cand["task_id"],),
+            ).fetchone()[0]
+            forged_basis = dict(legacy_basis)
+            forged_basis["basis_id"] = "00000000-0000-5000-8000-00000000f001"
+            forged_basis["delivery_event_id"] = "forged-delivery-event-no-app"
+            forged_basis["acceptance_ref"] = "event:forged-delivery-event-no-app"
+            forged_basis["candidate_id"] = forged_cand["task_id"]
+            forged_basis["candidate_sha256"] = forged_row["evidence_sha256"]
+            forged_basis["initial_review_id"] = forged_rev
+            forged_basis["application_id"] = "historical:missing-application"
+            forged_basis["basis_sha256"] = digest({k: v for k, v in forged_basis.items() if k != "basis_sha256"})
+            self.store._append_event_tx(conn, forged_cand["task_id"], "memory.validation_basis_proposed", forged_basis)
+        with self.store.read_only() as conn:
+            with self.assertRaisesRegex(ValueError, "no frozen source evidence pack"):
+                validate_basis(conn, self.store.get_memory_candidate(forged_cand["task_id"]))
+
 
 if __name__ == "__main__":
     unittest.main()
