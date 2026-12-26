@@ -533,9 +533,15 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
         if agent.type != "mock"
     }
     local_routes, standby_routes = backend_cli_readiness(config)
+    db_path = getattr(store, "path", None)
+    db_missing = isinstance(db_path, (Path, str)) and not Path(db_path).is_file()
     memory_bridge = MemoryBridge(config, store)
     memory_probe = memory_bridge.probe()
-    memory_lifecycle, rejected_memory_archive = _memory_lifecycle_checks(memory_bridge, store)
+    if db_missing:
+        memory_lifecycle = {"ok": False, "checked": 0, "problems": ["数据库未初始化（database_missing）"]}
+        rejected_memory_archive = {"ok": False, "checked": 0, "problems": [], "audit_unavailable": True}
+    else:
+        memory_lifecycle, rejected_memory_archive = _memory_lifecycle_checks(memory_bridge, store)
     skill_registry = SkillRegistry(config, entity_root=entity_root).verify()
     knowledge_catalog = KnowledgeCatalog(config).verify()
     # 受限方案丙：每一次撤销都可能把被认领的原对象留在私有名字下。自检必须
@@ -561,11 +567,16 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
     database_schema = store.schema_status()
     release_binding = release_binding_status(config)
     config_check = config_consistency(config, release_binding)
-    try:
-        event_chain = store.verify_event_chain()
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
-        event_chain = {"ok": False, "reason": str(exc)}
+    if db_missing:
+        event_chain = {"ok": False, "reason": "数据库未初始化（database_missing）"}
+    else:
+        try:
+            event_chain = store.verify_event_chain()
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            event_chain = {"ok": False, "reason": str(exc)}
     warnings = list(config_check["warnings"])
+    if db_missing:
+        warnings.append("数据库未初始化，doctor 只读检查未自动创建数据库或运行目录")
     if not rejected_memory_archive["ok"]:
         warnings.append(
             "终审驳回经验的归档需人工核对：见 rejected_memory_archive。"
@@ -644,12 +655,16 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
         },
         "recovery": {
             "live_inference_tested": False,
-            "agent_health_last_recorded": store.agent_health(
-                enabled_names=[agent.name for agent in enabled],
-                max_age_seconds=float(config.worker.get("health_max_age_seconds", 86400)),
+            "agent_health_last_recorded": (
+                []
+                if db_missing
+                else store.agent_health(
+                    enabled_names=[agent.name for agent in enabled],
+                    max_age_seconds=float(config.worker.get("health_max_age_seconds", 86400)),
+                )
             ),
-            "repair_jobs": store.repair_jobs(10),
-            "pending_notifications": store.pending_notifications(acknowledge=False),
+            "repair_jobs": [] if db_missing else store.repair_jobs(10),
+            "pending_notifications": [] if db_missing else store.pending_notifications(acknowledge=False),
             "peer_auto_repair": "retired",
             # What this release does on its own is nothing, so the effective list
             # is empty. Actions a config still declares are drift and stay
@@ -668,27 +683,39 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
     # nodes are created in the new page, and the new doctor must already pass
     # before that page exists. Tasks that need review stay blocked until then.
     from .pool_dispatch import _mock_agents, load_nodes, retired_engine_warnings, review_report
-    nodes = load_nodes(store)
+    nodes = [] if db_missing else load_nodes(store)
     checks["review_nodes"] = review_report(nodes)
     # 卡 45：内置 WorkBuddy 引擎已退役。旧节点数据保留，这里只按现有警告格式标出来，
     # 不改节点数据、不参与 ok 判定；测试运行与派活由 Agent 池自己拒绝。
     checks["warnings"].extend(retired_engine_warnings(nodes))
     # 卡 51：干活分评分账本一致性核查。账本不一致时在 doctor 报出警告，不让派活失败。
-    try:
-        from .task_scores import ledger_check
-        task_scores = ledger_check(store)
-        checks["task_scores"] = task_scores
-        if not task_scores.get("ok") and task_scores.get("problems"):
-            checks["warnings"].append(f"干活分评分账本不一致：{'; '.join(task_scores.get('problems', []))}")
-    except Exception as exc:
-        checks["warnings"].append(f"干活分评分账本检查异常：{exc}")
+    if db_missing:
+        checks["task_scores"] = {
+            "ok": False,
+            "reason": "database_uninitialized",
+            "valid_rows": [],
+            "dirty_rows": [],
+            "problems": ["数据库未初始化"],
+        }
+    else:
+        try:
+            from .task_scores import ledger_check
+            task_scores = ledger_check(store)
+            checks["task_scores"] = task_scores
+            if not task_scores.get("ok") and task_scores.get("problems"):
+                checks["warnings"].append(f"干活分评分账本不一致：{'; '.join(task_scores.get('problems', []))}")
+        except Exception as exc:
+            checks["warnings"].append(f"干活分评分账本检查异常：{exc}")
     # Card52: malformed historical score events stop all reuse scoring, but
     # valid delivery remains possible. Report this separately from chain damage.
-    from .reuse_scores import ledger_check as reuse_ledger_check
-    reuse_scores = reuse_ledger_check(store)
-    checks["reuse_scores"] = reuse_scores
-    if not reuse_scores["ok"]:
-        checks["warnings"].append("复用分历史事件异常，单条坏payload已隔离：" + "; ".join(reuse_scores["problems"]))
+    if db_missing:
+        checks["reuse_scores"] = {"ok": False, "source_count": 0, "problems": ["数据库未初始化"]}
+    else:
+        from .reuse_scores import ledger_check as reuse_ledger_check
+        reuse_scores = reuse_ledger_check(store)
+        checks["reuse_scores"] = reuse_scores
+        if not reuse_scores["ok"]:
+            checks["warnings"].append("复用分历史事件异常，单条坏payload已隔离：" + "; ".join(reuse_scores["problems"]))
     # 卡 43：doctor 只读展示节点测试失败时已脱敏的错误尾部（review-ingress 在
     # 测试记录里写好 error_tail，这里只读取既有字段）；不参与 ok 判定，不改变
     # 其它 doctor 语义。
@@ -728,11 +755,19 @@ def doctor(config: AppConfig, store: EventStore, entity_root: Optional[Path] = N
         # not ok, the enumeration is not ok) instead of masquerading as ordinary
         # pending work.
     )
-    try:
-        from .workday_ledger import workday_status
-        checks['workday']=workday_status(store,config)
-    except Exception:
-        checks['workday']={'ok':False,'message':'台账状态检查失败，业务不受影响'}
+    if db_missing:
+        checks['workday'] = {
+            'ok': False,
+            'warning_code': 'uninitialized',
+            'message': '数据库未初始化，台账暂不可用，业务不受影响',
+            'pending': False,
+        }
+    else:
+        try:
+            from .workday_ledger import workday_status
+            checks['workday']=workday_status(store,config)
+        except Exception:
+            checks['workday']={'ok':False,'message':'台账状态检查失败，业务不受影响'}
     workday=checks['workday'] if isinstance(checks['workday'],dict) else {}
     last=workday.get('last_warning') if isinstance(workday.get('last_warning'),dict) else {}
     if not workday.get('ok'):

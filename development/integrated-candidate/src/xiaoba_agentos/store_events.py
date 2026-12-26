@@ -884,18 +884,25 @@ class EventChainStoreMixin:
             return conn.execute("SELECT COUNT(*) " + visible)
         return conn.execute("SELECT n.* " + visible + " ORDER BY n.created_at")
 
+    def _collect_pending_notifications(self, conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+        result = []
+        for row in self._pending_notifications_tx(conn):
+            item = dict(row)
+            try:
+                item["payload"] = json.loads(item.pop("payload_json"))
+            except json.JSONDecodeError:
+                item["payload"] = {}
+            result.append(item)
+        return result
+
     def pending_notifications(self, acknowledge: bool = False) -> List[Dict[str, Any]]:
+        if not acknowledge:
+            with self.read_only() as conn:
+                return self._collect_pending_notifications(conn)
         now = time.time()
         with self.connect() as conn:
-            result = []
-            for row in self._pending_notifications_tx(conn):
-                item = dict(row)
-                try:
-                    item["payload"] = json.loads(item.pop("payload_json"))
-                except json.JSONDecodeError:
-                    item["payload"] = {}
-                result.append(item)
-            if acknowledge and result:
+            result = self._collect_pending_notifications(conn)
+            if result:
                 conn.executemany(
                     "UPDATE notifications SET status='acknowledged',acknowledged_at=? WHERE id=?",
                     ((now, row["id"]) for row in result),
