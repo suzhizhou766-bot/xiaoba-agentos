@@ -718,6 +718,7 @@
     "tests/test_task_abandon.py": "e5d908e3e3c0971cf5266678559d8e6be430dda0d2f21c9dbd9cc63eebd571cb",
     "tests/test_task_atomicity.py": "c301aebbee4f52350eb5d22ee38d5db0c674a341d19bed04cee159a8bb4fe469",
     "tests/test_task_context.py": "d34159eba616fcb2447ede518595797fbf71e28f01826badf5e24da166cb0cea",
+    "tests/test_task_knowlp_recall_chain.py": "ed20b5728926b28a26444aa8a0d63972ac04956db9b3c247c06778a484ca9699",
     "tests/test_three_scope.py": "1a6ffe455743ff6f2732a9a1f20523ed47239f5cc7aa6e6722f6daa6b6bad061",
     "tests/test_trial_review_center.py": "f044239e873e56d05f9319816e02c15cb121c248e54f4014a37590085cd00b43",
     "tests/test_upgrade_diagnostics.py": "9a2f21c4c0edb508cb0941e712946eea28a2ead7d067f52ab626290b8297e470",
