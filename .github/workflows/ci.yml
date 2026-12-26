@@ -32,7 +32,7 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 2 -o "$TARBALL" "$URL"
           ACTUAL_SHA256="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"
           if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error::CPython 3.14.7 压缩包 SHA-256 校验失败：期望 $EXPECTED_SHA256，实际 $ACTUAL_SHA256"
+            echo "::error::CPython 3.14.7 压缩包 SHA-256 校验失败：期望 ${EXPECTED_SHA256}，实际 ${ACTUAL_SHA256}"
             exit 1
           fi
 
@@ -54,7 +54,7 @@ jobs:
             VER="$("$PY_BIN" --version)"
             echo "$PY_BIN -> $VER"
             if [ "$VER" != "Python 3.14.7" ]; then
-              echo "::error::解释器版本不符合预期：$PY_BIN 返回 $VER"
+              echo "::error::解释器版本不符合预期：${PY_BIN} 返回 ${VER}"
               exit 1
             fi
           done
@@ -102,7 +102,7 @@ jobs:
             mkdir -p "$TARGET_ROOT/aesthetics"
             cp "$SRC_SKILL" "$TARGET_ROOT/aesthetics/SKILL.md"
           done
-          echo "已按夹具铺设 aesthetics/SKILL.md（sha256=$ACTUAL_SKILL_SHA）"
+          echo "已按夹具铺设 aesthetics/SKILL.md（sha256=${ACTUAL_SKILL_SHA}）"
 
       - name: 拉取并校验前驱归档标签（archive/release-v2.0.2）
         shell: bash
@@ -291,4 +291,4 @@ jobs:
 
           test -f "$REL_DIR/RELEASE.json"
           test -f "$REL_DIR/FILES.sha256"
-          echo "干净构包校验通过：$VERSION -> $REL_DIR"
+          echo "干净构包校验通过：${VERSION} -> ${REL_DIR}"
