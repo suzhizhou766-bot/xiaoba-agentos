@@ -104,17 +104,17 @@ jobs:
           done
           echo "已按夹具铺设 aesthetics/SKILL.md（sha256=${ACTUAL_SKILL_SHA}）"
 
-      - name: 拉取并校验前驱归档标签（archive/release-v2.0.2）
+      - name: 拉取并校验前驱归档标签（archive/release-v2.0.3）
         shell: bash
         run: |
           set -euo pipefail
-          TAG="archive/release-v2.0.2"
+          TAG="archive/release-v2.0.3"
           if ! git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"; then
             echo "::error::前驱没有归档 tag（未找到 ${TAG}）"
             exit 1
           fi
 
-          PRED_BASE="$RUNNER_TEMP/releases/v2.0.2"
+          PRED_BASE="$RUNNER_TEMP/releases/v2.0.3"
           rm -rf "$PRED_BASE"
           mkdir -p "$PRED_BASE"
           git archive "$TAG" agentos | tar -x -C "$PRED_BASE"
