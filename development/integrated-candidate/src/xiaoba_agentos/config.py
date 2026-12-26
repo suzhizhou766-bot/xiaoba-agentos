@@ -417,10 +417,6 @@ class AppConfig:
         return self.raw.get("cli_routes", {})
 
     @property
-    def evolution(self) -> Dict[str, Any]:
-        return self.raw["evolution"]
-
-    @property
     def recovery(self) -> Dict[str, Any]:
         return self.raw.get("recovery", {})
 

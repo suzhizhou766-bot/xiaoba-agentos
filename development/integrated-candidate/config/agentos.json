@@ -73,11 +73,6 @@
     }
   },
   "agents": [],
-  "evolution": {
-    "minimum_samples": 3,
-    "promotion_margin": 0.05,
-    "latency_penalty": 0.05
-  },
   "paths": {
     "obsidian_vault": "/Users/suzhizhou/Documents/私人助理/第二大脑",
     "knowlp_module": "/Users/suzhizhou/Documents/Codex/KnowLP/runtime/knowlp_mcp.py",
