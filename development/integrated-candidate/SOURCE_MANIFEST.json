@@ -173,7 +173,7 @@
     "src/xiaoba_agentos/legacy_compat.py": "842eb131dd9d04017db57a27b928490959831ed08f430dff41ff56dbfcd2668a",
     "src/xiaoba_agentos/media_review_materials.py": "79cc258e496580c857da949e22e425b0860ccecd4cb5b209db18f4c5bf3f053f",
     "src/xiaoba_agentos/memory.py": "b9764f7ab12c7b8d1b202a4c03fea7485c5e58db9e106f3c02f46019295e6d7d",
-    "src/xiaoba_agentos/orchestrator.py": "f15f5ee32a1136fb8fbb08856fe4f9e941f30534fa89f7bd2b8f74c13d5e2e41",
+    "src/xiaoba_agentos/orchestrator.py": "688c9724fc0ea218a353f29aad5065232e194144672ef1a14a43114eee7ba272",
     "src/xiaoba_agentos/output_hygiene.py": "5ba67afef9aabf71b5f24a0a6d7e6fcb90ccf7b9dc9b5f21ecfc316d9d092be6",
     "src/xiaoba_agentos/pending_matching.py": "733464f3dc40b34cdc2a1e58fd73810352f935268f73c25a81212aa3272fb05d",
     "src/xiaoba_agentos/pool_dispatch.py": "c930b59cbf707a6131dab586e5b1a568e840946b054b029364ec0ef75d61b6e9",
