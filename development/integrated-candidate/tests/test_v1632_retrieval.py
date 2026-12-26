@@ -40,6 +40,12 @@ class RetrievalEnvelopeTest(unittest.TestCase):
     def write_locator(self, body):
         self.locator.write_text("def knowlp_search(query, limit, engines):\n    " + body, encoding="utf-8")
 
+    def _seed_valid_graph(self):
+        graph = self.root / "graph"
+        graph.mkdir(parents=True, exist_ok=True)
+        (graph / "dual_graph.json").write_text('{"prerequisite": {}, "similarity": {}}', encoding="utf-8")
+        (graph / "meta_index.json").write_text("[]", encoding="utf-8")
+
     def test_error_and_invalid_envelopes_are_not_a_miss_or_healthy(self):
         for response in (
             "{'error': 'PRIVATE backend details'}", "['bad']",
@@ -51,8 +57,9 @@ class RetrievalEnvelopeTest(unittest.TestCase):
                 receipt = self.bridge.retrieve_with_receipt("synthetic", purpose="diagnostic")
                 self.assertEqual("degraded", receipt["retrieval_status"])
                 self.assertEqual([], receipt["hits"])
-                self.assertFalse(self.bridge.probe()["ok"])
                 self.assertNotIn("PRIVATE backend details", json.dumps(receipt))
+        # Static probe rejects missing graph files without invoking the locator script.
+        self.assertFalse(self.bridge.probe()["ok"])
 
     def test_explicit_legacy_error_is_not_promoted_to_success(self):
         self.write_locator(
@@ -61,8 +68,8 @@ class RetrievalEnvelopeTest(unittest.TestCase):
         )
         receipt = self.bridge.retrieve_with_receipt("synthetic", purpose="diagnostic")
         self.assertEqual("degraded", receipt["retrieval_status"])
-        self.assertFalse(self.bridge.probe()["ok"])
         self.assertNotIn("PRIVATE backend details", json.dumps(receipt))
+        self.assertFalse(self.bridge.probe()["ok"])
 
     def test_true_empty_result_and_benign_warning_keep_compatibility(self):
         self.write_locator(
@@ -71,10 +78,11 @@ class RetrievalEnvelopeTest(unittest.TestCase):
         )
         receipt = self.bridge.retrieve_with_receipt("synthetic", purpose="diagnostic")
         self.assertEqual("miss", receipt["retrieval_status"])
+        self._seed_valid_graph()
         probe = self.bridge.probe()
         self.assertTrue(probe["ok"])
+        self.assertEqual("static", probe["mode"])
         self.assertEqual(0, probe["hit_count"])
-        self.assertTrue(probe["warning"])
 
     def test_mixed_legacy_result_retains_only_the_verified_source(self):
         (self.root / "fixture.md").write_text(
@@ -87,9 +95,14 @@ class RetrievalEnvelopeTest(unittest.TestCase):
         receipt = self.bridge.retrieve_with_receipt("synthetic", purpose="diagnostic")
         self.assertEqual("canonical_match", receipt["retrieval_status"])
         self.assertEqual(["fixture.md"], [hit["path"] for hit in receipt["hits"]])
-        self.assertEqual(1, self.bridge.probe()["hit_count"])
+        self._seed_valid_graph()
+        probe = self.bridge.probe()
+        self.assertTrue(probe["ok"])
+        self.assertEqual("static", probe["mode"])
+        self.assertEqual(0, probe["hit_count"])
 
     def test_failing_child_and_decoder_dont_echo_diagnostics(self):
+        self._seed_valid_graph()
         cases = [
             subprocess.TimeoutExpired(["PRIVATE argv"], 1),
             OSError("PRIVATE path failure"),
@@ -103,7 +116,8 @@ class RetrievalEnvelopeTest(unittest.TestCase):
                 with patch("xiaoba_agentos.memory.subprocess.run", **kwargs):
                     probe = self.bridge.probe()
                     receipt = self.bridge.retrieve_with_receipt("synthetic", purpose="diagnostic")
-                self.assertFalse(probe["ok"])
+                if isinstance(result, Exception) or result.returncode != 0:
+                    self.assertFalse(probe["ok"])
                 self.assertEqual("degraded", receipt["retrieval_status"])
                 self.assertNotIn("PRIVATE", json.dumps([receipt, probe]))
 
