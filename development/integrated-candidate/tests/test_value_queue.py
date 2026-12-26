@@ -40,14 +40,21 @@ class ValueQueueTests(unittest.TestCase):
         return value
 
     @staticmethod
-    def assessment_payload(candidate_sha256, scores=(6, 6)):
+    def _v1_v2_decide(reviews):
         from xiaoba_agentos.value_scoring import decide
 
+        return {
+            key: value for key, value in decide(reviews).items()
+            if key not in {"verdicts", "verdict_conflict"}
+        }
+
+    @staticmethod
+    def assessment_payload(candidate_sha256, scores=(6, 6)):
         reviews = [
             {"reviewer_id": f"TEST-reviewer-{index}", "score": score}
             for index, score in enumerate(scores, 1)
         ]
-        return {"version": 1, "candidate_sha256": candidate_sha256, **decide(reviews)}
+        return {"version": 1, "candidate_sha256": candidate_sha256, **ValueQueueTests._v1_v2_decide(reviews)}
 
     def test_authored_candidate_defaults_to_method_and_cannot_skip_value_review(self):
         outbox = Path(self.temp.name) / "runtime" / "memory-outbox"
@@ -76,12 +83,11 @@ class ValueQueueTests(unittest.TestCase):
         created = self.store.create_authored_candidate(
             "TEST forged score", "TEST candidate body", outbox, author="TEST host"
         )
-        from xiaoba_agentos.value_scoring import decide
         forged = {
             "version": 2,
             "candidate_sha256": created["evidence_sha256"],
             "review_request_id": "TEST-not-an-agent-pool-request",
-            **decide([{"reviewer_id": "TEST-one-reviewer", "score": 10}]),
+            **self._v1_v2_decide([{"reviewer_id": "TEST-one-reviewer", "score": 10}]),
         }
         with self.store.connect() as conn:
             assessment_tx(conn, created["task_id"], forged)
@@ -98,12 +104,11 @@ class ValueQueueTests(unittest.TestCase):
         self.assertIsNone(self.store.get_memory_candidate(created["task_id"]))
 
     def test_public_event_api_cannot_forge_value_assessment(self):
-        from xiaoba_agentos.value_scoring import decide
         payload = {
             "version": 2,
             "candidate_sha256": self.sha,
             "review_request_id": "TEST-forged-request",
-            **decide([
+            **self._v1_v2_decide([
                 {"reviewer_id": "TEST-reviewer-a", "score": 8},
                 {"reviewer_id": "TEST-reviewer-b", "score": 8},
             ]),
@@ -276,12 +281,11 @@ class ValueQueueTests(unittest.TestCase):
             task, "TEST result", str(path), digest, [], expected_attempt=0
         ))
         self.assertEqual("awaiting_value_review", self.store.value_candidate_status(task, digest))
-        from xiaoba_agentos.value_scoring import decide
         assessment = {
             "version": 2,
             "review_request_id": "TEST-value-request",
             "candidate_sha256": digest,
-            **decide([{"reviewer_id": "TEST-a", "score": 8}, {"reviewer_id": "TEST-b", "score": 8}]),
+            **self._v1_v2_decide([{"reviewer_id": "TEST-a", "score": 8}, {"reviewer_id": "TEST-b", "score": 8}]),
         }
         with patch("xiaoba_agentos.value_queue.assessment_from_review_request_tx", return_value=assessment):
             result = self.store.assess_value_candidate(task, "TEST-value-request")
@@ -304,12 +308,11 @@ class ValueQueueTests(unittest.TestCase):
         path.write_text("TEST low candidate", encoding="utf-8")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         self.store.complete_with_memory_candidate(task, "TEST result", str(path), digest, [], expected_attempt=0)
-        from xiaoba_agentos.value_scoring import decide
         assessment = {
             "version": 2,
             "review_request_id": "TEST-low-value-request",
             "candidate_sha256": digest,
-            **decide([{"reviewer_id": "TEST-a", "score": 2}, {"reviewer_id": "TEST-b", "score": 2}]),
+            **self._v1_v2_decide([{"reviewer_id": "TEST-a", "score": 2}, {"reviewer_id": "TEST-b", "score": 2}]),
         }
         with patch("xiaoba_agentos.value_queue.assessment_from_review_request_tx", return_value=assessment):
             result = self.store.assess_value_candidate(task, "TEST-low-value-request")
@@ -345,12 +348,11 @@ class ValueQueueTests(unittest.TestCase):
         self.assertEqual(1, packet["pending_value_reviews"])
         self.assertEqual("awaiting_value_review", packet["tasks"][-1]["memory_value_status"])
 
-        from xiaoba_agentos.value_scoring import decide
         assessment = {
             "version": 2,
             "review_request_id": "TEST-session-value-request",
             "candidate_sha256": digest,
-            **decide([{"reviewer_id": "TEST-a", "score": 2}, {"reviewer_id": "TEST-b", "score": 2}]),
+            **self._v1_v2_decide([{"reviewer_id": "TEST-a", "score": 2}, {"reviewer_id": "TEST-b", "score": 2}]),
         }
         with patch("xiaoba_agentos.value_queue.assessment_from_review_request_tx", return_value=assessment):
             self.store.assess_value_candidate(task, "TEST-session-value-request")
@@ -378,7 +380,7 @@ class ValueQueueTests(unittest.TestCase):
             "version": 2,
             "review_request_id": "TEST-discard-request",
             "candidate_sha256": digest,
-            **decide([{"reviewer_id": "TEST-a", "score": 2}, {"reviewer_id": "TEST-b", "score": 3}]),
+            **self._v1_v2_decide([{"reviewer_id": "TEST-a", "score": 2}, {"reviewer_id": "TEST-b", "score": 3}]),
         }
         self.assertEqual("discard", discard_assessment["decision"])
         with patch("xiaoba_agentos.value_queue.assessment_from_review_request_tx", return_value=discard_assessment):
