@@ -52,13 +52,38 @@ class MemoryBridgeTest(unittest.TestCase):
 
     def test_probe_executes_query_and_reports_warning_without_content(self):
         with tempfile.TemporaryDirectory() as directory:
-            bridge = MemoryBridge(self.config(Path(directory)))
-            completed = subprocess.CompletedProcess([], 0, '{"hits":[{"content":"secret"}]}', "compat warning")
-            with patch("xiaoba_agentos.memory.subprocess.run", return_value=completed):
+            root = Path(directory)
+            graph = root / "graph"
+            graph.mkdir()
+            (graph / "dual_graph.json").write_text('{"prerequisite": {"secret-node": []}}', encoding="utf-8")
+            (graph / "meta_index.json").write_text('[{"name": "secret-node", "path": "secret.md"}]', encoding="utf-8")
+            cfg = self.config(root)
+            cfg.raw["memory"]["knowlp_graph_dir"] = str(graph)
+            bridge = MemoryBridge(cfg)
+
+            def fake_run(argv, **_kwargs):
+                if argv[0] == "rg":
+                    return subprocess.CompletedProcess(argv, 1, "secret-rg-stdout", "secret-rg-stderr")
+                return subprocess.CompletedProcess(argv, 0, "Python 3.14.7\nsecret-py-stdout", "secret-py-stderr")
+
+            with patch("xiaoba_agentos.memory.subprocess.run", side_effect=fake_run):
                 result = bridge.probe()
-            self.assertEqual({"ok", "enabled", "hit_count", "warning"}, set(result))
-            self.assertEqual(1, result["hit_count"])
-            self.assertNotIn("secret", str(result))
+            self.assertTrue({"ok", "enabled", "hit_count", "warning", "mode", "checks"} <= set(result))
+            self.assertTrue(result["ok"])
+            self.assertEqual("static", result["mode"])
+            self.assertEqual(0, result["hit_count"])
+            self.assertTrue(result["warning"])
+            self.assertNotIn("secret", json.dumps(result, ensure_ascii=False))
+
+            # Malformed graph content and failing KnowLP Python stderr must also never leak.
+            (graph / "meta_index.json").write_text("{secret-broken-json", encoding="utf-8")
+            with patch(
+                "xiaoba_agentos.memory.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 2, "secret-out", "secret-err"),
+            ):
+                failed = bridge.probe()
+            self.assertFalse(failed["ok"])
+            self.assertNotIn("secret", json.dumps(failed, ensure_ascii=False))
 
     def test_retrieve_opens_verified_vault_source(self):
         with tempfile.TemporaryDirectory() as directory:

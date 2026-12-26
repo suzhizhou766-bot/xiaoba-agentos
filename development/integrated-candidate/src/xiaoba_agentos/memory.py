@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,11 @@ from .store import MEMORY_ACTIVE_RETRIEVAL_STATES, b19_write_boundary_reason
 
 
 _KNOWLP_RUNTIME_LOGS = frozenset({"trajectory.jsonl", "feedback_log.jsonl"})
+_KNOWLP_GRAPH_FILES = ("dual_graph.json", "meta_index.json")
+_KNOWLP_STATIC_PROBE_TIMEOUT_SECONDS = 5
+_KNOWLP_STATIC_PROBE_CWD = "/"
+_PYTHON_VERSION_RE = re.compile(r"Python \d+\.\d+(?:\.\d+)?")
+_RG_VERSION_RE = re.compile(r"ripgrep \d+\.\d+(?:\.\d+)?")
 
 
 class KnowLPLocatorError(RuntimeError):
@@ -232,22 +238,127 @@ class MemoryBridge:
             raise KnowLPLocatorError("KnowLP 响应缺少有效的 hits 列表")
         return hits, bool(stderr), stderr == "knowlp_partial_failure"
 
+    def _probe_graph_files(self) -> Dict[str, Any]:
+        """Read-only JSON readability check of the core KnowLP graph files without locks or writes."""
+        graph = self.graph_dir()
+        if graph is None:
+            return {"ok": False, "error": "未配置 KnowLP 索引目录"}
+        if generation_pending(graph):
+            return {"ok": False, "error": "KnowLP 索引上次更新未确认，请运行 content-notes-sync 重建"}
+        if graph.is_symlink() or not graph.is_dir():
+            return {"ok": False, "error": "KnowLP 索引目录不存在或不可读"}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        for name in _KNOWLP_GRAPH_FILES:
+            target = graph / name
+            try:
+                fd = os.open(str(target), flags)
+            except OSError:
+                return {"ok": False, "error": f"KnowLP 图谱文件不可读：{name}"}
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return {"ok": False, "error": f"KnowLP 图谱文件不可读：{name}"}
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    raw = handle.read()
+            except OSError:
+                return {"ok": False, "error": f"KnowLP 图谱文件不可读：{name}"}
+            finally:
+                os.close(fd)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return {"ok": False, "error": f"KnowLP 图谱文件不是合法 JSON：{name}"}
+            if not isinstance(parsed, (dict, list)):
+                return {"ok": False, "error": f"KnowLP 图谱文件格式无效：{name}"}
+        return {"ok": True, "files": list(_KNOWLP_GRAPH_FILES)}
+
+    def _probe_knowlp_python(self) -> Dict[str, Any]:
+        """Verify KnowLP Python starts cleanly via `-I -B --version` without importing KnowLP."""
+        knowlp_python = str(self.config.memory.get("knowlp_python") or "").strip()
+        if not knowlp_python:
+            return {"ok": False, "error": "未配置 KnowLP Python 路径"}
+        cwd = _KNOWLP_STATIC_PROBE_CWD if os.path.isdir(_KNOWLP_STATIC_PROBE_CWD) else tempfile.gettempdir()
+        try:
+            proc = subprocess.run(
+                [knowlp_python, "-I", "-B", "--version"],
+                cwd=cwd,
+                text=True,
+                capture_output=True,
+                timeout=_KNOWLP_STATIC_PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "KnowLP Python 版本检查超时"}
+        except (OSError, ValueError):
+            return {"ok": False, "error": "KnowLP Python 不可执行"}
+        if proc.returncode != 0:
+            return {"ok": False, "error": "KnowLP Python 版本检查失败"}
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        match = _PYTHON_VERSION_RE.search(combined)
+        return {"ok": True, **({"version": match.group(0)} if match else {})}
+
+    def _probe_rg(self) -> Dict[str, Any]:
+        """Verify `rg --version` runs cleanly from a neutral read-only directory."""
+        cwd = _KNOWLP_STATIC_PROBE_CWD if os.path.isdir(_KNOWLP_STATIC_PROBE_CWD) else tempfile.gettempdir()
+        try:
+            proc = subprocess.run(
+                ["rg", "--version"],
+                cwd=cwd,
+                text=True,
+                capture_output=True,
+                timeout=_KNOWLP_STATIC_PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "ripgrep (rg) 版本检查超时"}
+        except (OSError, ValueError):
+            return {"ok": False, "error": "ripgrep (rg) 未安装或不可执行"}
+        if proc.returncode != 0:
+            return {"ok": False, "error": "ripgrep (rg) 版本检查失败"}
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        match = _RG_VERSION_RE.search(combined)
+        return {"ok": True, **({"version": match.group(0)} if match else {})}
+
     def probe(self) -> Dict[str, Any]:
+        """Read-only static KnowLP health check for doctor (never queries or writes trajectory)."""
         if not self.config.memory.get("knowlp_enabled"):
             return {"ok": True, "enabled": False, "hit_count": 0}
-        graph = self.graph_dir()
-        if graph is not None and generation_pending(graph):
-            return {"ok": False, "enabled": True, "error": "KnowLP 索引上次更新未确认，请运行 content-notes-sync 重建"}
-        try:
-            hits, warned, partial = self._locator_hits("AgentOS health probe", 1)
-        except KnowLPLocatorError as exc:
-            return {"ok": False, "enabled": True, "error": str(exc)}
+        graph_check = self._probe_graph_files()
+        python_check = self._probe_knowlp_python()
+        rg_check = self._probe_rg()
+        checks = {
+            "graph": graph_check,
+            "knowlp_python": python_check,
+            "rg": rg_check,
+        }
+        if not graph_check["ok"] or not python_check["ok"]:
+            errors = [item["error"] for item in (graph_check, python_check) if not item["ok"] and item.get("error")]
+            return {
+                "ok": False,
+                "enabled": True,
+                "mode": "static",
+                "hit_count": 0,
+                "error": "；".join(errors),
+                "warning": None,
+                "checks": checks,
+            }
+        if not rg_check["ok"]:
+            return {
+                "ok": True,
+                "enabled": True,
+                "mode": "static",
+                "hit_count": 0,
+                "degraded": True,
+                "warning": "ripgrep (rg) 不可用，全文检索已降级（图谱检索仍可用）",
+                "checks": checks,
+            }
         return {
             "ok": True,
             "enabled": True,
-            "hit_count": len(hits),
-            **({"degraded": True} if partial else {}),
-            "warning": "KnowLP 检索桥报告了警告" if warned else None,
+            "mode": "static",
+            "hit_count": 0,
+            "warning": None,
+            "checks": checks,
         }
 
     def audit_lifecycle(self, candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
