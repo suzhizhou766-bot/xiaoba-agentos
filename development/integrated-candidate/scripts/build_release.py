@@ -43,7 +43,6 @@ def require_core_python(source_root: Path, running: Optional[str] = None) -> Non
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from xiaoba_agentos.standby_health import EXTERNAL_FAILURES, coverable_health
 
 from create_manifest import collect_entries, projected_files, projected_sources, review_source
 from agentos_version import software_version
@@ -511,16 +510,6 @@ def _validate_acceptance_payload(payload: dict[str, Any], source_root: Path) -> 
         for item in config.get("agents", [])
         if isinstance(item, dict) and item.get("enabled")
     }
-    primary_agents = {
-        str(item.get("name"))
-        for item in config.get("agents", [])
-        if isinstance(item, dict) and item.get("enabled") and item.get("standby") is not True
-    }
-    standby_agents = {
-        str(item.get("name"))
-        for item in config.get("agents", [])
-        if isinstance(item, dict) and item.get("enabled") and item.get("standby") is True
-    }
     minimum = int(config.get("worker", {}).get("minimum_successful_agents", 0))
     completed_agents = {
         str(item.get("agent_name"))
@@ -539,76 +528,18 @@ def _validate_acceptance_payload(payload: dict[str, Any], source_root: Path) -> 
     if len(completed_agents) < minimum:
         raise RuntimeError("acceptance evidence has insufficient independent successful Agents")
 
-    completed_standby = completed_agents.intersection(standby_agents)
-    completed_primary = completed_agents.intersection(primary_agents)
-
-    if len(completed_standby) > 1:
-        raise RuntimeError("acceptance evidence cannot contain multiple standby agents")
-    if completed_standby and len(completed_primary) == 0:
-        raise RuntimeError("acceptance evidence cannot consist of standby agents alone")
-
-    sub_data = None
-    if completed_standby and payload.get("from_acceptance_database") and not isinstance(payload.get("standby_event"), dict):
-        # The acceptance database always holds the substitution event when a
-        # standby ran (the orchestrator writes it before the standby is called);
-        # the judge/task fallbacks below exist only for payload-level callers and
-        # must not let the database path skip the replaced-side check (R4).
-        raise RuntimeError("acceptance task with standby agent has no standby.substituted event in the database")
-    if completed_standby:
-        if isinstance(payload.get("standby_event"), dict):
-            sub_data = payload["standby_event"]
-        elif isinstance(payload.get("events"), list):
-            for ev in payload["events"]:
-                if isinstance(ev, dict) and ev.get("event_type") == "standby.substituted":
-                    p = ev.get("payload_json")
-                    sub_data = p if isinstance(p, dict) else json.loads(str(p or "{}"))
-                    break
-        if not sub_data and isinstance(judge, dict) and judge.get("standby_substitution"):
-            sub_data = judge["standby_substitution"]
-        if not sub_data and isinstance(task, dict) and task.get("standby_substitution"):
-            sub_data = task["standby_substitution"]
-
-        if not isinstance(sub_data, dict):
-            raise RuntimeError("acceptance task with standby agent is missing standby substitution evidence")
-
-        replaced = str(sub_data.get("replaced") or "")
-        standby_name = str(sub_data.get("standby") or "")
-        reason = str(sub_data.get("reason") or "")
-        failure_class = str(sub_data.get("failure_class") or "")
-
-        if not replaced or replaced not in primary_agents:
-            raise RuntimeError(f"standby substitution replaced non-primary agent: {replaced}")
-        if standby_name not in completed_standby:
-            raise RuntimeError(f"standby substitution agent mismatch: {standby_name}")
-        if reason not in {"health_probe_failed", "external_failure"}:
-            raise RuntimeError(f"invalid standby substitution reason: {reason}")
-        if reason == "external_failure" and failure_class not in EXTERNAL_FAILURES:
-            raise RuntimeError(f"standby substitution must follow an external failure, not: {failure_class or 'unknown'}")
-        if reason == 'health_probe_failed':
-            health_source = sub_data.get('health_evidence')
-            if (not coverable_health(health_source)
-                    or str(health_source.get('failure_class') or '') != failure_class):
-                raise RuntimeError('standby substitution has unverified health source; task degradation is not a failed probe')
-        if replaced in completed_agents:
-            raise RuntimeError(f"replaced agent {replaced} cannot also be a successful agent")
-        # User 2026-10-21: the gate must confirm the replaced side really failed,
-        # from records other than the substitution event itself.
-        if payload.get("from_acceptance_database"):
-            recorded = payload.get("replaced_health")
-            if reason == "health_probe_failed":
-                if (not isinstance(recorded, dict) or recorded.get("status") not in ("degraded", "external_blocked")
-                        or str(recorded.get("failure_class") or "") != failure_class):
-                    raise RuntimeError(f"replaced agent {replaced} has no recorded failed health before the substitution")
-            if reason == "external_failure":
-                # The failed run must carry the same external class the
-                # substitution claims; any failed run is not enough (round 32).
-                failed_runs = [item for item in runs or [] if isinstance(item, dict)
-                               and item.get("agent_name") == replaced and item.get("status") != "completed"]
-                if not failed_runs:
-                    raise RuntimeError(f"replaced agent {replaced} has no failed run in this task")
-                if not any(str(item.get("failure_class") or "") == failure_class for item in failed_runs):
-                    raise RuntimeError(
-                        f"replaced agent {replaced} has no failed run of class {failure_class} in this task")
+    has_standby_evidence = (
+        isinstance(payload.get("standby_event"), dict)
+        or any(
+            isinstance(ev, dict) and ev.get("event_type") == "standby.substituted"
+            for ev in (payload.get("events") or [])
+        )
+        or (isinstance(judge, dict) and bool(judge.get("standby_substitution")))
+        or (isinstance(task, dict) and bool(task.get("standby_substitution")))
+        or bool(payload.get("standby_substituted"))
+    )
+    if has_standby_evidence:
+        raise RuntimeError("验收不再接受固定后台名字或备用补位")
 
     for item in runs or []:
         if not isinstance(item, dict) or item.get("status") != "completed":
@@ -674,9 +605,9 @@ def _validate_acceptance_payload(payload: dict[str, Any], source_root: Path) -> 
         "candidate_status": "audit_only" if audit_only else str(candidate.get("status")),
         "candidate_sha256": "" if audit_only else str(candidate.get("evidence_sha256") or ""),
         "source_manifest_sha256": source_manifest_sha256,
-        "standby_substituted": bool(completed_standby),
-        "replaced": str(sub_data.get("replaced")) if completed_standby else None,
-        "reason": str(sub_data.get("reason")) if completed_standby else None,
+        "standby_substituted": False,
+        "replaced": None,
+        "reason": None,
         "conclusions": conclusions,
         "pool_nodes": pool_nodes,
         "execution": execution,
@@ -735,20 +666,6 @@ def validate_acceptance_database(
             audit_row = connection.execute("SELECT payload_json FROM events WHERE task_id=? AND event_type='audit.settled' ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
             host_row = connection.execute("SELECT payload_json FROM events WHERE task_id=? AND event_type='host.receipt_accepted' ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
             sub_row = connection.execute("SELECT sequence,payload_json FROM events WHERE task_id=? AND event_type='standby.substituted' ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
-            # The replaced side's own health history, read independently of the
-            # substitution event: the last health record written before it.
-            replaced_health = None
-            if sub_row:
-                try:
-                    replaced_name = str(json.loads(str(sub_row["payload_json"])).get("replaced") or "")
-                except (TypeError, ValueError, AttributeError):
-                    replaced_name = ""
-                if replaced_name:
-                    replaced_health = connection.execute(
-                        "SELECT payload_json FROM events WHERE event_type='health.agent_probe' AND sequence<? "
-                        "AND json_extract(payload_json,'$.agent')=? ORDER BY sequence DESC LIMIT 1",
-                        (sub_row["sequence"], replaced_name),
-                    ).fetchone()
             # 节点资格看 Agent 池的测试记录，干过活的节点由任务记录排除。
             from xiaoba_agentos.task_participants import execution_context
             execution = {"author_ids": [], "executor_ids": [], "checked_idle_ids": []}
@@ -802,7 +719,6 @@ def validate_acceptance_database(
             continue
     payload = {
         "from_acceptance_database": True,
-        "replaced_health": None,
         "task": dict(task_row) if task_row else None,
         "runs": [dict(row) for row in run_rows],
         "memory_candidate": dict(candidate_row) if candidate_row else None,
@@ -824,11 +740,7 @@ def validate_acceptance_database(
         try:
             payload["standby_event"] = json.loads(str(sub_row["payload_json"]))
         except (TypeError, ValueError):
-            payload["standby_event"] = None
-        try:
-            payload["replaced_health"] = json.loads(str(replaced_health["payload_json"])) if replaced_health else None
-        except (TypeError, ValueError):
-            payload["replaced_health"] = None
+            payload["standby_event"] = {}
     result = _validate_acceptance_payload(payload, source_root)
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     result["database_record_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()

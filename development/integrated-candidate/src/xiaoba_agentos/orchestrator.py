@@ -31,13 +31,7 @@ from .recovery import classify_failure, sanitize_diagnostic_text
 from .circuit_breaker import CircuitBreaker
 from .task_context import render_context
 from .store import EventStore, LeaseLostError
-from .legacy_compat import (
-    EXTERNAL_FAILURES,
-    allow_legacy_standby_cover,
-    coverable_health,
-    health_evidence,
-    read_prior_standby_substitution,
-)
+from .legacy_compat import read_prior_standby_substitution
 from .workflow import agent_prompt, contribution_records, validate_plan, verified_snapshot
 
 
@@ -300,26 +294,6 @@ def _freeze_priority(failures: List[Dict[str, Any]]) -> Dict[str, Any]:
     environment = [item for item in failures if not _is_output_budget(item)]
     pool = environment or failures
     return next((item for item in pool if not item.get("external")), pool[0])
-
-
-# Only a fault outside this codebase may be covered by the standby. An exhausted
-# output budget carries `external_upstream` too, so it is ruled out separately by
-# `_is_output_budget` rather than by this set.
-_STANDBY_SUBSTITUTABLE_CLASSES = EXTERNAL_FAILURES
-
-
-def _substitution_payload(
-    replaced: str, standby_name: str, reason: str, failure_class: str, error: str
-) -> Dict[str, Any]:
-    """One `standby.substituted` payload; `model` is filled in once it is known."""
-    return {
-        "replaced": replaced,
-        "standby": standby_name,
-        "reason": reason,
-        "failure_class": failure_class,
-        "error": error,
-        "model": "",
-    }
 
 
 def _reusable_run(
@@ -678,147 +652,16 @@ class Orchestrator:
             ).fetchone())
 
     def _prior_substitution(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """The substitution this task already made, read back from the chain.
-
-        One substitution per task is the cap, and a frozen task resumes in a
-        fresh process where the round that decided it is gone, so the event
-        chain is the only record that survives. Reading it back is also what
-        keeps a retried or resumed round from announcing the same cover twice.
-        """
+        """Read-only lookup of any historical `standby.substituted` event on the chain."""
         with self.store.read_only() as conn:
             return read_prior_standby_substitution(conn, task_id)
-
-    def _standby_substitution(
-        self,
-        *,
-        standby: Any,
-        standby_usable: bool,
-        already_substituted: bool,
-        workflow: Dict[str, Any],
-        required_capabilities: List[str],
-        needs_web: bool,
-        primaries: List[Any],
-        results: List[AgentResult],
-        failures: List[Dict[str, Any]],
-        leaked: List[str],
-        budget_left: int,
-    ) -> Optional[Tuple[Any, Dict[str, Any]]]:
-        """The one primary the standby may cover this round, and its record.
-
-        None for every combination where covering is forbidden. A primary that
-        answered is never re-reviewed by somebody else, so only a side that
-        produced no conclusion is eligible, and only when its fault came from
-        outside: an internal fault, an exhausted output budget or a quarantined
-        reasoning leak all keep the existing flow. Two failed primaries are not
-        covered because one standby cannot pair with itself, and one
-        substitution per task is the cap -- a retried or resumed round inherits
-        it. A disabled or unhealthy standby has nothing to offer.
-
-        Collaboration tasks are excluded because their roster and per-agent
-        assignments are frozen by name and do not contain the standby. Tasks with
-        a capability requirement are excluded because the standby runs with every
-        tool switched off and cannot satisfy one.
-        """
-        if standby is None or not standby_usable or already_substituted:
-            return None
-        if workflow or required_capabilities or needs_web or leaked:
-            return None
-        primary_names = {agent.name for agent in primaries}
-        # The standby only ever completes a pair of two distinct primaries; with
-        # fewer than two enabled there is nobody for it to pair with.
-        if len(primary_names) < 2:
-            return None
-        # Config keeps names unique and the standby out of the primaries; this
-        # holds on its own so a standby can never stand in for, or pair with, a
-        # primary of its own name (round-40 review).
-        if str(standby.name) in primary_names:
-            return None
-        failed = [item for item in failures if str(item.get("agent")) in primary_names]
-        if len(failed) != 1:
-            return None
-        failure = failed[0]
-        if _is_output_budget(failure):
-            return None
-        if str(failure.get("failure_class")) not in _STANDBY_SUBSTITUTABLE_CLASSES:
-            return None
-        failed_name = str(failure.get("agent"))
-        answered = [
-            item
-            for item in results
-            if item.agent in primary_names and str(item.output or "").strip()
-        ]
-        # Callers put each agent in either results or failures, but this
-        # function does not rely on that. If the failed side also left text it
-        # counts as having answered, and an answered primary is never covered;
-        # the one surviving conclusion must come from the *other* primary.
-        if any(item.agent == failed_name for item in answered):
-            return None
-        if len(answered) != 1 or budget_left < 1:
-            return None
-        replaced = next(agent for agent in primaries if agent.name == str(failure.get("agent")))
-        return replaced, _substitution_payload(
-            replaced.name,
-            standby.name,
-            "external_failure",
-            str(failure.get("failure_class")),
-            str(failure.get("error") or ""),
-        )
-
-    def _record_substitution(
-        self,
-        task_id: str,
-        payload: Dict[str, Any],
-        *,
-        model: str,
-        delivered: Optional[bool] = None,
-    ) -> Dict[str, Any]:
-        """Write the substitution event and the user's notification, once.
-
-        Both land before the task settles, so a settled result can never exist
-        without its substitution record (B20). `delivered` stays None when the
-        substitute has not been called yet, which is the case for a substitution
-        decided from the health probe before dispatch; its `model` is then the
-        one that probe actually used. A substitute that returned nothing reports
-        no model, so the probed one is recorded and the gap stays visible in the
-        failure record beside it.
-        """
-        record = dict(payload, model=str(model or ""))
-        self.store.append_event(task_id, "standby.substituted", record)
-        if record.get("reason") == "external_failure" and record.get("replaced"):
-            self.store.record_agent_health(
-                str(record["replaced"]),
-                "external_blocked",
-                failure_class=str(record.get("failure_class") or "unknown"),
-                error=str(record.get("error") or "unknown"),
-            )
-        cause = (
-            f"主后台 {record['replaced']} 本次不可用"
-            f"（{record['reason']}，故障分类 {record['failure_class']}）"
-        )
-        if delivered is None:
-            outcome = "这一侧在分派前改由备用后台补位"
-        elif delivered:
-            outcome = "这一侧已由备用后台补上，两份结论一起进入裁判"
-        else:
-            outcome = (
-                "备用后台补位后也没有给出合格结论；只剩一份结论不够，"
-                "任务照现有规则处理，不静默"
-            )
-        message = (
-            f"{cause}，{outcome}"
-            f"（备用后台 {record['standby']}，模型 {record['model'] or '未知'}）"
-        )
-        self.store.create_notification(
-            "standby.substituted", {**record, "message": message}, task_id=task_id
-        )
-        return record
 
     def run_once(self, preflight_when_idle: bool = True) -> Dict[str, Any]:
         """Run one worker poll across 4 explicit lifecycle stages (W4-P2).
 
         1. ``_stage_preflight_and_claim``: idle refresh, release/chain gates, roster & lease.
         2. ``_stage_prepare_and_execute``: snapshot/capability gates, budget, parallel agent runs.
-        3. ``_stage_cover_and_validate``: standby cover (mock-only), leak quarantine, receipt gates.
+        3. ``_stage_cover_and_validate``: leak quarantine, retry/freeze, and receipt gates.
         4. ``_stage_judge_and_settle``: deterministic judge, constraint hold, atomic completion.
         """
         self.active_lease = None
@@ -829,14 +672,12 @@ class Orchestrator:
         assert claim is not None
         prior_substitution = self._prior_substitution(claim["task"]["id"])
         state: Dict[str, Any] = {
-            "substitution": None,
             "prior_substitution": prior_substitution,
         }
 
         def task_result(payload: Dict[str, Any]) -> Dict[str, Any]:
-            """Every result this round returns goes through here, so every one
-            names the task's cover (this attempt's, else an earlier one's)."""
-            return {**payload, "standby_substitution": state["substitution"] or state["prior_substitution"]}
+            """Attach read-only historical standby record (or None) to every round result."""
+            return {**payload, "standby_substitution": state["prior_substitution"]}
 
         try:
             early, exec_ctx = self._stage_prepare_and_execute(claim, state, task_result)
@@ -939,14 +780,6 @@ class Orchestrator:
                 idle_result["value_review_auto_dispatch"] = self.dispatch_pending_value_reviews()
             return (idle_result), None
         enabled = list(roster["agents"])
-        # Mock fixtures still exercise the old cover path. A real config never
-        # reaches it: local CLI agents are not a dispatch list.
-        if allow_legacy_standby_cover(roster["mode"]):
-            standby_agents = [agent for agent in self.config.agents if agent.enabled and agent.standby]
-            standby = standby_agents[0] if standby_agents else None
-        else:
-            standby = None
-        primaries = enabled
         required = int(worker.get("minimum_successful_agents", 2))
         if roster["mode"] == "mock" and len(enabled) < required:
             return ({
@@ -956,8 +789,7 @@ class Orchestrator:
         local_readiness = local_cli_readiness(self.config, enabled if roster["mode"] != "pool" else [])
         if not local_readiness["ok"]:
             return ({"status": "blocked_configuration", "error": "；".join(local_readiness["problems"]), "local_cli_routes": local_readiness}), None
-        probed = list(enabled) + ([standby] if standby is not None else [])
-        enabled_names = [agent.name for agent in probed]
+        enabled_names = [agent.name for agent in enabled]
         health_rows = {
             row["agent_name"]: row
             for row in self.store.agent_health(
@@ -971,19 +803,10 @@ class Orchestrator:
                 "status": health_rows.get(agent.name, {}).get("status", "unprobed"),
                 "failure_class": health_rows.get(agent.name, {}).get("failure_class"),
             }
-            for agent in probed if health_rows.get(agent.name, {}).get("status") != "healthy"
+            for agent in enabled if health_rows.get(agent.name, {}).get("status") != "healthy"
         ]
-        unhealthy_primaries = [
-            item for item in unhealthy if standby is None or item["agent"] != standby.name
-        ]
-        standby_usable = standby is not None and len(unhealthy) == len(unhealthy_primaries)
-        if roster["mode"] != "pool" and (health_rows or any(agent.type == "local_cli" for agent in probed)):
-            # One unhealthy primary that a healthy standby can cover still yields
-            # two independent conclusions; two never do, because a standby may not
-            # pair with itself and the queue stays blocked instead.
-            can_cover = (standby_usable and len(unhealthy_primaries) == 1
-                         and coverable_health(health_rows.get(unhealthy_primaries[0]['agent'])))
-            if len(unhealthy_primaries) > (1 if can_cover else 0):
+        if roster["mode"] != "pool" and (health_rows or any(agent.type == "local_cli" for agent in enabled)):
+            if unhealthy:
                 return ({
                     "status": "degraded_health",
                     "error": "后台 Agent 实际推理健康门禁未通过；任务队列未被消费",
@@ -998,11 +821,6 @@ class Orchestrator:
             "roster": roster,
             "worker": worker,
             "enabled": enabled,
-            "primaries": primaries,
-            "standby": standby,
-            "standby_usable": standby_usable,
-            "health_rows": health_rows,
-            "unhealthy_primaries": unhealthy_primaries,
             "skipped": skipped,
             "NO_INDEPENDENT": NO_INDEPENDENT,
         }
@@ -1018,12 +836,6 @@ class Orchestrator:
         roster = claim["roster"]
         worker = claim["worker"]
         enabled = list(claim["enabled"])
-        standby = claim["standby"]
-        standby_usable = claim["standby_usable"]
-        health_rows = claim["health_rows"]
-        unhealthy_primaries = claim["unhealthy_primaries"]
-        substitution = state["substitution"]
-        prior_substitution = state["prior_substitution"]
         pool_mode = roster.get("mode") == "pool"
         try:
             _snap = verified_snapshot(task) if pool_mode else json.loads(task.get("execution_snapshot_json") or "{}")
@@ -1093,71 +905,6 @@ class Orchestrator:
         resumed_after_freeze = int(task.get("resume_generation") or 0) > int(
             frozen_record.get("resume_generation") or 0
         )
-        if (
-            standby_usable
-            and len(unhealthy_primaries) == 1
-            and not workflow
-            and not _req_caps
-            and not _needs_web
-        ):
-            replaced_name = str(unhealthy_primaries[0]["agent"])
-            # A side that already answered this task holds a real conclusion, so
-            # it is never swapped for the standby: covering a failed probe is not
-            # a licence to have somebody else re-review an answer that exists.
-            if (
-                prior_substitution is not None
-                and str(prior_substitution.get("replaced") or "") != replaced_name
-            ):
-                # One substitution per task: the standby already covered the
-                # other primary here, and its record names that side. Covering
-                # this one too would reuse a record about the wrong agent, so
-                # the task freezes instead (STANDBY_POLICY: "已用过一次备用").
-                return (self._freeze_for_recovery(
-                    task,
-                    [
-                        AgentResult(agent.name, latest[agent.name]["output"],
-                                    int(latest[agent.name].get("latency_ms") or 0))
-                        for agent in enabled
-                        if _reusable_run(latest.get(agent.name), task, bool(agent.raw.get("pool_node")),
-                                         host_review=host_review)
-                    ],
-                    [{
-                        "agent": replaced_name,
-                        "error": "本任务已用过一次备用（替换 "
-                        + str(prior_substitution.get("replaced") or "")
-                        + "），这次不健康的是 " + replaced_name + "，不再补位",
-                        "failure_class": str(unhealthy_primaries[0].get("failure_class") or "unprobed"),
-                        "external": unhealthy_primaries[0].get("status") == "external_blocked",
-                        # The probe already recorded this side's health; the
-                        # freeze must not overwrite its error with this note.
-                        "health_already_recorded": True,
-                    }],
-                    prior_substitution,
-                )), None
-            if not _reusable_run(latest.get(replaced_name), task, host_review=host_review):
-                position = next(
-                    index for index, agent in enumerate(enabled) if agent.name == replaced_name
-                )
-                enabled = enabled[:position] + [standby] + enabled[position + 1:]
-                # The swap still happens on a later round -- an unhealthy primary
-                # must not be dispatched -- but the cover was already announced
-                # once for this task, so the earlier record is carried instead of
-                # a duplicate event and notification.
-                substitution = state['substitution'] = prior_substitution if prior_substitution is not None else (
-                    self._record_substitution(
-                        task["id"],
-                        {**_substitution_payload(
-                            replaced_name,
-                            standby.name,
-                            "health_probe_failed",
-                            str(unhealthy_primaries[0].get("failure_class") or "unprobed"),
-                            sanitize_diagnostic_text(
-                                health_rows.get(replaced_name, {}).get("error") or "健康探针未通过"
-                            ),
-                        ), 'health_evidence': health_evidence(health_rows.get(replaced_name))},
-                        model=str(health_rows.get(standby.name, {}).get("model") or ""),
-                    )
-                )
         results: List[AgentResult] = []
         errors: List[str] = []
         failures: List[Dict[str, Any]] = []
@@ -1204,7 +951,7 @@ class Orchestrator:
         if len(results) + len(candidates) < minimum:
             error = "; ".join(errors) or "可用 Agent 数不足，无法达到成功门槛"
             if results and failures:
-                return (self._freeze_for_recovery(task, results, failures, substitution or prior_substitution)), None
+                return (self._freeze_for_recovery(task, results, failures, state["prior_substitution"])), None
             self._fail_task(task, error)
             return (task_result({"status": "failed", "task_id": task["id"], "errors": errors or [error]})), None
 
@@ -1325,7 +1072,6 @@ class Orchestrator:
         if not self.store.owns_lease(task["id"], task["attempts"]):
             return (task_result({"status": "lease_lost", "task_id": task["id"],
                     "error": "Execution ownership lost; no substitution or settlement performed"})), None
-        state["substitution"] = substitution
         return None, {
             "_snap": _snap,
             "workflow": workflow,
@@ -1354,88 +1100,21 @@ class Orchestrator:
         state: Dict[str, Any],
         task_result: Any,
     ) -> Optional[Dict[str, Any]]:
-        """Stage 3/4: Mid-round cover, reasoning-leak quarantine, retry/freeze, and receipt gates."""
+        """Stage 3/4: Reasoning-leak quarantine, retry/freeze, and receipt gates."""
         task = claim["task"]
         roster = claim["roster"]
         worker = claim["worker"]
-        primaries = claim["primaries"]
-        standby = claim["standby"]
-        standby_usable = claim["standby_usable"]
-        health_rows = claim["health_rows"]
         skipped = claim["skipped"]
         _snap = exec_ctx["_snap"]
         workflow = exec_ctx["workflow"]
         host_review = exec_ctx["host_review"]
-        _req_caps = exec_ctx["_req_caps"]
-        _needs_web = exec_ctx["_needs_web"]
         enabled = exec_ctx["enabled"]
         results = exec_ctx["results"]
         errors = exec_ctx["errors"]
         failures = exec_ctx["failures"]
         minimum = exec_ctx["minimum"]
         invocation_budget = exec_ctx["invocation_budget"]
-        task_context = exec_ctx["task_context"]
-        snapshot_context = exec_ctx["snapshot_context"]
-        snapshot_skill_context = exec_ctx["snapshot_skill_context"]
-        snapshot_agent_contexts = exec_ctx["snapshot_agent_contexts"]
-        fallback_context = exec_ctx["fallback_context"]
-        substitution = state["substitution"]
         prior_substitution = state["prior_substitution"]
-        leaked = [item.agent for item in results if detect_reasoning_leak(item.output)]
-        if len(results) < minimum:
-            decision = self._standby_substitution(
-                standby=standby,
-                standby_usable=standby_usable,
-                already_substituted=substitution is not None or prior_substitution is not None,
-                workflow=workflow,
-                required_capabilities=_req_caps,
-                needs_web=_needs_web,
-                primaries=primaries,
-                results=results,
-                failures=failures,
-                leaked=leaked,
-                budget_left=invocation_budget - self.store.agent_invocation_count(task["id"]),
-            )
-            if decision is not None:
-                memory_context = snapshot_agent_contexts.get(standby.name, snapshot_context)
-                context = "\n\n".join(
-                    value for value in (task_context, snapshot_skill_context, memory_context) if value
-                ) or fallback_context
-                effective = replace(standby, raw={**standby.raw, "task_required_capabilities": list(set(_req_caps + (["native_web_search"] if _needs_web else [])))})
-                standby_result: Optional[AgentResult] = None
-                is_work = bool(workflow and workflow.get("phase") == "work")
-                try:
-                    standby_result = self._run_agent(
-                        task["id"],
-                        effective,
-                        agent_prompt(task["prompt"], workflow, standby.name),
-                        context,
-                        task["attempts"],
-                        is_work,
-                    )
-                except Exception as exc:
-                    safe_error = sanitize_diagnostic_text(exc)
-                    errors.append(f"{standby.name}: {safe_error}")
-                    failures.append(
-                        _failure_record(standby.name, safe_error, exc, classify_failure(exc))
-                    )
-                else:
-                    results.append(standby_result)
-                if not self.store.owns_lease(task["id"], task["attempts"]):
-                    return task_result({"status": "lease_lost", "task_id": task["id"],
-                            "error": "Execution ownership lost; no substitution or settlement performed"})
-                substitution = state['substitution'] = self._record_substitution(
-                    task["id"],
-                    decision[1],
-                    model=str(
-                        (standby_result.model if standby_result is not None else "")
-                        or health_rows.get(standby.name, {}).get("model")
-                        or ""
-                    ),
-                    delivered=bool(
-                        standby_result is not None and str(standby_result.output or "").strip()
-                    ),
-                )
 
         # Final scan, part 1: drop candidates whose answer still carries model
         # reasoning.  They are quarantined rather than retried because DSH picks
@@ -1468,7 +1147,7 @@ class Orchestrator:
                     "task_id": task["id"],
                     "errors": [reason],
                     "output_hygiene": quarantined,
-                    "standby_substitution": substitution or prior_substitution,
+                    "standby_substitution": prior_substitution,
                 })
             self.store.append_event_for_attempt(
                 task["id"], int(task["attempts"]), "output_hygiene.quarantined", {"candidates": quarantined}
@@ -1478,7 +1157,7 @@ class Orchestrator:
             if results and any(
                 item.get("failure_class") == "internal_headroom" for item in failures
             ):
-                return self._freeze_for_recovery(task, results, failures, substitution or prior_substitution)
+                return self._freeze_for_recovery(task, results, failures, prior_substitution)
             refreshed = self.store.latest_agent_runs(task["id"])
             stale_seats = {item["agent"] for item in failures if item.get("failure_class") == WORKER_SEAT_STALE}
             retryable = sum(
@@ -1490,23 +1169,23 @@ class Orchestrator:
             budget_left = invocation_budget - self.store.agent_invocation_count(task["id"])
             if len(results) + retryable < minimum or budget_left < minimum - len(results):
                 if results and failures:
-                    return self._freeze_for_recovery(task, results, failures, substitution or prior_substitution)
+                    return self._freeze_for_recovery(task, results, failures, prior_substitution)
                 error = "; ".join(errors) or "无法达到 Agent 成功门槛"
                 self._fail_task(task, error)
                 return task_result({
                     "status": "failed",
                     "task_id": task["id"],
                     "errors": errors or [error],
-                    "standby_substitution": substitution or prior_substitution,
+                    "standby_substitution": prior_substitution,
                 })
             base = int(worker["retry_base_seconds"])
             cap = int(worker["retry_max_seconds"])
             delay = min(cap, int(base * math.pow(2, max(0, task["attempts"] - 1))))
             if task["attempts"] >= task["max_attempts"] and results and failures:
-                return self._freeze_for_recovery(task, results, failures, substitution or prior_substitution)
+                return self._freeze_for_recovery(task, results, failures, prior_substitution)
             status = self.store.retry_or_fail(task, "; ".join(errors) or "Agent 全部失败", delay)
             return task_result({"status": status, "task_id": task["id"], "retry_in": delay if status == "retry" else None, "errors": errors,
-                    "standby_substitution": substitution or prior_substitution})
+                    "standby_substitution": prior_substitution})
 
         if workflow:
             try:
@@ -1591,7 +1270,7 @@ class Orchestrator:
                 "status": "failed",
                 "task_id": task["id"],
                 "errors": [receipt_gate_error],
-                "standby_substitution": substitution or prior_substitution,
+                "standby_substitution": prior_substitution,
             })
 
         if roster.get("host"):
@@ -1599,7 +1278,6 @@ class Orchestrator:
                                           expected_attempt=task["attempts"])
             return task_result({"status": "awaiting_host", "task_id": task["id"], "host": True,
                                 "label": roster.get("label"), "skipped": skipped})
-        state["substitution"] = substitution
         exec_ctx["results"] = results
         return None
 
@@ -1616,7 +1294,6 @@ class Orchestrator:
         NO_INDEPENDENT = claim["NO_INDEPENDENT"]
         results = exec_ctx["results"]
         memory_source_task_ids = exec_ctx["memory_source_task_ids"]
-        substitution = state["substitution"]
         prior_substitution = state["prior_substitution"]
         winner, scores = DeterministicJudge.choose(task["prompt"], results)
         breakdown = DeterministicJudge.explain(task["prompt"], results)
@@ -1703,7 +1380,7 @@ class Orchestrator:
                         for agent, entry in sorted(breakdown.items())
                     },
                     "constraint_detection_status": detection.status,
-                    "standby_substitution": substitution or prior_substitution,
+                    "standby_substitution": prior_substitution,
                     "seat_verdicts": seat_verdicts,
                     "verdict_conflict": verdict_conflict,
                 },
@@ -1747,7 +1424,7 @@ class Orchestrator:
                 "winner": winner.agent,
                 "scores": scores,
                 "reason": "constraint_detection_miss",
-                "standby_substitution": substitution or prior_substitution,
+                "standby_substitution": prior_substitution,
             })
         runs = self.store.task_runs(task["id"])
         evidence_sha256 = None
@@ -1831,7 +1508,7 @@ class Orchestrator:
             "result": settled['result'],
             "host": bool(roster.get("host")),
             "label": roster.get("label") or (NO_INDEPENDENT if roster.get("host") else None),
-            "standby_substitution": substitution or prior_substitution,
+            "standby_substitution": prior_substitution,
             "delivery_review": {
                 "status": review_status,
                 "candidate_sha256": evidence_sha256 if evidence_sha256 is not None else (

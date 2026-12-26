@@ -19,8 +19,9 @@ from xiaoba_agentos.orchestrator import (
     PROGRESS_EVENT_MAX_SILENCE_SECONDS,
     PROGRESS_EVENT_MIN_INTERVAL_SECONDS,
 )
+from xiaoba_agentos.config import AppConfig
 from xiaoba_agentos.receipts import ExecutionReceiptStore
-import test_standby_substitution as fixtures
+from xiaoba_agentos.store import EventStore
 
 
 PROGRESS_FIELDS = {
@@ -95,10 +96,31 @@ class ProgressEventRateTest(unittest.TestCase):
     def _begin(self, lease_seconds):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        helper = fixtures.StandbySubstitutionTest()
-        config = helper._config(Path(directory.name), fixtures.PRIMARIES)
-        config.raw["worker"]["lease_seconds"] = lease_seconds
-        store = helper._store(config)
+        root = Path(directory.name)
+        raw = {
+            "schema_version": 1,
+            "runtime_dir": str(root / "runtime"),
+            "project_dir": str(root),
+            "worker": {
+                "poll_seconds": 1, "lease_seconds": lease_seconds, "max_attempts": 3,
+                "retry_base_seconds": 0, "retry_max_seconds": 0, "parallelism": 2,
+                "minimum_successful_agents": 2, "max_agent_invocations_per_task": 6,
+            },
+            "memory": {
+                "knowlp_enabled": False, "obsidian_vault": str(root),
+                "obsidian_subdir": "AgentOS", "publish_enabled": False,
+            },
+            "integrations": {},
+            "agents": [
+                {"name": "a", "type": "mock", "enabled": True, "role": "主后台 A", "timeout_seconds": 1},
+                {"name": "b", "type": "mock", "enabled": True, "role": "主后台 B", "timeout_seconds": 1},
+            ],
+        }
+        cfg_path = root / "config.json"
+        cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+        config = AppConfig.load(cfg_path)
+        store = EventStore(config.database_path)
+        store.initialize()
         task_id = store.submit("降频验收", 3)
         # 先取时基再领租约，剩下的租期只会略多于整数倍，边界步长不受调度抖动影响。
         start = time.time()

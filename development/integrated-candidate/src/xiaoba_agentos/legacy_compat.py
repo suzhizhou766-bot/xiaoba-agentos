@@ -15,12 +15,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from .standby_health import (
-    EXTERNAL_FAILURES,
-    HEALTH_MARKER,
-    coverable_health,
-    health_evidence,
-)
+HEALTH_MARKER = "XIAOBA_AGENT_HEALTH_OK"
+EXTERNAL_FAILURES = frozenset({"external_upstream", "external_auth"})
 
 # Historical named reviewer slots (read-only compatibility; live dispatch uses Agent Pool).
 LEGACY_AGENT_NAMES = frozenset({"agy_review", "dsh_review", "qoder_review"})
@@ -167,8 +163,6 @@ __all__ = [
     "WORKBUDDY_RETIRED_CODE",
     "WORKBUDDY_RETIRED_MESSAGE",
     "allow_legacy_standby_cover",
-    "coverable_health",
-    "health_evidence",
     "parse_judge_payload",
     "read_latest_judge_event",
     "read_prior_standby_substitution",

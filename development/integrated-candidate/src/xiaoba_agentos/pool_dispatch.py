@@ -560,7 +560,10 @@ def _mock_agents(config: Any) -> List[Any]:
     enabled = [agent for agent in getattr(config, "agents", []) or [] if getattr(agent, "enabled", False)]
     if not enabled or not all(getattr(agent, "type", "") == "mock" for agent in enabled):
         return []
-    return [agent for agent in enabled if not getattr(agent, "standby", False)]
+    return [
+        agent for agent in enabled
+        if not getattr(agent, "standby", False) and getattr(agent, "raw", {}).get("standby") is not True
+    ]
 
 
 def bound_workspace_root(store: Any) -> Optional[Path]:
@@ -646,7 +649,6 @@ def _agent_from_node(config: Any, node: Dict[str, Any], store: Any = None) -> Ag
         timeout_seconds=int(node.get("no_progress_seconds") or DEFAULT_NO_PROGRESS_SECONDS),
         app_config=config,
         raw=raw,
-        standby=False,
     )
 
 

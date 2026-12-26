@@ -55,7 +55,6 @@ class AgentConfig:
     timeout_seconds: int  # Explicit health-probe deadline; real CLI tasks wait to completion.
     app_config: "AppConfig"
     raw: Dict[str, Any]
-    standby: bool = False
 
     @property
     def driver(self) -> str:
@@ -148,7 +147,6 @@ class AppConfig:
         config._validate_recovery_policy()
         config._validate_cli_agents()
         config._validate_cli_routes()
-        config._validate_standby_policy()
         config._validate_skill_policy()
         config._validate_knowledge_policy()
         config._validate_memory_policy()
@@ -286,41 +284,6 @@ class AppConfig:
                     raise ConfigError("Qoder 必须绑定本用户的标准版 qodercli 设置文件（~/.qoder/settings.json）；不得使用 Qoder CN")
                 continue
             raise ConfigError(f"cli_routes.{name}.driver 必须是 agy、dsh 或 qoder")
-
-    def _validate_standby_policy(self) -> None:
-        """Validate the single standby backend without touching legacy configs.
-
-        A standby never counts as one of the two required primary backends:
-        `minimum_successful_agents` is compared against enabled primary agents
-        only.  A config with no `standby` key on any agent loads exactly as
-        before; where the key is present it must be the boolean true or false.
-        """
-        agents = self.raw.get("agents", [])
-        routes = self.cli_routes if isinstance(self.cli_routes, dict) else {}
-        # `standby` must be a real boolean. A truthy 1/"yes" used to be read as a
-        # standby by AgentConfig (bool()) while this check only counted `is True`,
-        # so it slipped past every rule below (found in the v1.6.5 pre-review).
-        for item in agents:
-            if "standby" in item and not isinstance(item["standby"], bool):
-                raise ConfigError(f"{item.get('name', '<unnamed>')} 的 standby 必须是布尔值 true 或 false")
-        standby = [item for item in agents if item.get("standby") is True]
-        if len(standby) > 1:
-            raise ConfigError("备用后台最多只能有一个")
-        for item in standby:
-            name = item.get("name", "<unnamed>")
-            if item.get("type") != "local_cli" or str(item.get("driver", "")) != "qoder":
-                raise ConfigError(f"{name} 只能作为 qoder 备用后台，备用不支持其他驱动")
-            route = routes.get(str(item.get("cli_route", "")))
-            # Defensive: _validate_cli_routes already refuses an unregistered
-            # route or a driver mismatch before this runs, so this line is not
-            # normally reached; it stays so the rule holds on its own.
-            if not isinstance(route, dict) or str(route.get("driver", "")) != "qoder":
-                raise ConfigError(f"{name} 的 cli_route 必须指向 driver 为 qoder 的线路")
-        # Too few enabled primaries is deliberately NOT a load error: a user
-        # who disables a primary during an outage must still be able to run
-        # every command.  The runtime gates (health.execution_blockers and the
-        # session probe) refuse work when primaries plus a usable standby
-        # cannot make two distinct reviewers.
 
     def _validate_skill_policy(self) -> None:
         skills = self.raw.get("skills")
@@ -460,7 +423,6 @@ class AppConfig:
                     timeout_seconds=int(item.get("timeout_seconds", 600)),
                     app_config=self,
                     raw=item,
-                    standby=bool(item.get("standby", False)),
                 )
             )
         return result
@@ -468,9 +430,9 @@ class AppConfig:
     @property
     def primary_agents(self) -> List[AgentConfig]:
         """Enabled backends that count toward the two required reviews."""
-        return [agent for agent in self.agents if agent.enabled and not agent.standby]
+        return [agent for agent in self.agents if agent.enabled and agent.raw.get("standby") is not True]
 
     @property
     def standby_agents(self) -> List[AgentConfig]:
-        """Enabled standby backends; they substitute, never count as a second source."""
-        return [agent for agent in self.agents if agent.enabled and agent.standby]
+        """Legacy standby cover is retired; always returns empty."""
+        return []
