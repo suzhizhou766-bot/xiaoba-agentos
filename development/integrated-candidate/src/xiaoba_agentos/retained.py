@@ -92,7 +92,6 @@ LOCK_FILENAME = "retained-resolutions.lock"
 # checks the object it finds against the name itself: an object counts only when it really
 # carries the inode the name claims.
 CAPTURED_KEPT_PREFIX = ".captured-object."
-RETAINED_SUFFIXES = ("rollback", "restore")
 MAX_SCAN_ENTRIES = 4096
 MAX_REPORT_TEMP_ATTEMPTS = 64
 MAX_TRASH_NAME_ATTEMPTS = 999
