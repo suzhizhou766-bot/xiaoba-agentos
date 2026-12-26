@@ -1494,7 +1494,7 @@ class MemoryStoreMixin:
                 return False
             from .value_queue import assessment_tx
             assessment_tx(conn, task_id, {
-                "version": 3,
+                "version": 4,
                 "candidate_sha256": evidence_sha256,
                 **assessment,
             })

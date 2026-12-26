@@ -118,6 +118,35 @@ def value_evidence(task):
     return refs
 
 
+REVIEW_VERDICTS = ('PASS', 'FAIL', 'NEEDS_INFO')
+
+
+def receipt_verdict(text):
+    """Return a receipt's unique verdict (PASS / FAIL / NEEDS_INFO) or None.
+
+    Same rules as value_receipt_problem: a JSON receipt uses its ``verdict``
+    field; a text receipt needs exactly one distinct REVIEW_VERDICT_FIELD value.
+    """
+    if isinstance(text, dict):
+        verdict = text.get('verdict')
+    elif isinstance(text, str):
+        try:
+            data = loads_value_json(text)
+        except ConflictingValueReceipt:
+            return None
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            verdict = data.get('verdict')
+        else:
+            from .pool_dispatch import REVIEW_VERDICT_FIELD
+            verdicts = set(REVIEW_VERDICT_FIELD.findall(text))
+            verdict = next(iter(verdicts)) if len(verdicts) == 1 else None
+    else:
+        return None
+    return verdict if isinstance(verdict, str) and verdict in REVIEW_VERDICTS else None
+
+
 def value_receipt_problem(task, receipt):
     """Validate the same value fields for pool text and structured host receipts."""
     if not requires_value_receipt(task):
@@ -132,11 +161,10 @@ def value_receipt_problem(task, receipt):
             data = None
         if not isinstance(data, dict):
             data = {'evidence_refs': []}
-            from .pool_dispatch import REVIEW_VERDICT_FIELD
-            verdicts = set(REVIEW_VERDICT_FIELD.findall(receipt))
-            if len(verdicts) != 1:
+            verdict = receipt_verdict(receipt)
+            if verdict is None:
                 return '缺少唯一审查结论（PASS / FAIL / NEEDS_INFO）'
-            data['verdict'] = next(iter(verdicts))
+            data['verdict'] = verdict
             names = {'适用条件': 'applicability', '适用条件与限制': 'applicability',
                      'applicability': 'applicability', '审查类型': 'review_type',
                      'review_type': 'review_type', '证据引用': 'evidence_refs',
@@ -169,7 +197,7 @@ def value_receipt_problem(task, receipt):
         duplicate_fields(data)
     except ValueError:
         return '重复经验标识格式无效或字段冲突'
-    if data.get('verdict') not in {'PASS', 'FAIL', 'NEEDS_INFO'}:
+    if receipt_verdict(data) is None:
         return '缺少唯一审查结论（PASS / FAIL / NEEDS_INFO）'
     score = data.get('score')
     if type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 10:
@@ -234,9 +262,15 @@ def duplicate_fields(data):
 
 
 def decide(reviews, duplicate_of=None):
+    """Apply the value rule. A verdict conflict counts as disagreement, like spread >= 4.
+
+    Verdicts count only when every review carries a valid one; if any review
+    lacks a valid verdict, ``verdicts`` is empty and ``verdict_conflict`` is False.
+    """
     if not reviews:
         raise ValueError('新经验缺少独立价值评分')
     scores = {}
+    verdicts = {}
     duplicate_of = duplicate_reference(duplicate_of)
     duplicates = [duplicate_of] if duplicate_of else []
     for review in reviews:
@@ -247,16 +281,27 @@ def decide(reviews, duplicate_of=None):
         if reviewer in scores:
             raise ValueError('同一审查员不能重复提供价值评分')
         scores[reviewer] = score
+        verdict = review.get('verdict')
+        if verdicts is not None and isinstance(verdict, str) and verdict in REVIEW_VERDICTS:
+            verdicts[reviewer] = verdict
+        else:
+            verdicts = None
         ref = duplicate_fields(review)
         if ref is not None:
             duplicates.append(ref)
+    verdicts = verdicts or {}
+    verdict_conflict = len(set(verdicts.values())) > 1
     average = sum(scores.values()) / len(scores)
     spread = max(scores.values()) - min(scores.values())
-    reason = 'duplicate' if duplicates else 'disagreement' if spread >= 4 else 'average' if average >= 6 else 'below_threshold'
+    reason = ('duplicate' if duplicates else
+              'disagreement' if spread >= 4 or verdict_conflict else
+              'average' if average >= 6 else
+              'below_threshold')
     return {'scores': scores, 'samples': len(scores), 'average': average, 'spread': spread,
             'duplicate_of': sorted(set(duplicates)), 'reason': reason,
             'decision': 'discard' if reason == 'below_threshold' else 'initial_review',
-            'human_approval': False}
+            'human_approval': False, 'verdicts': verdicts,
+            'verdict_conflict': verdict_conflict}
 
 
 def from_body(reviewer_id, body):
@@ -268,7 +313,8 @@ def from_body(reviewer_id, body):
     except (TypeError, ValueError):
         data = None
     if isinstance(data, dict):
-        return {'reviewer_id': reviewer_id, 'score': data.get('score'), 'duplicate_of': duplicate_fields(data)}
+        return {'reviewer_id': reviewer_id, 'score': data.get('score'), 'duplicate_of': duplicate_fields(data),
+                'verdict': receipt_verdict(data)}
     # 按行读取：空字段不能跨换行吞掉证据引用或正文。页眉和正文同名字段
     # 都保留取证；按值归一后相同算一处，有分歧时不挑其中一处覆盖。
     scores, duplicates = [], []
@@ -293,7 +339,8 @@ def from_body(reviewer_id, body):
     if duplicates and any(value != duplicates[0] for value in duplicates[1:]):
         raise ConflictingValueReceipt('新经验回执重复经验字段自相矛盾')
     return {'reviewer_id': reviewer_id, 'score': score,
-            'duplicate_of': duplicates[0] if duplicates else None}
+            'duplicate_of': duplicates[0] if duplicates else None,
+            'verdict': receipt_verdict(body)}
 
 
 def native_value(db, task_id, host_receipt=None, *, reason_out=None):
@@ -430,7 +477,8 @@ def native_value(db, task_id, host_receipt=None, *, reason_out=None):
             return unscored('invalid_score_receipt')
         if not reviews and not user_chose_host:
             return unscored('host_fallback_not_selected')
-        reviews.append({'reviewer_id': host_id, 'score': score, 'duplicate_of': duplicate})
+        reviews.append({'reviewer_id': host_id, 'score': score, 'duplicate_of': duplicate,
+                        'verdict': verdict})
         host_used = True
 
     if len(reviews) < 2 and not (host_used and user_chose_host and not pool_reviews):

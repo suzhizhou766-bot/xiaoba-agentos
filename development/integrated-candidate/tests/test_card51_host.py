@@ -97,5 +97,5 @@ class Card51HostTests(unittest.TestCase):
                 "SELECT payload_json FROM events WHERE task_id=? AND event_type='memory.value_assessed'",
                 (task,),
             ).fetchone()[0])
-        self.assertEqual(3, assessment['version'])
+        self.assertEqual(4, assessment['version'])
         self.assertEqual('pool_plus_host', assessment['review_mode'])

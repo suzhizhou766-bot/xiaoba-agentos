@@ -1628,24 +1628,48 @@ class Orchestrator:
             for agent, entry in sorted(breakdown.items())
             for text in entry["violations"]
         ]
-        final = (
-            f"{adjudicated_label(len(results))}\n\n"
-            f"{winner.output}\n\n---\nAgentOS 裁判记录（确定性回退）\n{evidence}"
-            f"\n- 判定依据：{basis}（{_DECISION_BASIS_LABEL[basis]}）"
-            + ("\n- 违反题面输出约束：\n" + "\n".join(breaches) if breaches else "")
-        )
         from .skill_review_gate import evaluate_skill_receipt, is_managed_skill_review
-        if is_managed_skill_review(task):
+        from .value_scoring import receipt_verdict
+        managed_skill_review = is_managed_skill_review(task)
+        if managed_skill_review:
             seat_verdicts = {
                 r.agent: evaluate_skill_receipt(r.output, receipt_meta=getattr(r, "receipt_meta", None))["verdict"]
                 for r in sorted(results, key=lambda item: item.agent)
             }
+            verdict_conflict = len(set(seat_verdicts.values())) > 1
+        else:
+            pool_agents = {agent.name for agent in exec_ctx["enabled"] if agent.raw.get("pool_node")}
+            parsed_verdicts = {
+                r.agent: receipt_verdict(r.output)
+                for r in sorted(results, key=lambda item: item.agent)
+                if r.agent in pool_agents
+            }
+            seat_verdicts = (
+                parsed_verdicts
+                if parsed_verdicts and all(v is not None for v in parsed_verdicts.values())
+                else {}
+            )
+            verdict_conflict = len(set(seat_verdicts.values())) > 1
+        basis_note = "；胜出只决定采用哪份正文，不代表审查结论" if (not managed_skill_review and verdict_conflict) else ""
+        final = (
+            f"{adjudicated_label(len(results))}\n\n"
+            f"{winner.output}\n\n---\nAgentOS 裁判记录（确定性回退）\n{evidence}"
+            f"\n- 判定依据：{basis}（{_DECISION_BASIS_LABEL[basis]}）{basis_note}"
+            + ("\n- 违反题面输出约束：\n" + "\n".join(breaches) if breaches else "")
+        )
+        if managed_skill_review:
             if "FAIL" in seat_verdicts.values():
                 summary_line = "、".join(f"{agent}={verdict}" for agent, verdict in seat_verdicts.items())
                 final = (
                     f"【本轮双审存在有效否决（FAIL），禁止放行发布】各席结论：{summary_line}\n\n"
                     + final
                 )
+        elif verdict_conflict:
+            summary_line = "、".join(f"{agent}={verdict}" for agent, verdict in sorted(seat_verdicts.items()))
+            final = (
+                f"【审查结论分歧，需要用户裁决】各席结论：{summary_line}\n\n"
+                + final
+            )
         if roster.get("label"):
             final = roster["label"] + "\n\n" + final
         judge_events: List[Tuple[str, Dict[str, Any]]] = [
@@ -1680,6 +1704,8 @@ class Orchestrator:
                     },
                     "constraint_detection_status": detection.status,
                     "standby_substitution": substitution or prior_substitution,
+                    "seat_verdicts": seat_verdicts,
+                    "verdict_conflict": verdict_conflict,
                 },
             ),
         ]

@@ -24,6 +24,8 @@ _ASSESSMENT_FIELDS_V1 = {
 }
 _ASSESSMENT_FIELDS_V2 = _ASSESSMENT_FIELDS_V1 | {"review_request_id"}
 _ASSESSMENT_FIELDS_V3 = _ASSESSMENT_FIELDS_V1 | {"review_mode"}
+_ASSESSMENT_FIELDS_V4 = _ASSESSMENT_FIELDS_V3 | {"verdicts", "verdict_conflict"}
+_REVIEW_VERDICTS = ("PASS", "FAIL", "NEEDS_INFO")
 
 
 def _task_id(value: Any) -> str:
@@ -73,6 +75,8 @@ def _defer_payload(payload: Any) -> Dict[str, Any]:
 
 
 def _assessment_payload(payload: Any) -> Dict[str, Any]:
+    if isinstance(payload, dict) and type(payload.get("version")) is int and payload["version"] == 4:
+        return _assessment_payload_v4(payload)
     if not isinstance(payload, dict) or type(payload.get("version")) is not int:
         raise ValueError("memory.value_assessed v1 字段不匹配")
     version = payload["version"]
@@ -152,6 +156,67 @@ def _assessment_payload(payload: Any) -> Dict[str, Any]:
     return normalized
 
 
+def _legacy_rule(payload: Dict[str, Any]) -> Optional[tuple]:
+    """v1–v3 的 6/4 规则结果；材料不完整时返回 None，交给 v3 校验拒绝。"""
+    try:
+        values = list(payload["scores"].values())
+        average = sum(values) / len(values)
+        spread = max(values) - min(values)
+        reason = (
+            "duplicate" if payload["duplicate_of"] else
+            "disagreement" if spread >= 4 else
+            "average" if average >= 6 else
+            "below_threshold"
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    return reason, "discard" if reason == "below_threshold" else "initial_review"
+
+
+def _assessment_payload_v4(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """v4 = v3 + 各席结论。共用字段仍由 v3 校验；只有 reason 按新优先级：
+    duplicate > disagreement（spread >= 4 或 verdict_conflict）> average > below_threshold。
+    """
+    if set(payload) != _ASSESSMENT_FIELDS_V4:
+        raise ValueError("memory.value_assessed v4 字段不匹配")
+    legacy = {key: value for key, value in payload.items() if key not in {"verdicts", "verdict_conflict"}}
+    legacy["version"] = 3
+    rule = _legacy_rule(payload)
+    if rule is not None:
+        legacy["reason"], legacy["decision"] = rule
+    if type(payload["reason"]) is not str:
+        raise ValueError("价值评分 reason 无效")
+    normalized = _assessment_payload(legacy)
+    verdicts = payload["verdicts"]
+    if not isinstance(verdicts, dict):
+        raise ValueError("价值评分 verdicts 必须是对象")
+    if verdicts and set(verdicts) != set(normalized["scores"]):
+        raise ValueError("价值评分 verdicts 与评分明细的审查员不一致")
+    if any(not isinstance(value, str) or value not in _REVIEW_VERDICTS for value in verdicts.values()):
+        raise ValueError("价值评分 verdicts 只能是 PASS / FAIL / NEEDS_INFO")
+    verdict_conflict = payload["verdict_conflict"]
+    if type(verdict_conflict) is not bool or verdict_conflict != (len(set(verdicts.values())) > 1):
+        raise ValueError("价值评分 verdict_conflict 与各席结论不一致")
+    values = list(normalized["scores"].values())
+    expected_reason = (
+        "duplicate" if normalized["duplicate_of"] else
+        "disagreement" if max(values) - min(values) >= 4 or verdict_conflict else
+        "average" if sum(values) / len(values) >= 6 else
+        "below_threshold"
+    )
+    expected_decision = "discard" if expected_reason == "below_threshold" else "initial_review"
+    if payload["reason"] != expected_reason or payload["decision"] != expected_decision:
+        raise ValueError("价值评分决定与 6/4 及结论分歧规则不一致")
+    normalized.update(
+        version=4,
+        reason=expected_reason,
+        decision=expected_decision,
+        verdicts=dict(verdicts),
+        verdict_conflict=verdict_conflict,
+    )
+    return normalized
+
+
 def _canonical(payload: Dict[str, Any]) -> str:
     return strict_json(payload)
 
@@ -172,7 +237,7 @@ def _versioned_payload(raw: str, event_type: str) -> Optional[Dict[str, Any]]:
         raise ValueError(f"{event_type} payload 必须是对象")
     if "version" not in payload:
         return None
-    allowed = {1, 2, 3} if event_type == "memory.value_assessed" else {1}
+    allowed = {1, 2, 3, 4} if event_type == "memory.value_assessed" else {1}
     if type(payload["version"]) is not int or payload["version"] not in allowed:
         raise ValueError(f"不支持的 {event_type} 版本")
     return payload
@@ -481,11 +546,15 @@ def assessment_from_review_request_tx(
                         "duplicate_of": duplicate})
 
     from .value_scoring import decide
+    v2_decision = {
+        key: value for key, value in decide(reviews).items()
+        if key not in {"verdicts", "verdict_conflict"}
+    }
     return {
         "version": 2,
         "review_request_id": request_id,
         "candidate_sha256": candidate_sha256,
-        **decide(reviews),
+        **v2_decision,
     }
 
 
@@ -554,12 +623,19 @@ def validated_assessment_tx(conn: sqlite3.Connection, task_id: str, candidate_sh
             derived = native_value(conn, task_id, reason_out=reasons)
         except (ValueError, KeyError, TypeError, IndexError):
             continue
-        derived_version = 3 if normalized["version"] == 3 else 1
+        derived_version = normalized["version"] if normalized["version"] in {3, 4} else 1
+        if derived is not None and derived_version != 4:
+            # v1–v3 事件早于结论字段：按当时的 6/4 规则复算，历史事件照常可核对。
+            derived = {key: value for key, value in derived.items()
+                       if key not in {"verdicts", "verdict_conflict"}}
+            rule = _legacy_rule(derived)
+            if rule is not None:
+                derived["reason"], derived["decision"] = rule
         if derived is not None and derived_version == 1:
             derived = {key: value for key, value in derived.items() if key != "review_mode"}
         if (derived is not None
                 and derived.get("decision") == "initial_review"
-                and (derived_version == 3 or derived.get("samples") == 2)
+                and (derived_version in {3, 4} or derived.get("samples") == 2)
                 and _canonical({"version": derived_version, "candidate_sha256": candidate_sha256, **derived})
                 == _canonical(normalized)):
             return True

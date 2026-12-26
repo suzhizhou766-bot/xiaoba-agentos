@@ -52,6 +52,11 @@ def assessment_projection(conn, task_id):
                     "samples": value.get("samples"), "decision": value.get("decision"),
                     "reason": value.get("reason"), "candidate_sha256": value.get("candidate_sha256"),
                     "human_approval": value.get("human_approval"),
+                    "verdicts": dict(value["verdicts"]) if isinstance(value.get("verdicts"), dict) else None,
+                    "verdict_conflict": (
+                        value["verdict_conflict"]
+                        if type(value.get("verdict_conflict")) is bool else None
+                    ),
                 }
             else:
                 out["validation_paused"] = {
