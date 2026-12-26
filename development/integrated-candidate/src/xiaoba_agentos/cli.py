@@ -931,7 +931,12 @@ def _primary_agents(config: Any) -> list:
     primaries = getattr(config, "primary_agents", None)
     if primaries is not None:
         return list(primaries)
-    return [agent for agent in config.agents if agent.enabled and not getattr(agent, "standby", False)]
+    return [
+        agent for agent in config.agents
+        if agent.enabled
+        and not getattr(agent, "standby", False)
+        and getattr(agent, "raw", {}).get("standby") is not True
+    ]
 
 
 def _set_agents(config: AppConfig, names: list, enabled: bool) -> Dict[str, Any]:
