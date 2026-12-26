@@ -119,7 +119,7 @@
     "scripts/agentos_version.py": "ff9c69d788573674ef28fa1c4009a8af92a2a6611f283e378973be0cc7b44748",
     "scripts/browser_smoke_v1618.py": "d20dc4643ac631936b32f9e9f5f1a38cfbe2bb195d4d5e5d5f1d39d99633a561",
     "scripts/build_knowlp_index.py": "41a9aaf27fa6f6454971b8838e222f52e41b3fb7f799cab1b5c4503336f7550e",
-    "scripts/build_release.py": "53513e241f20f999682f654e55c015d46f53ab94452d5a6c33dfe43569315820",
+    "scripts/build_release.py": "2259b27d44e13336058fe1cc569db74bbc47ea317060dec5b248ec6a7f367256",
     "scripts/build_second_brain.py": "c7ba8b4d695782fc400ca82bd4c5466d3f73cc7feb2ab0bf00b139e3db0b0361",
     "scripts/create_knowledge_index.py": "01c9b001b61ef763bd2a4cd9a06e6f5ece5ba30d1b466e846abedf4607497022",
     "scripts/create_manifest.py": "d308f530e94c12c0ecfdd9462dd96260ba127ee7f9859c765b348ad4bca314e0",
