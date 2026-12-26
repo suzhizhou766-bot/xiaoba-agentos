@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -30,7 +29,6 @@ from .skills import (
 )
 
 RULE_CARRYING_SKILL = "collaboration-core"
-_VERDICT = re.compile(r"^\s*FINAL_ACCEPTANCE: (PASS|FAIL)\s*$", re.MULTILINE)
 
 
 class ContentIndexError(RuntimeError):
