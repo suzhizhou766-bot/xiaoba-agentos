@@ -43,7 +43,6 @@ def require_core_python(source_root: Path, running: Optional[str] = None) -> Non
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from xiaoba_agentos.standby_health import EXTERNAL_FAILURES, coverable_health
 
 from create_manifest import collect_entries, projected_files, projected_sources, review_source
 from agentos_version import software_version
@@ -582,13 +581,7 @@ def _validate_acceptance_payload(payload: dict[str, Any], source_root: Path) -> 
             raise RuntimeError(f"standby substitution agent mismatch: {standby_name}")
         if reason not in {"health_probe_failed", "external_failure"}:
             raise RuntimeError(f"invalid standby substitution reason: {reason}")
-        if reason == "external_failure" and failure_class not in EXTERNAL_FAILURES:
-            raise RuntimeError(f"standby substitution must follow an external failure, not: {failure_class or 'unknown'}")
-        if reason == 'health_probe_failed':
-            health_source = sub_data.get('health_evidence')
-            if (not coverable_health(health_source)
-                    or str(health_source.get('failure_class') or '') != failure_class):
-                raise RuntimeError('standby substitution has unverified health source; task degradation is not a failed probe')
+        raise RuntimeError("验收不再接受固定后台名字或备用补位")
         if replaced in completed_agents:
             raise RuntimeError(f"replaced agent {replaced} cannot also be a successful agent")
         # User 2026-10-21: the gate must confirm the replaced side really failed,
