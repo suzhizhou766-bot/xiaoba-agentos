@@ -767,6 +767,18 @@
       "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
       "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
       "file_disposition": "前驱 v2.0.2。沿用数据库结构 7 和四个部署步骤。20 个受管监看与裁决目标及导演台全部无变化。"
+    },
+    {
+      "version": "v2.0.4",
+      "release_date": "2026-12-27",
+      "status": "candidate",
+      "summary": "功能加固、云端 macOS CI 接入与四刀瘦身收口：① 收口前置修复（#66 排除导演台构建产物并自动绑定前驱、#67 普通经验审查双席结论分歧计入价值分歧 v4 并在交付正文与裁判事件可见、#68 硬编码本机路径改 Path.home() 并接入 GitHub Actions macOS CI）；② 四刀瘦身与只读化（#69 删除已退役 evolution 配置块及零引用常量与过期文档；#70 迁移 26 条底线标记并拆除旧备用补位逻辑与 4 份旧补位测试；#71 清除旧补位残留符号、收口 doctor 甲类运行区零写入并统一 dist/ 忽略规则；#72 将 doctor 的 KnowLP 自检改为纯只读静态检查，不再调用真实检索或写 trajectory.jsonl，并补齐真实任务 KnowLP 检索链回归测试）。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的四套件回归测试（3,985 项）与独立双审回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v2.0.3（已归档标签 archive/release-v2.0.3）。沿用数据库结构 7 和既有四个部署步骤。20 个受管监看与裁决目标中更新 monitor_config.py、workflow_query.py、server.py 共 3 项，导演台与前端资源无变化。"
     }
   ]
 }

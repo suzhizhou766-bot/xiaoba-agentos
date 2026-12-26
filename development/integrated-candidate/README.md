@@ -1,6 +1,6 @@
-# 小八 AgentOS v2.0.3
+# 小八 AgentOS v2.0.4
 
-小八 AgentOS 现已统一收口至单一根目录 `/Users/suzhizhou/Documents/小八AgentOS 2.0`，集中承载线上后台常驻服务、实时生产数据库与内层权威源码总仓。本版收口剩余历史交接草稿并修正文档现行口径（详见[本版说明](docs/RELEASE_V2.0.3.md)、[v2.0.2 主说明精简](docs/RELEASE_V2.0.2.md)、[v2.0.1 目录收口说明](docs/RELEASE_V2.0.1.md)与[v2.0.0 性能优化说明](docs/RELEASE_V2.0.0.md)）。
+小八 AgentOS 现已统一收口至单一根目录 `/Users/suzhizhou/Documents/小八AgentOS 2.0`，集中承载线上后台常驻服务、实时生产数据库与内层权威源码总仓。本版完成核心加固、macOS CI 接入与四刀源码瘦身及 `doctor` 全量只读化（详见[本版说明](docs/RELEASE_V2.0.4.md)、[v2.0.3 历史草稿清理](docs/RELEASE_V2.0.3.md)、[v2.0.2 主说明精简](docs/RELEASE_V2.0.2.md)、[v2.0.1 目录收口说明](docs/RELEASE_V2.0.1.md)与[v2.0.0 性能优化说明](docs/RELEASE_V2.0.0.md)）。
 
 ## 1. 统一目录结构与防篡改边界
 

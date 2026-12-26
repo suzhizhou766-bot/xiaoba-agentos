@@ -4,7 +4,7 @@
   "project_dir": "/Users/suzhizhou/Documents/小八AgentOS 2.0",
   "release": {
     "index_path": "/Users/suzhizhou/Documents/小八AgentOS 2.0/.runtime/releases/index.json",
-    "expected_version": "v2.0.3",
+    "expected_version": "v2.0.4",
     "final_publish_requires_human": true
   },
   "worker": {
