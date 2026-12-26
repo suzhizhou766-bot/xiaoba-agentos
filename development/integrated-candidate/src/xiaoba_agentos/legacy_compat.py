@@ -65,15 +65,6 @@ RETIRED_COMPONENTS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def allow_legacy_standby_cover(roster_mode: str) -> bool:
-    """W4-Q1: Legacy standby substitution writes are disabled in production Agent Pool mode.
-
-    Only isolated unit-test mock fixtures (`roster_mode == 'mock'`) may exercise
-    historical cover guardrails; live pool execution never writes standby cover.
-    """
-    return roster_mode == "mock"
-
-
 def read_latest_judge_event(conn: sqlite3.Connection, task_id: str) -> Optional[Dict[str, Any]]:
     """Read-only lookup of the latest historical `judge.decided` event payload."""
     row = conn.execute(
@@ -162,7 +153,6 @@ __all__ = [
     "RETIRED_COMPONENTS",
     "WORKBUDDY_RETIRED_CODE",
     "WORKBUDDY_RETIRED_MESSAGE",
-    "allow_legacy_standby_cover",
     "parse_judge_payload",
     "read_latest_judge_event",
     "read_prior_standby_substitution",

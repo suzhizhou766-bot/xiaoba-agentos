@@ -220,7 +220,7 @@ class RetirementTest(unittest.TestCase):
         self.assertTrue(config.raw["recovery"]["resume_requires_user"])
         # The shipped template has no default roster. Historical names are not a dispatch list.
         self.assertEqual(set(), {a.name for a in config.primary_agents})
-        self.assertEqual([], [a.name for a in config.standby_agents])
+        self.assertEqual([], [a.name for a in config.agents])
         self.assertEqual(2, int(config.worker["minimum_successful_agents"]))
         self.assertEqual(86400, int(config.worker["health_max_age_seconds"]))
 

@@ -34,7 +34,6 @@ from xiaoba_agentos.adapters import (
 from xiaoba_agentos.config import AppConfig, ConfigError
 from xiaoba_agentos.legacy_compat import (
     LEGACY_STANDBY_EVENT_TYPE,
-    allow_legacy_standby_cover,
     read_prior_standby_substitution,
 )
 from xiaoba_agentos.memory import MemoryBridge
@@ -245,7 +244,6 @@ class StandbyRetirementConfigAndDispatchTest(unittest.TestCase):
                 2,
                 snapshot={"prompt": "仅有一个池节点但配置残留 standby", "needs_review": True},
             )
-            self.assertFalse(allow_legacy_standby_cover("pool"))
             roster = worker_roster(config, store)
             self.assertNotEqual("pool", roster["mode"])
             calls: dict[str, int] = {}
@@ -255,19 +253,47 @@ class StandbyRetirementConfigAndDispatchTest(unittest.TestCase):
             self.assertEqual("ask_user", result["status"], result)
             self.assertEqual({}, calls)
             self.assertEqual("pending", store.get_task(task_id)["status"])
+            with store.read_only() as conn:
+                sub_count = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE task_id=? AND event_type=?",
+                    (task_id, LEGACY_STANDBY_EVENT_TYPE),
+                ).fetchone()[0]
+            self.assertEqual(0, sub_count)
 
-            # Non-boolean standby values in a legacy config can never promote a
-            # standby or bypass dual-review gating (rejected pre-retirement or
-            # ignored with zero standby activation post-retirement).
+            # Legacy configs carrying non-boolean standby or an explicit
+            # standby_agents=[] key still load cleanly without activating
+            # standby cover or bypassing dual-review gating.
             bad_agents = copy.deepcopy(_LEGACY_AGENTS)
             bad_agents[0]["standby"] = "yes"
-            try:
-                loaded = _make_config(root / "nonbool", bad_agents)
-            except ConfigError:
-                pass
-            else:
-                self.assertEqual([], loaded.standby_agents)
-                self.assertNotEqual("pool", worker_roster(loaded, store)["mode"])
+            loaded = _make_config(root / "nonbool", bad_agents)
+            cfg_with_legacy_key = json.loads(loaded.path.read_text(encoding="utf-8"))
+            cfg_with_legacy_key["standby_agents"] = []
+            legacy_path = root / "nonbool" / "legacy_standby_key.json"
+            legacy_path.write_text(json.dumps(cfg_with_legacy_key, ensure_ascii=False, indent=2), encoding="utf-8")
+            with patch("pathlib.Path.home", return_value=root / "nonbool"):
+                reloaded = AppConfig.load(legacy_path)
+            legacy_store = EventStore(reloaded.database_path)
+            legacy_store.initialize()
+            _seed_pool_sources(legacy_store, [_pool_source("north-node", "cli:codex", "alpha")])
+            legacy_task_id = legacy_store.submit(
+                "旧配置含非布尔 standby 与 standby_agents 键",
+                2,
+                snapshot={"prompt": "旧配置含非布尔 standby 与 standby_agents 键", "needs_review": True},
+            )
+            self.assertNotEqual("pool", worker_roster(reloaded, legacy_store)["mode"])
+            legacy_calls: dict[str, int] = {}
+            with patch("xiaoba_agentos.orchestrator.release_binding_status", return_value={"ok": True}), \
+                 patch("xiaoba_agentos.orchestrator.build_adapter", side_effect=lambda a: _ScriptedAdapter(a, {}, legacy_calls)):
+                legacy_result = Orchestrator(reloaded, legacy_store).run_once()
+            self.assertEqual("ask_user", legacy_result["status"], legacy_result)
+            self.assertEqual({}, legacy_calls)
+            self.assertEqual("pending", legacy_store.get_task(legacy_task_id)["status"])
+            with legacy_store.read_only() as conn:
+                sub_count_after = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE task_id=? AND event_type=?",
+                    (legacy_task_id, LEGACY_STANDBY_EVENT_TYPE),
+                ).fetchone()[0]
+            self.assertEqual(0, sub_count_after)
 
     def test_pool_review_never_dispatches_legacy_standby_as_third_reviewer(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -584,7 +610,7 @@ class StandbyRetirementHealthTest(unittest.TestCase):
     def test_doctor_keeps_empty_standby_cli_routes_and_stays_unblocked(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # 1. Clean config (standby_agents == []): standby_cli_routes stays present & empty.
+            # 1. Clean config (no standby configured): standby_cli_routes stays present & empty.
             clean_cfg = _make_config(root / "clean", _MOCK_PRIMARIES)
             clean_store = EventStore(clean_cfg.database_path)
             clean_store.initialize()

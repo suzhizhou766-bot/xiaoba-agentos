@@ -17,7 +17,6 @@ from xiaoba_agentos.legacy_compat import (  # noqa: E402
     LEGACY_STANDBY_EVENT_TYPE,
     RETIRED_COMPONENTS,
     WORKBUDDY_RETIRED_CODE,
-    allow_legacy_standby_cover,
     read_latest_judge_event,
     read_prior_standby_substitution,
     verify_historical_replay_readonly,
@@ -29,9 +28,6 @@ from xiaoba_agentos.store import EventStore  # noqa: E402
 class Wave4CategoryQTests(unittest.TestCase):
     def test_w4_q1_legacy_compat_reads_history_readonly_and_disables_pool_standby_writes(self):
         self.assertEqual({"agy_review", "dsh_review", "qoder_review"}, set(LEGACY_AGENT_NAMES))
-        self.assertFalse(allow_legacy_standby_cover("pool"))
-        self.assertFalse(allow_legacy_standby_cover("awaiting_host"))
-        self.assertTrue(allow_legacy_standby_cover("mock"))
 
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "history.sqlite3"
