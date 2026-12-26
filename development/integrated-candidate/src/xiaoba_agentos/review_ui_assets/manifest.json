@@ -13,7 +13,7 @@
       "base": "assistant",
       "relative": "工具/小八监看/monitor_core/config.py",
       "before_sha256": "1b5bd3ec845e5ddb01f82437cbb7e17aa342284da16e7df29ce174973d449924",
-      "after_sha256": "1b5bd3ec845e5ddb01f82437cbb7e17aa342284da16e7df29ce174973d449924"
+      "after_sha256": "a8f0f3c9b0b850c0b0417b3abeca06da935b4a21c6ca1d26669ff28561fbc2fa"
     },
     {
       "asset": "monitor_overview.py",
@@ -69,7 +69,7 @@
       "base": "project",
       "relative": "integrations/review-center/server.py",
       "before_sha256": "d96297d99c94445436006f9815d1e345f3864ca9c4f84ae41030cdcac6cf2cf5",
-      "after_sha256": "d96297d99c94445436006f9815d1e345f3864ca9c4f84ae41030cdcac6cf2cf5"
+      "after_sha256": "f0e721511f4fa160d83171b633be0c3907628a2641417682d0b1b029d6327cd2"
     },
     {
       "asset": "xiaoba-monitor.html",

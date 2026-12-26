@@ -22,8 +22,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-ROOT = Path('/Users/suzhizhou/Documents/小八AgentOS 2.0')
-_LEGACY_ROOT = Path('/Users/suzhizhou/Documents/小八AgentOS')
+ROOT = Path.home() / 'Documents/小八AgentOS 2.0'
+_LEGACY_ROOT = Path.home() / 'Documents/小八AgentOS'
 HERE = Path(__file__).resolve().parent
 PENDING = {'pending_delivery_review','revision_requested','delivery_approved','pending_final_review','publication_failed','revalidation_required'}
 LABELS = {'pending_delivery_review':'待初审','revision_requested':'待修改','delivery_approved':'待终审','pending_final_review':'终审发布待完成','publication_failed':'发布失败待处理','revalidation_required':'待重新验证','delivery_rejected':'初审不采用','final_rejected':'终审不采用','published':'已发布','retired':'已退役'}

@@ -13,7 +13,8 @@ import unittest
 from pathlib import Path
 
 MONITOR = Path(__file__).resolve().parent.parent
-PY = "/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
+PY_REL = "Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
+PY = str(Path.home() / PY_REL)
 
 
 def free_port() -> int:
@@ -128,7 +129,7 @@ class CloseScriptTests(unittest.TestCase):
         self.assertNotIn('kill "$(cat "$PID_FILE")"', text)
         self.assertNotIn("tiTCP:${PORT}", text)
         self.assertNotIn("tiTCP:8799", text)
-        self.assertIn(PY, text)
+        self.assertIn("$HOME/" + PY_REL, text)
 
     def test_foreign_listener_is_not_signaled_by_close_script(self):
         done = self.run_script("busy")

@@ -417,10 +417,10 @@ class DshDesktopReaderTest(unittest.TestCase):
         integrations = json.loads((cls.project / "tests/fixtures/agentos-with-backends.json").read_text())["integrations"]
         cls.node = integrations["node_command"]
         cls.dsh = integrations["dsh_command"]
-        if not Path(cls.node).is_file() or not Path(cls.dsh).is_file():
-            raise unittest.SkipTest("native DSH parser is not installed")
 
     def setUp(self):
+        if not Path(self.node).is_file() or not Path(self.dsh).is_file():
+            self.skipTest("native DSH parser is not installed")
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.desktop = Path(self.tmp.name) / "desktop.yml"

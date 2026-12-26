@@ -24,7 +24,7 @@ if HERE.parent.parts[-3:] == ('src', 'xiaoba_monitor_shared', 'tests'):
 else:
     CORE = HERE.parents[2] / 'development/integrated-candidate'
     INGRESS = CORE.parent / 'review-ingress/xiaoba_review'
-PYTHON = '/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14'
+PYTHON = str(Path.home() / 'Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14')
 MONITOR = Path(__file__).resolve().parents[1]
 
 

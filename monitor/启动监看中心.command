@@ -4,7 +4,7 @@
 # 已在运行时只打开页面。关闭：双击同目录的“关闭监看中心.command”。不会开机自启。
 # 监管身份与关闭脚本共用 --classify-supervisor-pid（原生 argv + claim），不用 ps 空格拆参。
 DIR="$(cd "$(dirname "$0")" && pwd)"
-PY="/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"  # 统一解释器（2026-10-22 融合迭代第 2 步）
+PY="$HOME/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"  # 统一解释器（2026-10-22 融合迭代第 2 步）
 # 端口优先级：测试环境变量 XIAOBA_MONITOR_PORT > 同目录 monitor.json > 默认 8799。
 RESOLVE_ARGS=()
 if [ -n "${XIAOBA_MONITOR_PORT:-}" ]; then

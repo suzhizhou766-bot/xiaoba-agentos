@@ -5,7 +5,7 @@
 # - lsof 失败 → port_probe=unobservable，不得误报已关闭或误认占端。
 # 发版后置同步须带上 monitor_core/lifecycle.py 与本入口（不得另增第二部署模块）。
 DIR="$(cd "$(dirname "$0")" && pwd)"
-PY="/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
+PY="$HOME/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
 RESOLVE_ARGS=()
 if [ -n "${XIAOBA_MONITOR_PORT:-}" ]; then
   RESOLVE_ARGS=(--port "$XIAOBA_MONITOR_PORT")
