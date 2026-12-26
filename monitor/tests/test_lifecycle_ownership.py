@@ -25,7 +25,7 @@ sys.path.insert(0, str(MONITOR))
 from monitor_core import lifecycle  # noqa: E402
 import xiaoba_monitor  # noqa: E402
 
-PY = "/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
+PY = str(Path.home() / "Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14")
 FORBIDDEN = 8799
 
 

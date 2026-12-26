@@ -1,0 +1,294 @@
+name: macOS CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-test:
+    name: 清单校验、四套测试与干净构包
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 准备官方 CPython 3.14.7（aarch64-apple-darwin）
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://github.com/astral-sh/python-build-standalone/releases/download/20260814/cpython-3.14.7%2B20260814-aarch64-apple-darwin-install_only.tar.gz"
+          EXPECTED_SHA256="eded2b762929116a4e68ad1128e55f0728f502e93c90454e3b5f79da7a2cda40"
+          TARBALL="$RUNNER_TEMP/cpython-3.14.7+20260814-aarch64-apple-darwin-install_only.tar.gz"
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "$TARBALL" "$URL"
+          ACTUAL_SHA256="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::CPython 3.14.7 压缩包 SHA-256 校验失败：期望 $EXPECTED_SHA256，实际 $ACTUAL_SHA256"
+            exit 1
+          fi
+
+          HOME_PY_DIR="$HOME/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none"
+          mkdir -p "$HOME_PY_DIR"
+          tar -xzf "$TARBALL" -C "$HOME_PY_DIR" --strip-components=1
+
+          PINNED_PY_DIR="/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none"
+          if [ "$HOME" != "/Users/suzhizhou" ]; then
+            sudo mkdir -p "$PINNED_PY_DIR"
+            sudo chown -R "$(id -un):$(id -gn)" /Users/suzhizhou
+            tar -xzf "$TARBALL" -C "$PINNED_PY_DIR" --strip-components=1
+          fi
+
+          HOME_PY="$HOME_PY_DIR/bin/python3.14"
+          PINNED_PY="$PINNED_PY_DIR/bin/python3.14"
+          for PY_BIN in "$HOME_PY" "$PINNED_PY"; do
+            test -x "$PY_BIN"
+            VER="$("$PY_BIN" --version)"
+            echo "$PY_BIN -> $VER"
+            if [ "$VER" != "Python 3.14.7" ]; then
+              echo "::error::解释器版本不符合预期：$PY_BIN 返回 $VER"
+              exit 1
+            fi
+          done
+
+          echo "PINNED_PY=$PINNED_PY" >> "$GITHUB_ENV"
+          echo "HOME_PY=$HOME_PY" >> "$GITHUB_ENV"
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 建立 ~/.local/bin/node 软链（供 release_policy 使用）
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_BIN="$(command -v node)"
+          test -x "$NODE_BIN"
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$NODE_BIN" "$HOME/.local/bin/node"
+          "$HOME/.local/bin/node" --version
+
+      - name: 从仓库夹具准备共享技能实体目录（aesthetics）
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC_SKILL="development/integrated-candidate/tests/fixtures/content/skills/aesthetics/SKILL.md"
+          SRC_INDEX="development/integrated-candidate/tests/fixtures/content/skills/index.json"
+          test -f "$SRC_SKILL"
+          test -f "$SRC_INDEX"
+
+          EXPECTED_SKILL_SHA="$("$PINNED_PY" -B -c '
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          entry = next(e for e in data["entries"] if e["id"] == "aesthetics")
+          print(entry["entity_source_sha256"])
+          ' "$SRC_INDEX")"
+          ACTUAL_SKILL_SHA="$(shasum -a 256 "$SRC_SKILL" | awk '{print $1}')"
+          if [ "$ACTUAL_SKILL_SHA" != "$EXPECTED_SKILL_SHA" ]; then
+            echo "::error::夹具 aesthetics/SKILL.md 哈希与 index.json 不一致"
+            exit 1
+          fi
+
+          for TARGET_ROOT in "$HOME/Documents/私人助理/skills" "/Users/suzhizhou/Documents/私人助理/skills"; do
+            mkdir -p "$TARGET_ROOT/aesthetics"
+            cp "$SRC_SKILL" "$TARGET_ROOT/aesthetics/SKILL.md"
+          done
+          echo "已按夹具铺设 aesthetics/SKILL.md（sha256=$ACTUAL_SKILL_SHA）"
+
+      - name: 拉取并校验前驱归档标签（archive/release-v2.0.2）
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="archive/release-v2.0.2"
+          if ! git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"; then
+            echo "::error::前驱没有归档 tag（未找到 ${TAG}）"
+            exit 1
+          fi
+
+          PRED_BASE="$RUNNER_TEMP/releases/v2.0.2"
+          rm -rf "$PRED_BASE"
+          mkdir -p "$PRED_BASE"
+          git archive "$TAG" agentos | tar -x -C "$PRED_BASE"
+
+          PRED_AGENTOS="$PRED_BASE/agentos"
+          PRED_MANIFEST="$PRED_AGENTOS/SOURCE_MANIFEST.json"
+          if [ ! -f "$PRED_MANIFEST" ]; then
+            echo "::error::前驱没有归档 tag（${TAG} 中缺少 agentos/SOURCE_MANIFEST.json）"
+            exit 1
+          fi
+
+          EXPECTED_PRED_SHA="$("$PINNED_PY" -B -c '
+          import json, sys
+          print(json.load(open(sys.argv[1], encoding="utf-8"))["from_source_manifest_sha256"])
+          ' development/integrated-candidate/docs/DEPLOYMENT.json)"
+          ACTUAL_PRED_SHA="$(shasum -a 256 "$PRED_MANIFEST" | awk '{print $1}')"
+          echo "DEPLOYMENT.json from_source_manifest_sha256 = $EXPECTED_PRED_SHA"
+          echo "${TAG} SOURCE_MANIFEST.json sha256          = $ACTUAL_PRED_SHA"
+
+          if [ "$ACTUAL_PRED_SHA" != "$EXPECTED_PRED_SHA" ]; then
+            echo "::error::前驱没有归档 tag（${TAG} 的 SOURCE_MANIFEST.json 哈希与 DEPLOYMENT.json 不一致）"
+            exit 1
+          fi
+
+          echo "XIAOBA_TEST_PREDECESSOR=$PRED_AGENTOS" >> "$GITHUB_ENV"
+
+      - name: 校验源码清单（create_manifest.py --verify）
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          "$PINNED_PY" -B development/integrated-candidate/scripts/create_manifest.py --verify
+
+      - name: 运行四套并行测试（run_parallel_suites.py）
+        id: suites
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          "$PINNED_PY" -B development/integrated-candidate/scripts/run_parallel_suites.py . \
+            --log-dir "$RUNNER_TEMP/ci-logs" | tee "$RUNNER_TEMP/ci-logs/report.json"
+
+      - name: 扫描测试日志无密钥泄漏并输出摘要
+        id: scan
+        if: ${{ !cancelled() && env.PINNED_PY != '' }}
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          "$PINNED_PY" -B - "$RUNNER_TEMP/ci-logs" <<'PY'
+          import json, os, pathlib, re, sys
+
+          log_dir = pathlib.Path(sys.argv[1])
+          summary_path = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]) if os.environ.get("GITHUB_STEP_SUMMARY") else None
+
+          # 1. Scan logs for real credential patterns before uploading public artifact
+          secret_patterns = [
+              ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|svcacct-|ant-api03-|live-)[A-Za-z0-9_-]{20,}\b")),
+              ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+              ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+              ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{20,}\b")),
+              ("private_key_block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{20,}-----END")),
+          ]
+          # Exclude known synthetic placeholder strings from unit tests if ever echoed in a traceback
+          benign_placeholders = (
+              "ghp_ABCDEFGHIJKLMNOPQRST1234567890",
+              "sk-ant-ABCDEFGHIJKLMNOPQRSTUV",
+              "sk-proj-" + "A" * 30,
+          )
+          leaks = []
+          if log_dir.is_dir():
+              for f in sorted(log_dir.rglob("*")):
+                  if not f.is_file():
+                      continue
+                  text = f.read_text(encoding="utf-8", errors="replace")
+                  cleaned = text
+                  for placeholder in benign_placeholders:
+                      cleaned = cleaned.replace(placeholder, "")
+                  for label, pat in secret_patterns:
+                      if pat.search(cleaned):
+                          leaks.append((f.name, label))
+          if leaks:
+              print(f"::error::测试日志疑似包含敏感凭据，已中止上传：{leaks}")
+              sys.exit(1)
+          print("测试日志敏感信息扫描通过（0 命中）")
+
+          # 2. Write step summary table
+          report_path = log_dir / "report.json"
+          lines = ["### macOS CI 四套测试结果", ""]
+          if report_path.is_file() and report_path.read_text(encoding="utf-8").strip():
+              r = json.loads(report_path.read_text(encoding="utf-8"))
+              lines.append(
+                  f"总计：发现 `{r.get('discovered', 0)}` / 执行 `{r.get('executed', 0)}` / "
+                  f"跳过 `{r.get('skipped', 0)}` / 失败 `{r.get('failures', 0)}` / "
+                  f"错误 `{r.get('errors', 0)}` / 并行总耗时 `{r.get('wall_elapsed_seconds', 0)}s`"
+              )
+              lines.append("")
+              lines.append("| 套件 | 状态 | 发现 | 执行 | 跳过 | 失败 | 错误 | 耗时（秒） |")
+              lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+              for s in r.get("suites", []):
+                  m = s.get("metrics", {})
+                  mark = "PASS" if s.get("exit_code") == 0 and m.get("ok") else "FAIL"
+                  lines.append(
+                      f"| `{s['suite']}` | {mark} | {m.get('discovered', 0)} | {m.get('executed', 0)} | "
+                      f"{m.get('skipped', 0)} | {m.get('failures', 0)} | {m.get('errors', 0)} | {s.get('elapsed_seconds', 0)} |"
+                  )
+              for s in r.get("suites", []):
+                  log_file = log_dir / f"{s['suite']}-baseline.log"
+                  if not log_file.is_file():
+                      continue
+                  heads = re.findall(r"^(?:FAIL|ERROR): (.+)$", log_file.read_text(encoding="utf-8", errors="replace"), re.M)
+                  if heads:
+                      lines.append("")
+                      lines.append(f"#### `{s['suite']}` 失败/错误清单（前 30 条，共 {len(heads)} 条）")
+                      for h in heads[:30]:
+                          lines.append(f"- `{h}`")
+          else:
+              lines.append("未生成 `report.json`。")
+          if summary_path is not None:
+              with summary_path.open("a", encoding="utf-8") as handle:
+                  handle.write("\n".join(lines) + "\n")
+          PY
+
+      - name: 上传测试日志（Artifact）
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-logs
+          path: ${{ runner.temp }}/ci-logs/
+          retention-days: 14
+
+      - name: 干净构包（build_second_brain + build_release 到临时目录）
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          IC="development/integrated-candidate"
+          SB_DIR="$RUNNER_TEMP/clean-second-brain"
+          REL_DIR="$RUNNER_TEMP/clean-release"
+          rm -rf "$SB_DIR" "$REL_DIR"
+
+          VERSION="$("$PINNED_PY" -B -c '
+          import pathlib, sys
+          sys.path.insert(0, "development/integrated-candidate/scripts")
+          import agentos_version
+          print(agentos_version.software_version(pathlib.Path("development/integrated-candidate")))
+          ')"
+          TEST_COUNT="$("$PINNED_PY" -B -c '
+          import json, sys
+          print(json.load(open(sys.argv[1], encoding="utf-8"))["tests_run"])
+          ' "$RUNNER_TEMP/ci-logs/report.json")"
+
+          "$PINNED_PY" -B "$IC/scripts/build_second_brain.py" \
+            --agentos-root "$IC" \
+            --published-agentos-root "$REL_DIR/agentos" \
+            --target "$SB_DIR"
+
+          "$PINNED_PY" -B "$IC/scripts/build_release.py" \
+            --agentos-root "$IC" \
+            --interface "development/interface/SKILL.md" \
+            --stable-scripts "$IC/.agents/skills/xiaoba-agentos/scripts" \
+            --second-brain "$SB_DIR" \
+            --published-agentos-root "$REL_DIR/agentos" \
+            --target "$REL_DIR" \
+            --version "$VERSION" \
+            --verified-date "$(date +%F)" \
+            --test-count "$TEST_COUNT" \
+            --test-result not_run
+
+          test -f "$REL_DIR/RELEASE.json"
+          test -f "$REL_DIR/FILES.sha256"
+          echo "干净构包校验通过：$VERSION -> $REL_DIR"

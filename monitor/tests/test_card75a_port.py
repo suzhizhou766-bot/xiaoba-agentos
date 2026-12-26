@@ -24,7 +24,7 @@ except ImportError:
     from detach_support import wait_supervisor_ready
 
 MONITOR = Path(__file__).resolve().parents[1]
-PY = "/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
+PY = str(Path.home() / "Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14")
 FORBIDDEN_PORT = 8799
 
 LSOF_WRAPPER = """#!/bin/bash

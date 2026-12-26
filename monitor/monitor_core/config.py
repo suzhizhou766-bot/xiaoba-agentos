@@ -49,7 +49,7 @@ DEFAULTS = {
         # 用来发现“旧服务又被启动了”，此时改为使用它而不重复拉起。
         "port": 8797,
         "script": "integrations/review-center/server.py",  # 相对 agentos_project
-        "python": "/Users/suzhizhou/Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14",  # 统一解释器
+        "python": str(Path.home() / "Documents/私人助理/配置/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"),  # 统一解释器
         "start_timeout_seconds": 150,
     },
     "keypool": {
