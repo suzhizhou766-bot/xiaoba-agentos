@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "description": "小八 AgentOS 盘点已知且已决定不接入清单（包内可审计）",
+  "exclusions": [
+    {
+      "id": "大羽复刻",
+      "name": "大羽复刻",
+      "target_path": "工具/大羽复刻",
+      "kind": "tool",
+      "scope": "standalone_desktop_app",
+      "scope_description": "用户明确原位保留的本地音效库桌面应用（SfxVault），作为独立桌面工程维护，不作为 AgentOS 命令行模块或通用检索技能注册，并不等同于全体系不可用。",
+      "decision_source": "2026-11-30 v1.6.24 发版盘点用户裁决",
+      "reason": "SfxVault 本地音效库桌面应用原位保留在 工具/大羽复刻，独立维护，明确不随 AgentOS 纳入四处模块登记。"
+    },
+    {
+      "id": "每日台账索引总目录",
+      "name": "每日台账索引总目录",
+      "target_path": "工具/每日台账索引总目录",
+      "kind": "tool",
+      "scope": "managed_workday_ledger_view",
+      "scope_description": "由 xiaoba_agentos.workday_ledger（workday-rebuild）自动生成与维护的按日工作台账派生视图目录，非独立待登记工具组件。",
+      "decision_source": "2026-11-30 v1.6.24 发版盘点用户裁决（对应 workday_ledger.py 受管视图）",
+      "reason": "AgentOS 运行期自动维护的每日台账索引派生视图原位保留，不作为独立工具重复登记。"
+    },
+    {
+      "id": "dsh-purge",
+      "name": "dsh-purge",
+      "target_path": "工具/dsh-purge",
+      "kind": "tool",
+      "scope": "dsh_desktop_profile_bundle",
+      "scope_description": "DeepSeek Harness 桌面端（~/.dsh/profiles/desktop/package.json）通过 link: 软链挂载并列入启动 bundles 的本地扩展包，不等同于 AgentOS 模块。",
+      "decision_source": "2026-11-30 v1.6.24 发版盘点用户裁决",
+      "reason": "存在现役 DSH desktop profile 启动软链依赖，用户裁决原位保留在 工具/dsh-purge，不随 AgentOS 纳入四处模块登记。"
+    },
+    {
+      "id": "dsh启动清理",
+      "name": "dsh启动清理",
+      "target_path": "工具/dsh启动清理",
+      "kind": "tool",
+      "scope": "dsh_active_scheduled_maintenance",
+      "scope_description": "由 ~/.dsh/storages/schedule.json 中活动定时任务（每周日 03:30）直接调用的本地 DSH 清理脚本目录，不等同于 AgentOS 模块。",
+      "decision_source": "2026-11-30 v1.6.24 发版盘点用户裁决",
+      "reason": "存在现役 DSH 活动定时任务依赖，用户裁决原位保留在 工具/dsh启动清理，不随 AgentOS 纳入四处模块登记。"
+    },
+    {
+      "id": "小八动效与视觉图鉴库",
+      "name": "小八动效与视觉图鉴库",
+      "target_path": "工具/小八动效与视觉图鉴库",
+      "kind": "tool",
+      "scope": "monitor_embedded_static_asset",
+      "scope_description": "已并入小八监看中心（8799 /atlas/）的本地离线动效与视觉图鉴静态前端资源库，随监看中心 AtlasModule 同源托管并保持原位独立可迭代。",
+      "decision_source": "2026-12-04 v1.6.26 用户明确指令并入监看中心",
+      "reason": "已作为监看中心内置视图「动效图鉴」由 AtlasModule 直接托管，原位保留作为静态前端资源目录，不重复包装为 AgentOS 命令行技能。"
+    }
+  ]
+}

@@ -1,0 +1,772 @@
+{
+  "records": [
+    {
+      "version": "v1.4.2",
+      "release_date": "2026-09-26",
+      "summary": "AGY+DSH为唯一活动后台；当前技能、路由、双审及知识索引统一。旧系统说明不参与当前执行；历史原文移至私有归档。",
+      "tests": {
+        "source": "以RELEASE.json的同源验收记录为准"
+      },
+      "files_manifest_sha256": "见活动版本FILES.sha256及发布索引，避免自引用",
+      "source_manifest_sha256": "见活动版本SOURCE_MANIFEST.json",
+      "file_disposition": "旧版资料已退出活动技能和知识索引，归档用于回滚；不构成当前操作指令。"
+    },
+    {
+      "version": "v1.4.3",
+      "release_date": "2026-09-28",
+      "summary": "记忆晋升与检索门禁加固：store.py 引入显式经验状态机与 validate_memory_transition，活动检索只认 published；cli.py 新增 memory-receipt 晋升回执；knowledge.py 收紧 KnowLP 命中后的 Vault 原文与数据库双重门禁，读不到即 fail closed；docs/ACCEPTANCE.md 增加经验晋升状态机边界，docs/COLLABORATION.md 增加 Memory Promotion Boundary；新增 tests/test_knowledge_lock.py 与 tests/fixtures 覆盖近邻误引用回归。后台拓扑、成功门槛2、数据库 schema=7 均不变。本版提升时未同步软件版本声明与正文版本标识，活动包 pyproject.toml 仍为 1.4.2，该缺陷由 v1.4.3 元数据同步候选修复。",
+      "tests": {
+        "count": 360,
+        "subtests_passed": 75,
+        "result": "passed",
+        "runner": "pytest 9.1.1 on cpython 3.11.16，正式包临时副本，隔离 HOME，PYTHONPATH 指向副本 src",
+        "executed_at": "2026-09-30T19:39+08:00",
+        "executed_at_source": "测试日志文件 mtime（Asia/Shanghai）",
+        "log_sha256": "5a67a9f9f773ab04b7b600d68ae028bd9b936bc87d7860066132b2fa2cf6296e",
+        "exit_code": 0,
+        "not_covered": "端到端双后台生产验收任务、冻结任务恢复的生产验证"
+      },
+      "files_manifest_sha256": "023402d7a2cdb9c5cec98d6b4132547e7ac40e65b38d8d2727c8163113ae1d79",
+      "source_manifest_sha256": "a60f38c0f51adb4a33efb7fcda797b8115a8930112919b03ccd6e12c52574ce9",
+      "file_disposition": "v1.4.2 发布包与回滚归档原样保留，可回滚；未删除业务技能、媒体知识与素材原件。第二大脑 Vault 物理目录名与根笔记文件名继续作为兼容标识保留。"
+    },
+    {
+      "version": "v1.4.4",
+      "release_date": "2026-10-01",
+      "summary": "版本标识与验收元数据同步：pyproject.toml 成为软件版本唯一声明点，新增 scripts/agentos_version.py 统一读取，create_skill_index.py、create_knowledge_index.py、build_second_brain.py、build_release.py 四个生成器不再内联版本字面量；配置、发布索引、README、入口 SKILL、docs 与索引 release 字段统一到 v1.4.4，修复活动 v1.4.3 包内 pyproject.toml 仍写 1.4.2 的遗留缺陷；新增 docs/VERSIONING.md 四层版本模型与冻结兼容名清单，补入活动 v1.4.3 包内缺失的 docs/RELEASE_V1.4.3.md 与 docs/ACCEPTANCE_V1.4.3_EVIDENCE.md；tests/test_current_release.py 由 5 项扩充到 9 项，新增四项版本契约断言，把版本漂移变成可失败断言，离线套件由 360 项增至 364 项。后台拓扑仍为 AGY+DSH，成功门槛2、数据库 schema=7、索引 schema_version=1、知识协议族 v1.4、记忆两阶段人工审批均不变。相对活动 v1.4.3 受管清单 a60f38c0f51adb4a33efb7fcda797b8115a8930112919b03ccd6e12c52574ce9（122 个文件），本候选清单为 128 个文件，新增 6、修改 17、删除 0。本记录为候选态，尚未提升为活动发布；离线测试与验收结论以 docs/ACCEPTANCE_V1.4.4_EVIDENCE.md 与候选 evidence 目录中的原始日志为准，v1.4.3 的通过证据绑定不同源码清单，不得继承。",
+      "tests": {
+        "count": 364,
+        "result": "pending",
+        "note": "本候选的离线测试、发布绑定与 KnowLP 校验结果以 docs/ACCEPTANCE_V1.4.4_EVIDENCE.md 与候选 evidence 目录中的原始日志为准；v1.4.3 的 360 项通过记录绑定不同源码清单，不得继承。"
+      },
+      "files_manifest_sha256": "pending：以本候选包 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "pending：以本候选 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "v1.4.2、v1.4.3 发布包与回滚归档原样保留，未删除业务技能与素材原件；第二大脑 Vault 物理目录名 第二大脑_小八AgentOS_v1.4.1、根笔记 00_小八AgentOS_v1.4.md、knowlp-v1.4 图目录名以及已安装 skill 目录 ~/.agents/skills/xiaoba-agentos 与 ~/.codex/skills/xiaoba-agentos 作为冻结兼容标识继续保留，不随软件版本变化。"
+    },
+    {
+      "version": "v1.4.5",
+      "release_date": "2026-10-02",
+      "status": "candidate",
+      "summary": "AGY 增加 Antigravity 桌面全局模型跟随；取消固定 effort low；桌面读取失败停止调用。DSH 路由、双后台门槛与数据库不变。",
+      "tests": {
+        "source": "以验收记录为准"
+      },
+      "files_manifest_sha256": "见候选 FILES.sha256",
+      "source_manifest_sha256": "见候选 SOURCE_MANIFEST.json",
+      "file_disposition": "新补丁在候选目录验收；未提升活动发布。历史版本保留用于回滚。"
+    },
+    {
+      "version": "v1.4.6",
+      "release_date": "2026-10-02",
+      "status": "candidate",
+      "summary": "AGY 直接转交 desktop 选择的模型名称，由 CLI 自行解析；取消 agy models 前置请求。DSH 原样复用 Web 设置，移除 AgentOS 模型覆盖和备用模型切换。本地后台禁止主控模型池和上游配置。",
+      "tests": {
+        "source": "以验收数据库与本次报告为准"
+      },
+      "files_manifest_sha256": "见发布包 FILES.sha256",
+      "source_manifest_sha256": "见发布包 SOURCE_MANIFEST.json",
+      "file_disposition": "候选隔离验收；v1.4.5 保留用于回滚。"
+    },
+    {
+      "version": "v1.4.7",
+      "release_date": "2026-10-04",
+      "status": "candidate",
+      "summary": "入口先独立校验不可变发布再加载其代码；Worker 经入口运行不可变发布。审核流程统一为单一模块，完成任务与写入候选合并为单事务，扣留释放同理。intake 在后台无法执行时默认拒绝入队。AGY 提示词改走标准输入，桌面读取失败给出原因并可按路由配置自动启动。空闲轮询先查队列。新增宿主撰写候选命令与配置一致性检查。会话在任一审核决定后均可关闭。",
+      "tests": {
+        "source": "以验收数据库与本次报告为准"
+      },
+      "files_manifest_sha256": "见发布包 FILES.sha256",
+      "source_manifest_sha256": "见发布包 SOURCE_MANIFEST.json",
+      "file_disposition": "候选隔离验收；v1.4.6 保留用于回滚。"
+    },
+    {
+      "version": "v1.4.8",
+      "release_date": "2026-10-04",
+      "summary": "DSH 跟随 DeepSeek Harness Desktop 保存的模型与上游配置；不固定模型、不配置备用模型或上游凭据；CLI 独立调用，Web 服务可停止。验收证据独立保存在 work/v1.4.8-desktop-follow-20261004。",
+      "source_manifest_sha256": "pending: see immutable RELEASE.json",
+      "files_manifest_sha256": "pending: see release index",
+      "tests": {
+        "result": "pending: see immutable RELEASE.json"
+      },
+      "note": "历史记录只追加。正式状态以活动发布索引及 RELEASE.json 为准。",
+      "file_disposition": "候选隔离验收；v1.4.7 保留用于回滚，历史Web入口保留备份。"
+    },
+    {
+      "version": "v1.4.9",
+      "release_date": "2026-10-05",
+      "summary": "新增用户备份授权公共规则：未明确要求不得自主备份，可以提醒；公共后台提示词、调用入口、运行宪法使用一致规则。",
+      "tests": {
+        "source": "见本次独立验收与RELEASE.json"
+      },
+      "files_manifest_sha256": "见发布包FILES.sha256",
+      "source_manifest_sha256": "见发布包SOURCE_MANIFEST.json",
+      "file_disposition": "v1.4.8现有发布保留；本次不创建备份。"
+    },
+    {
+      "version": "v1.4.10",
+      "release_date": "2026-10-05",
+      "summary": "裁决中心并入小八监看中心：裁决后端由监看中心按需拉起，原 8797 独立页面与常驻 LaunchAgent 停用；doctor 的配置一致性检查改为比对运行中的裁决后端；调用入口与运维文档改为新的裁决入口；知识索引按价值文件现状重建。",
+      "tests": {
+        "source": "见本次独立验收与RELEASE.json"
+      },
+      "files_manifest_sha256": "见发布包FILES.sha256",
+      "source_manifest_sha256": "见发布包SOURCE_MANIFEST.json",
+      "file_disposition": "v1.4.9现有发布保留；本次不创建备份。"
+    },
+    {
+      "version": "v1.5.0",
+      "release_date": "2026-10-08",
+      "summary": "减法版本：移除 Headroom 本机代理、CC Switch 网关、旧独立审核网关（8766）以及已停用的 Codex/Claude 后台与其优先路由、隔离路由代码；后台只剩 agy_review 与 dsh_review，各自直连本地桌面 CLI。doctor 少五个已无对象的检查项；install-service 的安装前闸门改看本地路由。新增只读诊断 build_knowlp_index.py --diagnose。测试文件按主题重新命名和归并，不再有按补丁命名的测试文件。",
+      "tests": {
+        "source": "见本次独立验收与RELEASE.json"
+      },
+      "files_manifest_sha256": "见发布包FILES.sha256",
+      "source_manifest_sha256": "见发布包SOURCE_MANIFEST.json",
+      "file_disposition": "v1.4.10现有发布保留；本次不创建备份。"
+    },
+    {
+      "version": "v1.5.1",
+      "release_date": "2026-10-10",
+      "summary": "经验笔记改用可读文件名（标题加任务编号前 8 位），新增 memory-rename-notes 给已有笔记改名并补记路径；第二大脑的目录、根笔记、索引目录三个名字去掉版本号（第二大脑、00_小八AgentOS.md、knowlp）；DSH 单轮输出达到上限归为外部原因，不再判成候选有问题、不再把后台锁在修复中；入口技能卡与私人助理 AGENTS.md 的重复项收敛；测试里的旧占位后台名换成现名。后台拓扑、成功门槛 2、数据库 schema=7 均不变。",
+      "tests": {
+        "source": "见本次独立验收与RELEASE.json"
+      },
+      "files_manifest_sha256": "见发布包FILES.sha256",
+      "source_manifest_sha256": "见发布包SOURCE_MANIFEST.json",
+      "file_disposition": "v1.5.0现有发布保留；本次不创建备份。"
+    },
+    {
+      "version": "v1.5.2",
+      "release_date": "2026-10-10",
+      "summary": "候选：保留审核标题并禁止自动备份；审美技能桥接与两篇固定笔记生成；退役同伴自动修复，保留证据冻结和用户恢复；预算失败不污染后台健康；标题围栏/括号/40字符词边界及运行/构包八标记门槛补强。正式审核、构包与提升尚未执行，历史测试经验保持退役。",
+      "tests": {
+        "source": "见工作区冻结证据与最终RELEASE.json；离线通过不代表正式验收"
+      },
+      "files_manifest_sha256": "见发布包FILES.sha256",
+      "source_manifest_sha256": "见发布包SOURCE_MANIFEST.json",
+      "file_disposition": "保留现有发布和用户数据；本次不创建备份。"
+    },
+    {
+      "version": "v1.5.3",
+      "release_date": "2026-10-11",
+      "summary": "候选：目标架构路线第 1 步，入口补写 B09/B19/B20；24 条底线测试标记；真实候选哈希测试；只读资产盘点；约束扣留期间禁止补登记经验候选。正式审核与切换尚未执行。",
+      "tests": {
+        "source": "以候选冻结后的测试与独立验收回执为准；本条不表示已通过"
+      },
+      "files_manifest_sha256": "见最终发布包 FILES.sha256；候选阶段未构包",
+      "source_manifest_sha256": "见候选 SOURCE_MANIFEST.json；最终以发布包为准",
+      "file_disposition": "现行 v1.5.2 保留；本次不创建备份。"
+    },
+    {
+      "version": "v1.5.4",
+      "release_date": "2026-10-12",
+      "summary": "候选：目标架构第2步甲，包内固定切换命令、B11绑定回归、底线交叉标记和只读盘点分类。DeepSeek终态禁令、发布前门禁及经验发布恢复留紧接下一版单独审查。",
+      "tests": {
+        "source": "见冻结后全量测试及AGY/DSH独立审查证据；本条不代表已上线"
+      },
+      "files_manifest_sha256": "见最终发布包FILES.sha256",
+      "source_manifest_sha256": "见候选SOURCE_MANIFEST.json",
+      "file_disposition": "保留既有v1.5.3及用户数据；不新建备份。"
+    },
+    {
+      "version": "v1.5.5",
+      "release_date": "2026-10-12",
+      "status": "candidate",
+      "summary": "限定集成终态重登记禁令、发布前同哈希双批准绑定、失败恢复与受限丙；人工单对象核对及持久清单，待核对不阻断接单/切换/发布。schema7及非终态语义不变。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.5.4限定集成；不自动清理保留物，不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.5.6",
+      "release_date": "2026-10-13",
+      "status": "candidate",
+      "summary": "发布分档：档位由上一版包内的工具和规则按改动路径算出（补丁、常规、迁移），只能由人调高。补丁档不过两个后台，由构包实跑全量测试；常规档与迁移档的验收要求不变。新增数据库结构指纹测试。分块验收未做。schema7不变。本版自身按现行全套验收。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.5.5；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.0",
+      "release_date": "2026-10-13",
+      "status": "candidate",
+      "summary": "第二大脑脱钩：发布只生成规则与发布状态两类笔记（29篇），方法与知识、工作流、资产与索引、能力与技能四个分支下的26篇交还笔记库，原地保留，此后直接修改不影响发布。技能卡与价值文件索引改由 content-notes-sync 从两份内容索引生成。切换时只有列入随包清单的笔记才允许不再生成。技能与价值文件仍在包内。schema7不变。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.5.6；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.1",
+      "release_date": "2026-10-13",
+      "status": "candidate",
+      "summary": "技能与价值文件索引出包：技能实体在 私人助理/skills，价值文件索引在 私人助理/系统/价值文件索引，运行包不再含 skills 与 knowledge 两个目录，两份索引不再写软件版本号。改技能不发版：在草稿里改，两个后台审过后用 skill-publish 发布；改价值文件用 knowledge-index-rebuild。切换时由三条带编号的配置步骤把三个内容路径指到固定位置。schema7不变。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.0；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.2",
+      "release_date": "2026-10-17",
+      "status": "candidate",
+      "summary": "技术审计与经验候选分流；方法类候选初审后以任务卡组织真实隔离试验和AGY/DSH独立验证，结果关联原卡，用户终审后沿用原敏感检查及索引发布。数据库仍为schema 7；旧候选不批量迁移；核心切换与包外裁决适配安装均由用户终端执行，不创建备份。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.1；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.3",
+      "release_date": "2026-10-19",
+      "status": "candidate",
+      "summary": "核心解释器从系统 Python 3.9.6 改为私人助理/配置下的 Python 3.14.7：启动器、两个入口脚本、笔记索引重建与构包统一使用固定的 3.14 解释器；经验试验沙箱放行该解释器安装目录的只读访问；doctor 报告当前解释器。数据库与配置结构不变。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.2；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.4",
+      "release_date": "2026-10-20",
+      "status": "candidate",
+      "summary": "架构第 4、5 步：策略进化退役（代码与 7 个命令退役、裁判不再收权重、24 个评估用例转为离线测试；6 张策略表只读保留，数据库结构版本仍为 7，可退回）；四处规则矛盾的文字收口、名不副实的测试改名、B01/B04/B24 底线补测试与标记、B07 如实记为靠自觉。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.3；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.5",
+      "release_date": "2026-10-25",
+      "status": "candidate",
+      "summary": "备用后台 qodercli（主后台不可用时公开留痕补位）；AGY、Qoder 改用各自 CLI 里选定的模型；三个后台共用连续 300 秒无进展等待；切换脚本可在旧版后台线路读不到时切换；以及 2026-10-20 全面检查的修复：install-service 不再自行备份（数据库已是当前结构时不碰，需要迁移时须用户加 --backup-database 明确授权；服务配置原内容只留在内存里用于回滚）；切换成功后把发布目录设为只读，doctor 报告是否只读；包内数据库连接显式关闭。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.4；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.6",
+      "release_date": "2026-11-02",
+      "status": "candidate",
+      "summary": "Agent 池收口三件事：节点可修改（入口、模型、类型改完要重测才派活；掉线时限可改，不用重测）；接入口不锁版本（入口路径带版本目录或版本号只提醒，仍允许保存，模型可留空）；Worker 迁到 Agent 池，不再有默认审查节点（谁审查、谁协作由用户在池里建，旧配置里的固定后台名字只作历史资料，不参与派活）。要审查的任务在有两份独立结论之前不入队，切换后须先建好节点。宿主补票结算：合格的 FAIL、NEEDS_INFO 照样结算为 completed，verdict 写进来源记录和结果开头，不伪造成 PASS；要进初审的新经验走宿主补票时接上同一条候选路径与同一套门禁，宿主不代批经验。发布声明的前置源码清单哈希改为已上线 v1.6.5 的值；本版不新增切换步骤。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.5；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.7",
+      "release_date": "2026-11-03",
+      "status": "candidate",
+      "summary": "修 v1.6.6 上线后真实使用中发现的问题：冻结任务恢复后失败那一侧能重跑（每次恢复开新记录）；冻结任务可以放弃（task-abandon，页面有放弃按钮），排队任务可以取消（task-cancel）；监看中心页面文字跟上 Agent 池的做法。发布声明的前置源码清单哈希改为已上线 v1.6.6 的值；本版不新增切换步骤。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.6；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.8",
+      "release_date": "2026-11-06",
+      "status": "candidate",
+      "summary": "Agent 池遗留问题收尾，裁决中心补缺口：节点测试期限取掉线时限（上限 300 秒）、失败保留脱敏错误尾部、失败分类只看诊断文字；发布验收接受“1 个池节点＋1 个宿主”补票；退役内置 WorkBuddy 引擎；经验待复验能恢复、驳回后归档、只检索命中不再连带降级；裁决中心序号角标、已退回的不能重复退回；监看中心加任务卡页。发布声明的前置源码清单哈希改为已上线 v1.6.7 的值；本版不新增切换步骤。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.7；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.9",
+      "release_date": "2026-11-08",
+      "status": "candidate",
+      "summary": "v1.6.8 没有单独上线，并入本版。包含 v1.6.8 全部内容（节点测试期限与失败诊断、发布验收接受宿主补票且池节点票也须 PASS、退役内置 WorkBuddy 引擎、经验待复验恢复与归档、裁决中心序号角标与不可重复退回、监看中心任务卡页），另加：干活分在任务结算时自动记、择优按角色并给新节点留位、价值分判定线接通；正式经验复用分（晋升机制）与按分检索；正式经验进裁决中心（复用改动终审、长期未用确认）。无数据库结构变更，不新增切换步骤；前置源码清单哈希为已上线 v1.6.7 的值。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.7；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.10",
+      "release_date": "2026-11-09",
+      "status": "candidate",
+      "summary": "热修：v1.6.9 上线后普通多节点任务在新经验候选暂存时因“新经验回执必须有唯一的0–10价值评分字段”失败（卡 51 的价值分把普通任务的节点回答当评分来源）。改为评分来源沿用卡 55 的 requires_review_vote：只有宿主审查／宿主补票／发布验收任务的池票才按审查回执取评分，普通任务无审查评分时候选按 v1.6.7 旧路径交用户初审并记 memory.value_unscored。无数据库结构变更，不新增切换步骤；前置源码清单哈希为已上线 v1.6.9 的值。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.9；不创建备份，用户终端切换。"
+    },
+    {
+      "version": "v1.6.11",
+      "release_date": "2026-11-09",
+      "status": "candidate",
+      "summary": "小修与评分作废（卡 59、卡 60）：干活分手动更正增加 outcome=void，作废样本不计入周分、样本数、成功率与择优，不能借作废把失败改成 +1；发布验收任务改用快照里的显式标记 review_context.release_acceptance（缺字段的旧快照才兼容题面双标记），memory.value_unscored 记录真实原因；缺候选修复分支检查插入结果；构包判票 PASS 与 NEEDS_INFO 并存不算通过；记忆索引链接逐行精确匹配；放弃/取消任务的恢复通知不再列为待处理；审查派发软失败最多自动重派一次；页面安装清单 before 对齐已上线 v1.6.10；仓库级测试禁止 __main__ 之后定义；监看中心仓库副本收回线上 Agent 池、portprobe、Key 绑定等改动。无数据库结构变更，不新增切换步骤；前置源码清单哈希为已上线 v1.6.10 的值。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.10；不创建备份，切换由主力在本机终端按授权执行。"
+    },
+    {
+      "version": "v1.6.12",
+      "release_date": "2026-11-09",
+      "status": "candidate",
+      "summary": "共用工作日台账（卡 62）：从 SQLite 生成每日台账、_索引.jsonl、接续清单和总目录，只作阅读视图，可随时重建，用户清理工作区不影响记录；session-start 与接入口 start_workday 改用同一生成器；另修 v1.6.11 审查员的非阻断项（派审事件不再顶掉条目 updated_at、页面警告测试直接断言、B4 结果哈希回库重算、通知过滤共用函数、未评分原因变化时追加事件）。无数据库结构变更，不新增切换步骤；前置源码清单哈希为已上线 v1.6.11 的值。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.11；不创建备份，切换由主力在本机终端按授权执行。"
+    },
+    {
+      "version": "v1.6.13",
+      "release_date": "2026-11-10",
+      "status": "candidate",
+      "summary": "Agent 池节点思考强度（卡 66）：节点新增可选字段 reasoning_effort，Qoder 传 --reasoning-effort（Extra High 为 xhigh），CodeBuddy 传 --effort；按白名单校验，纳入调用摘要；未设置的旧节点命令参数与调用摘要不变。另修卡 65 复核遗留：临时文件清理、接入口回执提交后入队、CLI 单独报告本地检查失败、台账模块导入保护、两条测试改为真实断言。无数据库结构变更，不新增切换步骤；前置源码清单哈希为已上线 v1.6.12 的值。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.12；不创建备份，切换由主力在本机终端按授权执行。"
+    },
+    {
+      "version": "v1.6.14",
+      "release_date": "2026-11-10",
+      "status": "candidate",
+      "summary": "检索热路径索引（卡 68）与监看中心脱离会话启动、台账小修（卡 69）：events 新增两个幂等复合索引（结构版本仍为 7，schema 指纹变化，走迁移档），formal_review 查询改写为可用索引；事件链校验仍每次全量，增量缓存因削弱防篡改已撤回；监看中心启动脱离调用方会话；台账只把 locked/busy 视为瞬时竞争，fsync 失败也清理临时文件。前置源码清单哈希为已上线 v1.6.13 的值。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.13；不创建备份，切换由主力在本机终端按授权执行。"
+    },
+    {
+      "version": "v1.6.15",
+      "release_date": "2026-11-11",
+      "status": "candidate",
+      "summary": "监看启停统一配置端口（卡 75A）；接入口提交后待登记恢复、库内死信保留与显式重试、稳定意图 reference_id 与同事务 workday.reference_acked 持久确认（卡 75C）；75B 为外部发版准备工具参数化，不进包内运行。无数据库结构版本变更。前置源码清单哈希以正式冻结时重建为准。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.14；不创建备份，切换由主力在本机终端按授权执行。"
+    },
+    {
+      "version": "v1.6.16",
+      "release_date": "2026-11-18",
+      "status": "candidate",
+      "summary": "方法经验证据分流与九项审查缺口收口（方案A）：主动召回与待验证只读建议、三路线证据与受控多模态材料、动态池无固定席位替补与三态回执、价值评分准入不毁原任务结果、双保险交付确认与撤回冲正、总览四大运营投影与 B09 同库核验、确定性发版预检与运行代码/纯文档清单解耦及四套并行测试。核心数据库结构版本保持 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.15。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.15；不创建备份，切换由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.17",
+      "release_date": "2026-11-22",
+      "status": "candidate",
+      "summary": "候选版本（隔离夹具示例，尚未发布）：诊断口径字段与宿主补票选择规则——报告新增池内就绪节点与入选席位字段、区分任务掉线与节点测活期限；同源重复节点不再阻断独立未参与宿主补第二票，两份独立意见标准不放宽。日期仅为隔离夹具示例，不是实际发布日；本条措辞明确为候选，正式发布日与源码清单哈希须在冻结后按发版流程重写。",
+      "tests": {
+        "source": "以本候选RELEASE.json同源验收记录为准（候选，尚未产生）"
+      },
+      "files_manifest_sha256": "以本候选FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本候选SOURCE_MANIFEST.json为准",
+      "file_disposition": "候选记录（夹具示例）：基于本机v1.6.16 r9；日期作隔离示例，尚未发布；不创建备份，切换由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.18",
+      "release_date": "2026-11-23",
+      "status": "candidate",
+      "summary": "监看安全与前端体验收口（DOM 令牌启动清除、监看重启后 403 Command+R 友好提示、抽屉 300/90 秒双口径对齐、旧 6 列历史线路表默认折叠）；核心价值待审受控派审与只读 CLI --json/权限对齐；Wave 1 三则实测缺陷修复（回执证据锚点兼容、敏感词误杀收窄、cli_failed 退出码可观测）；第二大脑当前态与 RELEASE.json 全面去旧双后台残留；发版静态预检、并行 4 套回归、审查失败分级隔离重试与增量收敛熔断、5 路径 30 秒内前端冒烟。核心数据库结构版本保持 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.17。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.17；不创建备份，切换与 UI 同步由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.19",
+      "release_date": "2026-11-24",
+      "status": "candidate",
+      "summary": "Wave 3 单源架构收敛与 Wave 4 长期可维护性重构：顶层 monitor/ 确立为唯一监看权威源码，构包与清单自动投影至 review_ui_assets/ 与 xiaoba_monitor_shared/，消除历史快照目录与重复源码；收编 75P/75Q/75R 发版编排工具至 scripts/release_pipeline/ 并新增仓库入口 START_HERE.md；新增初审别名 initial（完全兼容旧名 delivery）、显式区分 legacy_reuse_count 与 formal_reuse_score、CLI 帮助四类分组；历史只读兼容统一收口至 legacy_compat.py，明确 Schema 7 六张退役表占位定案；模块化拆分 cli.py（cli_groups/ 四模块）、orchestrator.py run_once()（四阶段方法）、store.py（四 Mixin 模块）与 xiaoba_review/review_store.py（store.py 保持同对象别名）；拆出监看前端外链脚本 monitor-keypool.js 与 monitor-review-center.js 并由 SystemModule 精确同源 CSP 放行（UI 清单增至 12 项），monitor_core/lifecycle.py 显式冻结。数据库结构版本保持 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.18。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.18；不创建备份，切换与 UI 同步由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.20",
+      "release_date": "2026-11-24",
+      "status": "candidate",
+      "summary": "热修（卡 66 思考强度遗漏修复）：修复 agent_pool.resource_plan() 生成开放审查与待价值评分冻结任务卡时漏写 reasoning_effort 导致设置了思考强度的节点（如 CodeBuddy=high、Qoder=xhigh）执行必报“冻结任务卡与当前节点配置不符”的缺陷；同步加固 backends.execute() 双向核对，确保冻结后修改或清空思考强度仍被严格拦截。新增 2 项回归测试覆盖 resource_plan 与 execute 门禁。无 UI 资产变更，数据库结构版本保持 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.19。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.19；不创建备份，切换由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.21",
+      "release_date": "2026-11-24",
+      "status": "candidate",
+      "summary": "热修（隔离只读副本证据引用映射与派工状态文案优化）：修复 CLI 审查节点遵循派工卡约束如实引用隔离区只读副本（任务记录/<记录>/材料/...）时被 parse_review_receipt() 与 agent_workspace.workday_inputs() 误拒为“证据引用未匹配任务卡”的缺陷；在 workday.py 统一归口 SHA-256 校验后的只读副本路径映射（兼容绝对/相对路径、反引号与中英文行号后缀），同时保护未列于 card.evidence_refs、篡改/符号链接及仅引用派工卡的反伪造边界，并覆盖 CliWorklogResource.run() 与 run_task()。同步将监看中心待价值评分 started 状态标签由“派工中断或待续”修正为更准确的“评分进行中或待续”（仅更新 1 项 UI 资产 monitor-review-center.js）。数据库结构版本保持 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.20。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.20；不创建备份，切换、UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.22",
+      "release_date": "2026-11-24",
+      "status": "candidate",
+      "summary": "热修（审查派工卡证据引用模板明确化与带注释合法路径安全提取）：修复 workday.py 派工卡模板中“证据引用: 实际检查的证据”与“重复经验: 可空”表述模糊导致部分审查节点（如 Qoder、CodeBuddy）写出纯中文描述句或给真实路径加前缀/括号注释而被拒的问题；模板明确要求证据引用仅逐字写文件路径、无重复时留空或填“无”，同时在 normalize_review_evidence_refs() 中新增受控的 _extract_annotated_refs()，仅当行内全部绝对路径均属于本轮已校验白名单或派工卡且无未列路径/后缀篡改时才提取规范路径。新增 3 项回归测试覆盖正反例与模板约束。无 UI 资产变更，数据库结构版本保持 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.21。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.21；不创建备份，切换与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.23",
+      "release_date": "2026-11-30",
+      "status": "candidate",
+      "summary": "监看中心两项操作修复（基于 v1.6.22 基线单提补丁，仅含本两项及发版元数据）：① 裁决中心「Agent 池独立审查材料」支持从同版本审查材料直接打开原卡可用操作区（待初审进入裁决区、已初审待验证进入原卡可用操作区）或已办结原卡结果页，按完整候选编号与正文 SHA-256 绑定，旧版材料或正文已变更时阻断误裁决并提示核对新版；② 监看中心「任务卡」页支持顶部八项状态精确点击筛选，历史卡单列不混入台账完成统计，详情页按当前状态提供发卡、回执核对、退回、重发和完成登记并带乐观版本并发保护。包外 UI 清单由 12 项扩充至 14 项（新增 monitor_taskcards.py 与 monitor_taskcards_routes.py），共 4 项监看资产变更随 review-ui-install 同步。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.22。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.22；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.24",
+      "release_date": "2026-11-30",
+      "status": "candidate",
+      "summary": "稳健收敛第一批修复（基于已上线 v1.6.23 基线 d7b2da15，融合 14 文件隔离验证补丁、开发工作树有效改动、O1/O2/O7 及 skill-publish 跨周池席位修复）：① 价值评分默认运行器与批量状态机修复（R2）：实装 ReviewStore -> BackendRegistry -> AgentPool 及 finally: backends.close()，派工事件统一走 store.record_value_review_dispatch，CLI 批量支持混合非成功态 incomplete 与中断 unattempted_count 并返回非零退出码；② 价值评分 NEEDS_INFO 跨入口首次返回与防重派收口（O1）：CLI/Worker 与 HTTP 在读取队列前先完成收件箱投递 deliver()，首次返回即准确给出 needs_info，裁决中心显示「待补材料」与「查看审查意见」链接并阻止重复派工；③ Worker 审计与运行记录租约核验加固（R1 部分）：start_agent_run、finish_agent_run、complete_audit 与结算前异常恢复核验运行态及有效租期；④ 监看总览计数与历史拓扑标题修正（O5/O8/O9）：首页 KPI 改为池节点测试通过/启用（5/5）与权威裁决队列（25），断连或不可读统一置 —，拓扑标题改为「历史双后台拓扑 · AGY + DSH」，UI 清单将 xiaoba-monitor.html 与 monitor-review-center.js 的 before_sha256 精确绑定线上 v1.6.23；⑤ 技能发布审查席位与独立性门禁修复：skill-publish 改为核验当前全部就绪审查池节点中至少两份彼此独立来源的 PASS 回执并绑定冻结审查名单与作者/协作排除集，消除跨周换榜误拒合法双审任务的问题；⑥ 发版生成区规则文案与盘点脚本对齐（O2/O7）：移除第二大脑生成模板中固定 qodercli 补位、连续失败 2 次自动退役及早期静态计数快照，双端同步更新接口 SKILL.md，inventory_unregistered 识别 skills/index.json 的 directory/entrypoint，inventory_exclusions 移除已发布技能并登记原位保留工具。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.23。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.23；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.25",
+      "release_date": "2026-12-02",
+      "status": "candidate",
+      "summary": "稳健收敛第二批深水区加固（基于已上线 v1.6.24 基线 68babc4，补齐 2026-11-30 全库审查报告第二批状态机与身份契约）：① R1 剩余 6 个写事务租约围栏收口（store_tasks/store_memory/experience_workflow/orchestrator）：协作完成、失败结算、retry_or_fail 尝试号核验、freeze_task、hold_constraint_task 与 judge.breakdown/judge.decided 均在单事务内检查 (task_id, attempt, running, live lease) 并与业务事件同提交，同时保留宿主手工结算路径；② R10 长驻 Worker 异常精确释放租约（maintenance_ops/store_tasks/orchestrator）：新增 release_task_lease(task_id, attempt)，顶层异常仅释放本次持有的精确任务租约、认领前异常只记诊断不碰任何在途租约；③ O3 节点移除与 tmux 等待取消同事务化（agent_pool/resource_tmux）：先校验节点身份与修订号再在同事务内取消等待任务，过期修订与重复移除零副作用；④ O10 价值评分 HTTP 投影与前端诊断对齐 + doctor.memory_review 口径清理（xiaoba_review/monitor.py、monitor-review-center.js、health.py、config/agentos.json）：暴露 queue_status、脱敏 queue_error 与 allowed_actions，阻断项不展示派工按钮且后端拒绝派工，doctor.memory_review 明确 formal_auto_retirement=false 与 manual_final_review_only，随包配置移除遗留 retire_after_failed_reuses；⑤ R3 B09 共享配置字节摘要、数据库文件身份与进程世代一致化（config.py、health.py、server.py、review_backend.py、orchestrator.py、maintenance_ops.py）：捕获同路径换内容与数据库文件替换，统一 Worker 自动价值评分与普通认领的同一门禁；⑥ R4 审查指派世代、冻结卡哈希与回执单事务绑定及崩溃对账（review_store.py、backends.py、monitor.py、value_queue.py）：commit_backend_receipt 单事务接收并认定，reconcile_request 在重派前先对账待送 outbox、dead-PID 孤儿 running 与收票后未认定回执，拒绝旧世代迟到提交；⑦ R5 冻结任务恢复选席与新任务排序解耦（pool_dispatch.py、store_tasks.py、orchestrator.py、CLI task-resume --substitute）：恢复时按冻结身份保全有效已完成席位不受周榜换榜或后续模型改写影响，支持显式 --substitute 指定替补并写入 task.resume_roster_selected 选席理由事件。包外 UI 清单扩充至 15 项（新增 monitor_review_backend.py，同步更新 server.py 与 monitor-review-center.js）。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.24。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.24；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.26",
+      "release_date": "2026-12-04",
+      "status": "candidate",
+      "summary": "小八动效与视觉图鉴库正式并入小八监看中心（8799，基于已上线 v1.6.25 基线 1178bbb）：① 新增 monitor/monitor_core/modules/atlas.py（AtlasModule），纯静态同源托管 私人助理/工具/小八动效与视觉图鉴库 于 /atlas/，零额外进程与端口、免重启实时读盘、严格本地 CSP（default-src 'none'，script-src 仅允许同源 /atlas/，无内联脚本与外链）、拦截路径穿越与隐藏文件并上报健康状态；② monitor_core/config.py 默认配置新增 atlas.dir（../小八动效与视觉图鉴库），xiaoba_monitor.py 注册 AtlasModule，monitor_core/modules/system.py 主页面 CSP frame-src 放行同源 /atlas/；③ xiaoba-monitor.html 与 monitor-review-center.js 新增「动效图鉴」标签页（#atlas），内嵌 /atlas/?embedded=1 透明透底融合监看中心海洋液态玻璃背景、自动同步主页面深海/浅海主题与指针追光、提供重新载入与单独窗口打开并接入 /api/health 模块健康状态；④ 包外受管 UI 清单由 15 项扩充至 17 项（新增 monitor_atlas.py 与 xiaoba_monitor.py，同步更新 monitor_config.py、monitor_system.py、xiaoba-monitor.html、monitor-review-center.js 共 6 项），并将 工具/小八动效与视觉图鉴库 登记进 inventory_exclusions.json。数据库结构版本保持 schema 7，不新增切换步骤；前置源码清单哈希绑定已上线 v1.6.25。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.25；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.27",
+      "release_date": "2026-12-10",
+      "status": "verified_immutable",
+      "summary": "三项日常链路与审查体验升级（基于已上线 v1.6.26 基线 64284ef）：① 建议命中账、执行者核对回执与中文否定词召回过滤（advice_ledger.py、pending_matching.py、bridge.py、cli.py、cli_groups/{daily_ops,memory_ops,parser_spec}.py、delivery.py、docs/EXPERIENCE_LOOP.md）：沿既有 events 事件链登记 memory.advice_hit_recorded 与 memory.advice_disposition_recorded，提供 memory-advice-record 与只读 memory-advice-view 并在 show、task-delivery-view、receipt-log 挂载 advice_dispositions；排除同一小句内明确中文偏好否定词并记入 negated_keywords；严格按命中路由/任务分域与审查隔离，恒标 counts_as_formal_reuse=false、normal_retrieval=false，绝不改写候选状态或替代人工裁决；② 监看中心总览今日运行台账真实字段与正式复用排名空态/异常态分离（monitor/monitor_core/modules/overview.py、monitor/xiaoba-monitor.html）：今日运行台账改为五列表格区分任务、真实结果、执行者（缺失写未记录执行者）、完成时间（缺完成证据写未记录，不用更新时间或作者补位）与尝试次数单列；正式复用排名显式输出 state（ok/empty/degraded/error）区分空态与读取/校验异常，断连清空 State.ops；包外受管 UI 清单保持 17 项，仅 monitor_overview.py 与 xiaoba-monitor.html 两项从 v1.6.26 升级（归档 review-ui-v1.6.26.json）；③ 双审材料按阶段「下一步由谁处理」、原卡操作授权与旧哈希阻断（development/review-ingress/xiaoba_review/review_store.py、native-center.js）：decision_materials() 同只读连接复用 trial_summary() 投影权威 validation 字段（异常 fail-closed 降级 available=false），前端精确区分待初审、待关联/待启动、验证中、已暂停、待用户确认依据、待补材料、待应用验收证据、验证受阻与可终审状态，以 candidate_action 为唯一原卡操作授权，旧版本材料阻断触发新版裁决。数据库结构版本保持 schema 7，不新增表、列、索引或切换步骤；前置源码清单哈希绑定已上线 v1.6.26。",
+      "tests": {
+        "source": "以本版RELEASE.json同源验收记录为准"
+      },
+      "files_manifest_sha256": "以本版FILES.sha256为准，避免自引用",
+      "source_manifest_sha256": "以本版SOURCE_MANIFEST.json为准",
+      "file_disposition": "基于已上线v1.6.26；不创建备份，切换、包外 UI 同步与监看中心重启由用户在终端按授权执行。"
+    },
+    {
+      "version": "v1.6.28",
+      "release_date": "2026-12-13",
+      "status": "verified_immutable",
+      "summary": "核准待评分文件归属，统一重复经验字段与冲突处理，逐项验证 17 个界面资源的跨版前驱。",
+      "tests": {
+        "source": "以本版 RELEASE.json 绑定的同稿验收记录为准"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱为 v1.6.27。保留既有部署历史，包外界面核对 17 个目标，仅更新两项。由用户本人执行生产切换。"
+    },
+    {
+      "version": "v1.6.29",
+      "release_date": "2026-12-14",
+      "status": "verified_immutable",
+      "summary": "工作卡公共规则、独立选席和增量复审，节点故障分流、冷却与告警，监看模型来源与切换前核验。",
+      "tests": {
+        "source": "以同稿测试及独立验收回执为准"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.28，保留历史部署步骤及双审，切换前关闭监看并演练，由用户本人切换。"
+    },
+    {
+      "version": "v1.6.30",
+      "release_date": "2026-12-15",
+      "status": "verified_immutable",
+      "summary": "只读底线监管、创作证据预览与业务检索、审查入口同源复核和第二席重选。保留双审和现行双阶段批准。",
+      "tests": {
+        "source": "以同稿四套回归、判定表与独立验收回执为准"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.29。保留历史部署步骤，数据库结构 7，界面核对 17 项、预期更新 4 项。本人切换，切换后独立回验。"
+    },
+    {
+      "version": "v1.6.31",
+      "release_date": "2026-12-17",
+      "status": "candidate",
+      "summary": "监看中心统一管理音效匹配服务，界面安装核对扩展到 20 项，派工卡仅折叠完全相同的长指令。保留双审及原工具管理入口。",
+      "tests": {
+        "source": "以同稿四套回归、专项复验和独立审查回执为准"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.30。数据库结构 7，历史部署步骤不变。20 项界面核对，替换 3 项、新增 2 项。由用户本人切换。"
+    },
+    {
+      "version": "v1.6.32",
+      "release_date": "2026-12-17",
+      "status": "candidate",
+      "summary": "候选：安装预览、数据库版本保护、内容笔记同步与回执、检索错误区分、生命周期审计和任务冻结恢复；不改变 Agent 池或第二大脑路径。是否通过验收及正式切换以同源证据和发布索引为准。",
+      "tests": {
+        "source": "本版同一候选源码摘要绑定的四套回归、专项演练和独立验收回执；此处不预写测试结果"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.31。保持数据库结构 7 和既有部署步骤；不自动备份或切换，由用户本人在正式验收通过后决定。"
+    },
+    {
+      "version": "v1.6.33",
+      "release_date": "2026-12-18",
+      "status": "candidate",
+      "summary": "回执受阻分类、笔记并发写入、旧 KnowLP 全文故障、索引中断保护、安装回验、输入与材料预检，以及构包回归绑定。",
+      "tests": {
+        "source": "以后续同一冻结源码的实际运行与独立双审为准；不预填已验收"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.32。保持数据库结构 7 和已执行部署步骤；历史驳回只做单项核对，不自动移动，不自动安装。"
+    },
+    {
+      "version": "v1.6.34",
+      "release_date": "2026-12-18",
+      "status": "candidate",
+      "summary": "区分材料错误与节点故障，减少空闲写事务，修正清单异常显示，保护失效审查请求并防止同笔评分在刷新时重复提交。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.33。沿用数据库结构 7 和四个已执行部署步骤。保留历史失效和驳回记录，不自动重派或代为批准。"
+    },
+    {
+      "version": "v1.6.35",
+      "release_date": "2026-12-19",
+      "status": "candidate",
+      "summary": "补齐开放审查席位 1/2 内联更换节点与冲突链接、错误首行摘要、AGY 预检 EOF 保活、backend_failed 诊断留存、裁决中心左侧联动与确认框置顶折叠、今日台账直办投影、周评分模型改名等价汇总、正式经验复用一步登记 CLI，并全面落地 v7 Spatial Liquid Glass（Studio Pearl / Obsidian Aurora）双态光学玻璃界面与全屏创作工作台。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.34。沿用数据库结构 7 和四个已执行部署步骤；图鉴库外部 CSS 暂存于工作区 atlas-v7，切换后按说明引入。"
+    },
+    {
+      "version": "v1.6.36",
+      "release_date": "2026-12-20",
+      "status": "candidate",
+      "summary": "升级监看中心玻璃材质与动态光影。按任务名称、执行者和状态图形化展示，补齐系统提示与审查信息的简体中文，并区分服务中断和演示状态。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.35。沿用数据库结构 7 和四个已执行部署步骤。仅更新监看页面和配套显示脚本。"
+    },
+    {
+      "version": "v1.6.37",
+      "release_date": "2026-12-20",
+      "status": "candidate",
+      "summary": "监看中心接入四款官方产品图标（支持多人任务和深浅色），整合 KnowLP v3.0.12 被动检索轨迹洞察（调用方标记、索引与切版快照排除运行时轨迹日志、只读热点与零命中盲区投影并隔离健康探针），并收口 skill-review-prompt 的 FINAL_ACCEPTANCE 结论契约。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.36。沿用数据库结构 7 和既有四个部署步骤。受管界面更新监看主页与运行总览模块。"
+    },
+    {
+      "version": "v1.6.38",
+      "release_date": "2026-12-21",
+      "status": "candidate",
+      "summary": "修复 KnowLP v3.0.12 检索期间追加 trajectory.jsonl 触发 memory.py:_index_revision 误报索引变化降级的问题，抽取共享运行时日志排除常量并统一 --caller 32 字符截断口径；无监看界面文件变动。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.37。沿用数据库结构 7 和既有四个部署步骤。20 个受管监看界面文件零变动。"
+    },
+    {
+      "version": "v1.6.39",
+      "release_date": "2026-12-22",
+      "status": "candidate",
+      "summary": "吸收 in-toto、Prow/Tide、Gerrit、CyberSlots、LangGraph 与 Temporal 架构思想落地四处核心接线（受管技能结构化回执直通、单一判票源与结算前门检、结算与计分绑定选定运行号、单席恢复保护有效否决），并合入裁决中心「独立审查材料」只读分组、已办结默认折叠、四类筛选、一键收起与节点可读名展示。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.38。沿用数据库结构 7 和既有四个部署步骤。20 个受管监看界面文件零变动。"
+    },
+    {
+      "version": "v1.6.40",
+      "release_date": "2026-12-23",
+      "status": "candidate",
+      "summary": "监看中心接入 v3.5 液态玻璃和四态极光时钟，修复队列底部裁切与滚动条贴边。统一受管技能双审回执的运行号、席位和页眉校验，补齐独立审查历史提醒的复核与链接校验。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.39。沿用数据库结构 7 和既有四个部署步骤。20 个受管监看界面文件只变化 xiaoba-monitor.html。"
+    },
+    {
+      "version": "v1.6.41",
+      "release_date": "2026-12-24",
+      "status": "candidate",
+      "summary": "裁决队列刷新时保持滚动位置和键盘焦点。监看中心的限定颜色、间距、圆角、滚动槽和静态图标可以通过可复算的视觉数据走补丁档。界面脚本、数据与裁决变更仍走双审。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.40。沿用数据库结构 7 和已有四个部署步骤。20 个受管文件中更新 xiaoba-monitor.html 与 monitor-review-center.js。"
+    },
+    {
+      "version": "v1.6.42",
+      "release_date": "2026-12-24",
+      "status": "candidate",
+      "summary": "监看中心采用定版桌面界面，修复拖动、导航、拓扑连线和导演台布局。后续监看中心纯界面变更走免双审补丁，涉及核心逻辑、数据或权限的改动继续独立双审。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.41。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新监看首页和前端脚本，导演台配套核验。"
+    },
+    {
+      "version": "v1.6.43",
+      "release_date": "2026-12-25",
+      "status": "candidate",
+      "summary": "修复监看中心裁决页切走返回底部滚动偏移、拓扑分组外框首载 R27.411 偏差与“已退回”分组标题键盘焦点；修复直办任务应用带 history_pack 交付时 validation_basis 提议事件字段契约并安全兼容既有历史事件。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.42。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新 xiaoba-monitor.html 与 monitor-review-center.js，导演台无变化。"
+    },
+    {
+      "version": "v2.0.0",
+      "release_date": "2026-12-25",
+      "status": "candidate",
+      "summary": "落地全链路三阶段性能优化与安全加固：单事务读快照验链复用与批量预取，监看与裁决轻重接口拆分、并发归并、探活配置指纹核对与查询前后双签名防旧缓存，以及 CLI 延迟加载、发布清单校验哈希复用、复用评分与工作日台账单遍聚合。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v1.6.43。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新 monitor_overview.py、monitor_review.py、workflow_query.py、server.py 与 monitor-review-center.js，导演台与 xiaoba-monitor.html 无变化。"
+    },
+    {
+      "version": "v2.0.1",
+      "release_date": "2026-12-25",
+      "status": "candidate",
+      "summary": "主运行目录与统一权威仓库收口为 /Users/suzhizhou/Documents/小八AgentOS 2.0：裁决中心 Center 动态跟随配置 project_dir 解析运行根（消除写死旧目录名），监看默认项目根、导演台安装脚本与盘点脚本同步对齐小八AgentOS 2.0并保留切换窗口平滑回退。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的测试记录和独立审查回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v2.0.0。沿用数据库结构 7 和四个部署步骤。20 个受管目标中更新 monitor_config.py 与 server.py 共 2 项，导演台与 xiaoba-monitor.html 无变化。"
+    },
+    {
+      "version": "v2.0.2",
+      "release_date": "2026-12-26",
+      "status": "candidate",
+      "summary": "清理根目录 README.md 早期历史候选草稿残留并按 2.0 统一目录架构精简重写说明文档（纯文档补丁档）。",
+      "tests": {
+        "source": "补丁档由正式构包实跑全量四套件回归测试核验。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v2.0.1。沿用数据库结构 7 和四个部署步骤。20 个受管监看与裁决目标全部无变化。"
+    },
+    {
+      "version": "v2.0.3",
+      "release_date": "2026-12-26",
+      "status": "candidate",
+      "summary": "清理剩余历史交接文档与旧版草稿措辞：移除 monitor/ 及 src/xiaoba_monitor_shared/ 下 3 份 2026 年 10 月旧交接说明文档，并更新 docs/EXPERIENCE_LOOP.md 现行规则措辞；零运行代码、配置与界面变更。",
+      "tests": {
+        "source": "验收结果以本版同一源码清单对应的四套件测试记录和独立双审回执为准。"
+      },
+      "files_manifest_sha256": "以本版 FILES.sha256 为准，避免自引用",
+      "source_manifest_sha256": "以本版 SOURCE_MANIFEST.json 为准",
+      "file_disposition": "前驱 v2.0.2。沿用数据库结构 7 和四个部署步骤。20 个受管监看与裁决目标及导演台全部无变化。"
+    }
+  ]
+}

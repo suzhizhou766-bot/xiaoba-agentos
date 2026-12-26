@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "asset": "agentos_config.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/agentos_config.py",
+      "before_sha256": "2f0d9ab39289beab18d37ea6339bb76eb90fab11d49d300b74cc35ee3e4fce69",
+      "after_sha256": "2f0d9ab39289beab18d37ea6339bb76eb90fab11d49d300b74cc35ee3e4fce69"
+    },
+    {
+      "asset": "monitor_config.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/config.py",
+      "before_sha256": "e4f7436667c09bb285a86b0f69f58d9a955533b158eb1e6de27048b67c386e73",
+      "after_sha256": "e4f7436667c09bb285a86b0f69f58d9a955533b158eb1e6de27048b67c386e73"
+    },
+    {
+      "asset": "monitor_overview.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/overview.py",
+      "before_sha256": "2e28ad01c09d3e2265ee7a46e0fcadcc04ec3889733e8b8dcb15e6c0f5ed9939",
+      "after_sha256": "a20f5c17ed03e9b1aeb08056b41907288b8c6f0dd664093ec92e84621be23f5e"
+    },
+    {
+      "asset": "monitor_review.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/review.py",
+      "before_sha256": "07d4e48f33d22b584d46eeb74d63b29574e1fedeb70291ec71201399b820f622",
+      "after_sha256": "07d4e48f33d22b584d46eeb74d63b29574e1fedeb70291ec71201399b820f622"
+    },
+    {
+      "asset": "monitor_review_backend.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/review_backend.py",
+      "before_sha256": "810fe500de77566f7a4ada5f760eb20b014e85df1c37f8af41b041627f845f0d",
+      "after_sha256": "810fe500de77566f7a4ada5f760eb20b014e85df1c37f8af41b041627f845f0d"
+    },
+    {
+      "asset": "monitor_system.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/system.py",
+      "before_sha256": "5f0c792a4c8062c107d20593502c2d8647a7d6241d1d9adcaa485c6a7290e25c",
+      "after_sha256": "5f0c792a4c8062c107d20593502c2d8647a7d6241d1d9adcaa485c6a7290e25c"
+    },
+    {
+      "asset": "monitor_web.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/web.py",
+      "before_sha256": "ee70eb1afba2f5c787d8e41e2587b56e5c48907b00289f302e04be1e70438345",
+      "after_sha256": "ee70eb1afba2f5c787d8e41e2587b56e5c48907b00289f302e04be1e70438345"
+    },
+    {
+      "asset": "workflow_query.py",
+      "base": "project",
+      "relative": "integrations/review-center/workflow_query.py",
+      "before_sha256": "63b7006fb9b543dc1a90c911ea89b93a5f384210d78b5a680fbec93fdbd389ff",
+      "after_sha256": "63b7006fb9b543dc1a90c911ea89b93a5f384210d78b5a680fbec93fdbd389ff"
+    },
+    {
+      "asset": "review_action.py",
+      "base": "project",
+      "relative": "integrations/review-center/review_action.py",
+      "before_sha256": "112c876008b767140cddba36b988c16f38fd9a6f5acf2dc9012f191b81c35c0b",
+      "after_sha256": "112c876008b767140cddba36b988c16f38fd9a6f5acf2dc9012f191b81c35c0b"
+    },
+    {
+      "asset": "server.py",
+      "base": "project",
+      "relative": "integrations/review-center/server.py",
+      "before_sha256": "8b775f38239bfd632f66e3083f913b5097d4d8ead331cef3c24ddf396453edaa",
+      "after_sha256": "bf15085e32e589424b155833b9683b9a2f879a9c8bb1192155e36c3156976946"
+    },
+    {
+      "asset": "xiaoba-monitor.html",
+      "base": "assistant",
+      "relative": "工具/小八监看/xiaoba-monitor.html",
+      "before_sha256": "91dd3b2521cf4367fa9ef22cf44b5c64ddc1b8dc13022b85498b1f2baec495b4",
+      "after_sha256": "45e12066e10248cc2771fb48043a8daf57521a7cb68761a7f504fbdff73cdb4f"
+    },
+    {
+      "asset": "monitor-keypool.js",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor-keypool.js",
+      "before_sha256": "7cf3683dd406dbd6b1de21cc4f46478f2cff8b85e377ca46528a841ea70f5d93",
+      "after_sha256": "7cf3683dd406dbd6b1de21cc4f46478f2cff8b85e377ca46528a841ea70f5d93"
+    },
+    {
+      "asset": "monitor-review-center.js",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor-review-center.js",
+      "before_sha256": "38bd2e2c483f18c6dd0715bc0f99b2b4251040d73dd4a4f6d870f20f0897b515",
+      "after_sha256": "36e9a43fb4db548262f4072aa39c9a741e57b91e883a0e2f6db68ac330e70711"
+    },
+    {
+      "asset": "monitor_taskcards.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/taskcards.py",
+      "before_sha256": "ad257120667786076828f548f7315e91a83c41da2a1d941321b4a00b33f87232",
+      "after_sha256": "ad257120667786076828f548f7315e91a83c41da2a1d941321b4a00b33f87232"
+    },
+    {
+      "asset": "monitor_taskcards_routes.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/taskcards.py",
+      "before_sha256": "5b5e9f169f92d0601a8c81ccc758b6ef88b0752373436c77068b6dc279063c95",
+      "after_sha256": "5b5e9f169f92d0601a8c81ccc758b6ef88b0752373436c77068b6dc279063c95"
+    },
+    {
+      "asset": "monitor_atlas.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/atlas.py",
+      "before_sha256": "8b5aa451c9f45b63f15ac7a7dac4cf303182b0b1f8b6d416b317558edf788bf1",
+      "after_sha256": "8b5aa451c9f45b63f15ac7a7dac4cf303182b0b1f8b6d416b317558edf788bf1"
+    },
+    {
+      "asset": "xiaoba_monitor.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/xiaoba_monitor.py",
+      "before_sha256": "fe8035c98060c6fdeef455f76351e86ea0cd13a7cb2c098c108063579fda06a0",
+      "after_sha256": "fe8035c98060c6fdeef455f76351e86ea0cd13a7cb2c098c108063579fda06a0"
+    }
+  ]
+}

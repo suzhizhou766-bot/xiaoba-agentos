@@ -1,0 +1,67 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="xiaoba-page-token" content="__TOKEN__"><title>小八运行监看 · 开放审查</title><style>
+:root{
+  --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB",sans-serif;
+  --font-mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --bg-base:#eef2f7;
+  --bg-mesh:radial-gradient(56% 52% at 14% 6%,rgba(169,214,255,.72) 0%,transparent 62%),radial-gradient(48% 52% at 86% 4%,rgba(214,200,255,.58) 0%,transparent 60%),radial-gradient(54% 48% at 78% 92%,rgba(178,238,228,.56) 0%,transparent 64%),linear-gradient(160deg,#f7f9fc 0%,#eaf0f7 52%,#f1f4f9 100%);
+  --glass:linear-gradient(155deg,rgba(255,255,255,.78),rgba(250,252,255,.50));
+  --well:rgba(15,23,42,.045);
+  --border:rgba(15,23,42,.09);
+  --ink:#0d1321;--muted:#526074;--accent:#0066e6;--accent-pill:linear-gradient(135deg,#1a73e8,#0058cc);--accent-ink:#ffffff;
+  --warn:#b45309;--warn-bg:rgba(245,158,11,.14);
+  --shadow:inset 0 1px 0 rgba(255,255,255,.95),0 14px 36px -18px rgba(15,23,42,.18);
+  font:14.5px/1.62 var(--font-sans);color:var(--ink);background:var(--bg-base);color-scheme:light dark;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg-base:#07090e;
+  --bg-mesh:radial-gradient(50% 48% at 18% 8%,rgba(30,96,180,.44) 0%,transparent 62%),radial-gradient(46% 48% at 84% 10%,rgba(102,58,178,.34) 0%,transparent 62%),radial-gradient(52% 48% at 72% 90%,rgba(14,130,150,.30) 0%,transparent 64%),linear-gradient(165deg,#0b0f19 0%,#07090f 55%,#05070c 100%);
+  --glass:linear-gradient(158deg,rgba(255,255,255,.10),rgba(255,255,255,.038));
+  --well:rgba(255,255,255,.058);
+  --border:rgba(255,255,255,.13);
+  --ink:#f4f6fb;--muted:#9ea9be;--accent:#60a5fa;--accent-pill:linear-gradient(135deg,#60a5fa,#3b82f6);--accent-ink:#071324;
+  --warn:#fbbf24;--warn-bg:rgba(251,191,36,.15);
+  --shadow:inset 0 1px 0 rgba(255,255,255,.28),0 20px 50px -22px rgba(0,0,0,.72);
+  color-scheme:dark;
+}}
+:root[data-theme="dark"]{
+  --bg-base:#07090e;
+  --bg-mesh:radial-gradient(50% 48% at 18% 8%,rgba(30,96,180,.44) 0%,transparent 62%),radial-gradient(46% 48% at 84% 10%,rgba(102,58,178,.34) 0%,transparent 62%),radial-gradient(52% 48% at 72% 90%,rgba(14,130,150,.30) 0%,transparent 64%),linear-gradient(165deg,#0b0f19 0%,#07090f 55%,#05070c 100%);
+  --glass:linear-gradient(158deg,rgba(255,255,255,.10),rgba(255,255,255,.038));
+  --well:rgba(255,255,255,.058);
+  --border:rgba(255,255,255,.13);
+  --ink:#f4f6fb;--muted:#9ea9be;--accent:#60a5fa;--accent-pill:linear-gradient(135deg,#60a5fa,#3b82f6);--accent-ink:#071324;
+  --warn:#fbbf24;--warn-bg:rgba(251,191,36,.15);
+  --shadow:inset 0 1px 0 rgba(255,255,255,.28),0 20px 50px -22px rgba(0,0,0,.72);
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{max-width:1280px;margin:auto;padding:24px;background:var(--bg-base);background-image:var(--bg-mesh);background-attachment:fixed;min-height:100dvh;-webkit-font-smoothing:antialiased}
+h1{font-size:26px;font-weight:750;letter-spacing:-.02em;margin:6px 0 4px}h2{font-size:18px;font-weight:700;margin:0 0 8px}h3{font-size:16px;margin:0 0 6px}
+p{margin-top:4px;color:var(--muted)}
+header,section,details{border:1px solid var(--border);border-radius:22px;padding:18px 22px;margin:16px 0;background:var(--glass);backdrop-filter:blur(24px) saturate(1.5);-webkit-backdrop-filter:blur(24px) saturate(1.5);box-shadow:var(--shadow)}
+header{margin-top:0}
+label{display:block;margin:10px 0;color:var(--muted);font-size:13px}
+input,textarea,select,button{font:inherit;border:1px solid var(--border);border-radius:12px;padding:9px 12px;background:var(--well);color:var(--ink);box-sizing:border-box}
+input,textarea,select{width:100%;margin-top:4px}textarea{min-height:80px}
+button{cursor:pointer;margin:6px 8px 6px 0;border-radius:999px;padding:8px 16px;background:var(--accent-pill);color:var(--accent-ink);border-color:rgba(255,255,255,.32);font-weight:600;transition:transform 160ms cubic-bezier(.22,1,.36,1),opacity 160ms}
+button:hover:not(:disabled){transform:translateY(-1px)}
+button:disabled{opacity:.45;cursor:default;transform:none}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.status{display:inline-flex;align-items:center;padding:6px 14px;border-radius:999px;background:var(--well);border:1px solid var(--border);font-size:12.5px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:12.5px;background:var(--well);padding:12px;border-radius:14px;border:1px solid var(--border)}
+#message{white-space:pre-wrap;color:var(--warn);background:transparent;min-height:1.6em;font-weight:550;margin-top:8px}
+a{color:var(--accent);text-decoration:none;font-weight:550}a:hover{text-decoration:underline}
+.receipt{border-top:1px solid var(--border);padding-top:12px;margin-top:12px}
+.manual-channel,.replace-panel{border-top:1px dashed var(--border);margin-top:12px;padding-top:10px}
+.manual-channel textarea{width:100%;box-sizing:border-box}
+small{color:var(--muted)}summary{cursor:pointer;font-weight:600}
+@media(max-width:720px){.grid{grid-template-columns:1fr}body{padding:12px}}
+.verdict{font-weight:bold}
+</style><script src="/open-review.js" defer></script></head><body>
+<header><a href="/">小八运行监看</a><h1>开放审查</h1><p>身份任务卡 → 独立审查回执 → 来源核对 → 裁决材料中心 → 原卡人工裁决</p><div id="connection" class="status" role="status">正在连接</div><div id="message" role="alert"></div></header>
+<details><summary>登记审查来源</summary><p>由本地操作者依据实际身份与交接来源登记。同一来源的别名不能算成两票。</p><form id="sourceForm"><div class="grid"><label>身份 ID<input name="reviewer_id" required></label><label>角色<select name="kind"><option value="review">审查</option><option value="collaborate">协作</option><option value="both">两者</option></select></label><label>实际来源标识<input name="source_ref" required></label><label>来源依据<input name="provenance" placeholder="客户端身份记录或交接来源，不填写密钥" required></label></div><button>保存来源</button></form></details>
+<section><h2>为原经验卡发起审查</h2><form id="requestForm"><label>原经验卡 ID<input name="candidate_id" required></label><div class="grid"><label>审查节点 1<select name="dsh_id" id="dshSelect" required></select></label><label>审查节点 2<select name="peer_id" id="peerSelect" required></select></label><label>节点 1 接入方式<select name="dsh_channel"><option value="external_handoff">导出卡片，由用户交接</option><option value="backend_adapter">已登记后台适配器</option></select></label><label>节点 2 接入方式<select name="peer_channel"><option value="external_handoff">外部 Agent 文件回执</option><option value="backend_adapter">已登记后台适配器</option></select></label><label>审查类型<select name="review_type" id="reviewTypeSelect" required><option value="">-- 请选择审查类型 --</option><option value="new_experience">新经验</option><option value="revalidation">复验</option><option value="reuse_change">复用改动</option></select></label><label>重复经验标识（可选）<input name="duplicate_of" placeholder="如有重复经验请填写标识"></label></div><label>审查范围<textarea name="scope" required></textarea></label><label>证据引用 JSON 数组<textarea name="evidence" required placeholder='[{"ref":"任务或产物版本","sha256":"实际证据摘要"}]'></textarea></label><button>生成两份身份任务卡</button></form></section>
+<section><h2>回执接入口</h2><p>回执先核对任务和版本；自填身份不会自动获得认证。后台适配器与外部文件使用同一入口。</p><label>导入回执 JSON 文件<input id="receiptFile" type="file" accept=".json,application/json"></label><label>或粘贴结构化回执<textarea id="receiptBody"></textarea></label><button id="importReceipt">接收回执</button><button id="retry">重试待投递材料</button></section>
+<h2>运行状态与任务卡</h2><p>已打开的旧会话带旧上下文，做独立审查要开新会话。桌面和网页节点不做自动操作：小八出卡、用户发送、用户贴回或检查回执、小八校验；等待用户发送或贴回不算掉线，不计失败。收到的回执一律先记为“身份待核对”，来源确认只能由你在页面上点，程序不会自动确认。</p><div id="requests"></div>
+<section><h2>裁决材料中心</h2><p>两份有效回执齐备即可进入，包括 FAIL 和分歧。这里只归集材料，不批准经验；方法验证和原人工终审门禁继续生效。</p><div id="decisions"></div></section>
+</body></html>

@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "asset": "agentos_config.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/agentos_config.py",
+      "before_sha256": null,
+      "after_sha256": "2f0d9ab39289beab18d37ea6339bb76eb90fab11d49d300b74cc35ee3e4fce69"
+    },
+    {
+      "asset": "monitor_config.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/config.py",
+      "before_sha256": "543d1d0210acf2bf151cfa693b04436cee19afb5c30c78293adef34be2a86bad",
+      "after_sha256": "0f2193e769f1c5dc4145747855c6546ffdf21948c8213c8c664fda38ea8619bd"
+    },
+    {
+      "asset": "monitor_overview.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/overview.py",
+      "before_sha256": "cf56708ae0c7613877c3717f4958312d9b6ad1b2bd43b5ef18915f858741795f",
+      "after_sha256": "8d8b2a0deaff6eef1a75a296930a184421f0f18059402ee589e00db3786fb5bf"
+    },
+    {
+      "asset": "monitor_review.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/review.py",
+      "before_sha256": "f97d5647989a0965f4ee98574f070fa8c0aa53d438c8815c4726d2d1c8b5c80b",
+      "after_sha256": "07d4e48f33d22b584d46eeb74d63b29574e1fedeb70291ec71201399b820f622"
+    },
+    {
+      "asset": "monitor_system.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/system.py",
+      "before_sha256": "26a66740f1f317c50a8c9a127b9b407e4a1bd39c8c208fa0cf4288b794de020f",
+      "after_sha256": "1d13459d34ab7fad6943f0a33221cf0fea252431c6d4e933548966a54af2f497"
+    },
+    {
+      "asset": "monitor_web.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/web.py",
+      "before_sha256": "18476caeeef51f384a730fca91c8ddf43500571f0bec90fb8f906a495d884555",
+      "after_sha256": "ee70eb1afba2f5c787d8e41e2587b56e5c48907b00289f302e04be1e70438345"
+    },
+    {
+      "asset": "workflow_query.py",
+      "base": "project",
+      "relative": "integrations/review-center/workflow_query.py",
+      "before_sha256": "b6cb826085a77ee943d752b60577902d894ecf025525ad2d771ba4a95b03da37",
+      "after_sha256": "4af7af0db4fc4e4f55f76e088a4f7ddc18bd8f621cca99ab58478fced3618ba8"
+    },
+    {
+      "asset": "review_action.py",
+      "base": "project",
+      "relative": "integrations/review-center/review_action.py",
+      "before_sha256": "b6faaa2ba37c744aa60eb73da34099697f9429ef346821c63d2001623d0be088",
+      "after_sha256": "112c876008b767140cddba36b988c16f38fd9a6f5acf2dc9012f191b81c35c0b"
+    },
+    {
+      "asset": "server.py",
+      "base": "project",
+      "relative": "integrations/review-center/server.py",
+      "before_sha256": "9a62b2bbfc774c9ae689634f561d8e7b516c1c81b00812c84e81bcc4b6829375",
+      "after_sha256": "17fdb01fdbcf87f6c88026345ae7f2a2898013cf92d230fadd900fdb9eddd529"
+    },
+    {
+      "asset": "xiaoba-monitor.html",
+      "base": "assistant",
+      "relative": "工具/小八监看/xiaoba-monitor.html",
+      "before_sha256": "8bc3c8cf1241dee8a5befca187af9a6f270c38117a336fcd6b2536f3d595ef43",
+      "after_sha256": "c557754b9389d6a7ad9f91929a3aeba1519b0429bbebf81f7e2f150cb0cf4ba4"
+    },
+    {
+      "asset": "monitor-keypool.js",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor-keypool.js",
+      "before_sha256": null,
+      "after_sha256": "7cf3683dd406dbd6b1de21cc4f46478f2cff8b85e377ca46528a841ea70f5d93"
+    },
+    {
+      "asset": "monitor-review-center.js",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor-review-center.js",
+      "before_sha256": "24ac43752c068efcbe50b7705ce2f59f94e6c45e13eca14769002ddedd253ac4",
+      "after_sha256": "f8537eca3a907172c5d93bc49c519c5d93836a3796869ab8c03a16eacc930165"
+    },
+    {
+      "asset": "monitor_taskcards.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/taskcards.py",
+      "before_sha256": "9d980e2605b5758176faf17a01d4e2307d72eb3deb37c11f0d0b95f4d4a8b265",
+      "after_sha256": "ad257120667786076828f548f7315e91a83c41da2a1d941321b4a00b33f87232"
+    },
+    {
+      "asset": "monitor_taskcards_routes.py",
+      "base": "assistant",
+      "relative": "工具/小八监看/monitor_core/modules/taskcards.py",
+      "before_sha256": "500a286b9a3cb0d913116692804009a8b93c7e2143f118d5d223a35915cc003e",
+      "after_sha256": "5b5e9f169f92d0601a8c81ccc758b6ef88b0752373436c77068b6dc279063c95"
+    }
+  ]
+}
