@@ -431,8 +431,3 @@ class AppConfig:
     def primary_agents(self) -> List[AgentConfig]:
         """Enabled backends that count toward the two required reviews."""
         return [agent for agent in self.agents if agent.enabled and agent.raw.get("standby") is not True]
-
-    @property
-    def standby_agents(self) -> List[AgentConfig]:
-        """Legacy standby cover is retired; always returns empty."""
-        return []
