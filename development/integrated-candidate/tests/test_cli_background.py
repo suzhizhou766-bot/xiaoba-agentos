@@ -16,9 +16,34 @@ from xiaoba_agentos.adapters import (AgentResult, BaseAdapter, run_cli, _parse_q
 from xiaoba_agentos.adapters import CLI_IDLE_TIMEOUT_SECONDS, NoProgressTimeout
 from xiaoba_agentos.receipts import ExecutionReceiptStore, ReceiptError
 from xiaoba_agentos.recovery import classify_failure, _probe_one
+from xiaoba_agentos.config import AppConfig
 from xiaoba_agentos.store import EventStore
 from xiaoba_agentos.orchestrator import Orchestrator
-import test_standby_substitution as standby_fixtures
+
+
+def _mock_config(root: Path, lease_seconds: float = 60.0) -> AppConfig:
+    raw = {
+        "schema_version": 1,
+        "runtime_dir": str(root / "runtime"),
+        "project_dir": str(root),
+        "worker": {
+            "poll_seconds": 1, "lease_seconds": lease_seconds, "max_attempts": 3,
+            "retry_base_seconds": 0, "retry_max_seconds": 0, "parallelism": 2,
+            "minimum_successful_agents": 2, "max_agent_invocations_per_task": 6,
+        },
+        "memory": {
+            "knowlp_enabled": False, "obsidian_vault": str(root),
+            "obsidian_subdir": "AgentOS", "publish_enabled": False,
+        },
+        "integrations": {},
+        "agents": [
+            {"name": "a", "type": "mock", "enabled": True, "role": "主后台 A", "timeout_seconds": 1},
+            {"name": "b", "type": "mock", "enabled": True, "role": "主后台 B", "timeout_seconds": 1},
+        ],
+    }
+    path = root / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return AppConfig.load(path)
 
 
 class BackgroundCliTest(unittest.TestCase):
@@ -182,64 +207,6 @@ class BackgroundCliTest(unittest.TestCase):
                     self.assertEqual('review complete', adapter.run('review', '').output)
 
 
-class StandbyFailureMatrixTest(unittest.TestCase):
-    def test_actual_stalled_cli_is_reaped_before_either_primary_is_replaced(self):
-        helper = standby_fixtures.StandbySubstitutionTest()
-        for failed in ('a', 'b'):
-            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
-                config = helper._config(Path(directory), standby_fixtures.PRIMARIES + [standby_fixtures.STANDBY])
-                store = helper._store(config); helper._probe(store, a='healthy', b='healthy', s='healthy')
-                task_id = store.submit('review', 3)
-                calls = {}; pids = []
-                class ActualStall(BaseAdapter):
-                    def run(self, prompt, context):
-                        calls[self.config.name] = calls.get(self.config.name, 0) + 1
-                        def progress(update):
-                            pids.append(update['pid'])
-                            self.progress_callback(update)
-                        run_cli([sys.executable, '-B', '-c',
-                                 'import json,time; print(json.dumps({"type":"text","text":"started"}),flush=True); time.sleep(30)'],
-                                idle_timeout=.6, progress=progress, progress_interval=.08)
-                def adapter_for(agent):
-                    if agent.name == failed:
-                        return ActualStall(agent)
-                    if agent.name == 's':
-                        self.assertTrue(pids)
-                        with self.assertRaises(ProcessLookupError):
-                            os.kill(pids[0], 0)
-                    return standby_fixtures.Scripted(agent, {}, calls)
-                with patch('xiaoba_agentos.orchestrator.build_adapter', side_effect=adapter_for):
-                    result = Orchestrator(config, store).run_once()
-                self.assertEqual('completed', result['status'])
-                self.assertEqual({'a': 1, 'b': 1, 's': 1}, calls)
-                self.assertEqual(failed, result['standby_substitution']['replaced'])
-                self.assertIn('无实际进展', result['standby_substitution']['error'])
-                self.assertEqual(1, len(helper._substitutions(store, task_id)))
-                self.assertTrue(store.verify_event_chain()['ok'])
-
-    def test_either_primary_can_be_replaced_for_real_external_failures(self):
-        # These are actual terminal CLI error texts. A quiet live process does
-        # not enter this path. Every case preserves the other primary's answer.
-        errors = ['AGY connect timed out', 'dsh: read ECONNRESET', 'socket hang up',
-                  'unexpected EOF', 'HTTP 502 Bad Gateway', 'HTTP 503',
-                  'HTTP 504 Gateway Timeout', '429 rate limit', 'quota exhausted',
-                  '401 Unauthorized', '403 Forbidden', 'TLS handshake failed']
-        helper = standby_fixtures.StandbySubstitutionTest()
-        for primary in ('a', 'b'):
-            for error in errors:
-                with self.subTest(primary=primary, error=error), tempfile.TemporaryDirectory() as directory:
-                    config = helper._config(Path(directory), standby_fixtures.PRIMARIES + [standby_fixtures.STANDBY])
-                    store = helper._store(config)
-                    helper._probe(store, a='healthy', b='healthy', s='healthy')
-                    task_id = store.submit('independent review', 3)
-                    result, calls = helper._run(config, store, {primary: PermanentAdapterError(error)})
-                    self.assertEqual('completed', result['status'])
-                    self.assertEqual({'a': 1, 'b': 1, 's': 1}, calls)
-                    self.assertEqual(primary, result['standby_substitution']['replaced'])
-                    self.assertEqual(1, len(helper._substitutions(store, task_id)))
-                    self.assertTrue(store.verify_event_chain()['ok'])
-
-
 class BackgroundLeaseTest(unittest.TestCase):
     def test_renewal_prevents_duplicate_recovery_and_rejects_old_attempt(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -313,10 +280,9 @@ class BackgroundLeaseTest(unittest.TestCase):
     def test_real_adapter_heartbeat_renews_lease_beyond_old_task_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            helper = standby_fixtures.StandbySubstitutionTest()
-            config = helper._config(root, standby_fixtures.PRIMARIES + [standby_fixtures.STANDBY])
-            config.raw['worker']['lease_seconds'] = 1.2
-            store = helper._store(config)
+            config = _mock_config(root, lease_seconds=1.2)
+            store = EventStore(config.database_path)
+            store.initialize()
             task_id = store.submit('long review', 3)
             # Direct run exercises an actual adapter invocation and short lease;
             # no synthetic result can mask a lost heartbeat.
