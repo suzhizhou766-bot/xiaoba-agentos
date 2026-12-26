@@ -19,7 +19,6 @@ from .release import release_binding_status
 from .retained import collect as retained_check
 from .skills import SkillRegistry
 from .store import EventStore
-from .standby_health import coverable_health
 
 
 def model_paths(agents: list[Any]) -> Dict[str, list[str]]:
@@ -419,21 +418,9 @@ def execution_blockers(config: AppConfig, store: EventStore, *, needs_review: bo
         from .pool_dispatch import intake_blockers
         return intake_blockers(store, needs_review=needs_review, needs_collab=needs_collab)
     primaries = config.primary_agents
-    standbys = config.standby_agents
-    if not primaries and not standbys:
+    if not primaries:
         return ["没有启用任何 Agent"]
-    standby = standbys[0] if standbys else None
     blockers: list = []
-    required = int(config.worker.get("minimum_successful_agents", 2))
-    # Only with a standby: the message is about the standby. A legacy config
-    # with too few primaries and no standby is refused by doctor's own
-    # `enough_agents` check (ready_for_external_tasks stays false), worded
-    # without the standby; run_once refuses it before leasing as well.
-    if standby is not None and len(primaries) < required:
-        blockers.append(
-            f"启用的主后台只有 {len(primaries)} 个，少于 {required} 个；"
-            "备用后台只在主后台故障时临时补位，不顶替被停用的主后台"
-        )
     try:
         status = local_cli_readiness(config, primaries)
     except Exception as exc:  # noqa: BLE001 - a broken gate is itself a blocker
@@ -441,7 +428,7 @@ def execution_blockers(config: AppConfig, store: EventStore, *, needs_review: bo
     else:
         if not status.get("ok", False):
             blockers.extend(str(item) for item in status.get("problems", []) or ["readiness check failed"])
-    names = [agent.name for agent in primaries] + ([standby.name] if standby is not None else [])
+    names = [agent.name for agent in primaries]
     rows = {
         row["agent_name"]: row
         for row in store.agent_health(
@@ -455,16 +442,9 @@ def execution_blockers(config: AppConfig, store: EventStore, *, needs_review: bo
             for agent in primaries
             if rows.get(agent.name, {}).get("status", "unprobed") != "healthy"
         ]
-        covered = (
-            1
-            if (standby is not None and rows.get(standby.name, {}).get("status") == "healthy"
-                and len(unhealthy) == 1 and coverable_health(rows.get(unhealthy[0].name)))
-            else 0
-        )
-        if len(unhealthy) > covered:
-            for agent in unhealthy:
-                status = rows.get(agent.name, {}).get("status", "unprobed")
-                blockers.append(f"{agent.name}: 实际推理健康状态为 {status}，需要先运行 session-start")
+        for agent in unhealthy:
+            status = rows.get(agent.name, {}).get("status", "unprobed")
+            blockers.append(f"{agent.name}: 实际推理健康状态为 {status}，需要先运行 session-start")
     return blockers
 
 
@@ -496,18 +476,9 @@ def _release_read_only(binding: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def backend_cli_readiness(config: AppConfig) -> tuple:
-    """(primaries, standby) CLI wiring checks.
-
-    Only the primaries gate readiness. A standby never counts toward the pair,
-    so a broken standby (e.g. qodercli's versioned link dangling after a
-    self-update) must not block session-start, intake or install; doctor
-    reports it on its own (v1.6.5 pre-review, R8).
-    """
+    """(primaries, standby) CLI wiring checks; standby cover is retired so the second entry stays empty."""
     primaries = local_cli_readiness(config, config.primary_agents)
-    standbys = config.standby_agents
-    standby = (local_cli_readiness(config, standbys) if standbys
-               else {"ok": True, "checks": [], "problems": []})
-    return primaries, standby
+    return primaries, {"ok": True, "checks": [], "problems": []}
 
 
 def _memory_lifecycle_checks(bridge: MemoryBridge, store: EventStore) -> tuple[dict, dict]:

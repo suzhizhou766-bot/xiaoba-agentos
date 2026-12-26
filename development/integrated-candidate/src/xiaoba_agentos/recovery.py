@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional
 
 from .adapters import HTTP_5XX, AdapterError, AgentResult, build_adapter
-from .standby_health import HEALTH_MARKER, coverable_health
+
+HEALTH_MARKER = "XIAOBA_AGENT_HEALTH_OK"
 
 # 401/403/429 count only as a status, read the same way as HTTP_5XX: "HTTP 401",
 # "status 403", "error: 429", "401 Unauthorized", "429 Too Many Requests". A bare
@@ -199,17 +200,6 @@ def _probe_one(agent: Any) -> tuple[AgentResult, list[dict[str, Any]]]:
     return result, list(getattr(result, "route_attempts", []))
 
 
-def _probe_failure_is_coverable(outcome: dict[str, Any]) -> bool:
-    """Same rule as dispatch and the release gate, applied to a fresh probe outcome."""
-    return coverable_health({
-        "status": outcome.get("status"),
-        "failure_class": outcome.get("failure_class"),
-        "probe": {"health_marker": HEALTH_MARKER,
-                  "health_probe_state": outcome.get("health_probe_state"),
-                  "marker_received": False},
-    })
-
-
 def live_agent_probe(config: Any, store: Any, agents: Optional[Iterable[Any]] = None) -> Dict[str, Any]:
     """Run real, side-effect-free inference without creating a user task or memory candidate."""
     selected = [agent for agent in (agents or config.agents) if agent.enabled]
@@ -285,49 +275,24 @@ def live_agent_probe(config: Any, store: Any, agents: Optional[Iterable[Any]] = 
     healthy = sorted(name for name, item in outcomes.items() if item["status"] == "healthy")
     failed = sorted(name for name, item in outcomes.items() if item["status"] != "healthy")
 
-    primary_agents = [agent for agent in selected if not getattr(agent, "standby", False)]
-    standby_agents = [agent for agent in selected if getattr(agent, "standby", False)]
-
+    primary_agents = [
+        agent for agent in selected
+        if not getattr(agent, "standby", False) and getattr(agent, "raw", {}).get("standby") is not True
+    ]
     healthy_primary = sorted(a.name for a in primary_agents if outcomes.get(a.name, {}).get("status") == "healthy")
-    failed_primary = sorted(a.name for a in primary_agents if outcomes.get(a.name, {}).get("status") != "healthy")
-    healthy_standby = sorted(a.name for a in standby_agents if outcomes.get(a.name, {}).get("status") == "healthy")
-    failed_standby = sorted(a.name for a in standby_agents if outcomes.get(a.name, {}).get("status") != "healthy")
 
     worker_config = getattr(config, "worker", {})
     min_cfg = int(worker_config.get("minimum_successful_agents", 2)) if isinstance(worker_config, dict) else 2
-    if standby_agents:
-        # With a standby the bar is the full pair of distinct reviewers: the
-        # standby only ever covers one failed primary, never a missing one.
-        required = min_cfg
-    else:
-        required = min(len(selected), min_cfg)
+    required = min_cfg if len(primary_agents) < len(selected) else min(len(primary_agents), min_cfg)
 
-    substitution = None
-    if len(primary_agents) < required and standby_agents:
-        ok = False
-        session_mode = "degraded_blocked"
-    elif len(healthy_primary) >= required and required > 0:
+    if len(healthy_primary) >= required and required > 0:
         ok = True
         session_mode = "dual_agent" if len(healthy_primary) == 2 else "multi_agent"
-    elif (required > 1 and len(healthy_primary) == required - 1 and len(healthy_standby) >= 1
-          and len(failed_primary) == 1 and _probe_failure_is_coverable(outcomes.get(failed_primary[0], {}))):
-        # User 2026-10-21 (plan 甲): a real failed probe is covered whatever its
-        # cause. The replaced side must still carry the same evidence the
-        # dispatcher and the release gate check, not just be "not healthy".
-        ok = True
-        session_mode = "standby_substituted"
-        replaced_agent = failed_primary[0] if failed_primary else ""
-        standby_agent = healthy_standby[0]
-        substitution = {
-            "replaced": replaced_agent,
-            "standby": standby_agent,
-            "reason": "health_probe_failed",
-        }
     else:
         ok = False
         session_mode = "degraded_blocked"
 
-    payload: Dict[str, Any] = {
+    return {
         "ok": ok,
         "session_mode": session_mode,
         "healthy_agents": healthy,
@@ -336,11 +301,6 @@ def live_agent_probe(config: Any, store: Any, agents: Optional[Iterable[Any]] = 
         "remote_inference_tested": True,
         "memory_candidate_created": False,
     }
-    if substitution is not None:
-        payload["standby_substitution"] = substitution
-        payload["replaced"] = substitution["replaced"]
-        payload["standby"] = substitution["standby"]
-    return payload
 
 
 def start_session_health(config: Any, store: Any) -> Dict[str, Any]:
