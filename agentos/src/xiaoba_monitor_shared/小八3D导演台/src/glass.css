@@ -1,0 +1,193 @@
+/* ===== 设计稿：小八 3D 导演台 · 与监看中心统一的 Liquid Glass 风格 ===== */
+:root{
+  --bg:#070A14; --panel:#1B2030; --ink:#F2F5FB; --muted:#9CA6BC; --line:rgba(255,255,255,.10);
+  --accent:#3D9BFF; --accent-soft:rgba(61,155,255,.18); --ok:#30D158; --warn:#FFB340; --crit:#FF6259;
+  --glass:rgba(28,32,48,.46); --edge:rgba(255,255,255,.16); --spec:rgba(255,255,255,.28); --spec2:rgba(255,255,255,.06);
+  --hair:rgba(255,255,255,.08); --drop:rgba(0,0,0,.6); --chip:rgba(255,255,255,.09); --chip-hi:rgba(255,255,255,.16);
+  --lens:rgba(255,255,255,.20); --well:rgba(0,0,0,.22); --blur:blur(28px) saturate(170%);
+  --wall:radial-gradient(900px 600px at 8% 0%,#16357A 0%,transparent 60%),radial-gradient(800px 600px at 95% 10%,#4B2380 0%,transparent 60%),radial-gradient(900px 700px at 70% 100%,#7A3320 0%,transparent 62%),radial-gradient(700px 600px at 10% 95%,#0E5A55 0%,transparent 60%),#070A14;
+  font-family:-apple-system,"SF Pro Text","PingFang SC","Noto Sans SC",system-ui,sans-serif; font-size:13px; color:var(--ink); background:var(--bg);
+}
+body{background:var(--wall);background-attachment:fixed}
+.app{padding:12px;gap:12px;background:none}
+button{color:var(--muted);border-radius:999px;transition:background-color .2s,color .2s,transform .35s cubic-bezier(.3,1.4,.5,1)}
+button:hover:not(:disabled){color:var(--ink);background:var(--chip)}
+button:active:not(:disabled){transform:scale(.97)}
+input,select,textarea{border-radius:10px!important;background:var(--well)!important;border:1px solid var(--hair)!important;color:var(--ink)!important}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)!important}
+
+/* 玻璃面板：顶栏、左右两栏、中间舞台、时间轴 */
+header,.hierarchy,.inspector,.viewport,.timeline{background:var(--glass)!important;border:1px solid var(--edge)!important;
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  box-shadow:inset 0 1px 0 var(--spec),inset 0 0 0 .5px var(--spec2),0 24px 60px -28px var(--drop),0 2px 6px -2px var(--drop)}
+header{height:56px;border-radius:999px;padding:0 10px 0 20px;gap:18px}
+.workspace{gap:12px;grid-template-columns:236px minmax(390px,1fr) 330px}
+.hierarchy,.inspector,.viewport,.timeline{border-radius:24px;overflow:hidden}
+/* 左栏、右栏各自整栏滚动；时间轴的轨道区单独滚动。滚动条做得够宽、够亮，一直显示 */
+.hierarchy{overflow:hidden auto;padding-bottom:12px}
+.inspector{overflow:hidden auto}
+.inspector>*{flex-shrink:0}
+.inspector .properties{overflow:visible;min-height:auto}
+.timeline-toolbar{height:auto;min-height:48px;flex-wrap:wrap;row-gap:6px;padding-block:6px}
+.timeline-toolbar>div{flex-wrap:wrap;row-gap:6px}
+.timeline{height:auto!important;max-height:48%}
+.tracks{flex:1;min-height:104px;max-height:176px}
+::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.26);border-radius:999px;border:3px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.45);border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-corner{background:transparent}
+.hierarchy{padding:0 12px}
+.viewport{display:flex;flex-direction:column;min-width:0;min-height:0}
+
+/* 顶栏 */
+.brand{font-size:15px;font-weight:600;letter-spacing:-.01em}.brand small{display:none}
+.brand-mark{width:32px;height:32px;border-radius:10px;color:var(--accent);border:0;background:var(--accent-soft)}
+.project-title input,.name-input{background:none!important;border-color:transparent!important;font-weight:500}
+.save-pill,.badge{border:0;border-radius:999px;background:var(--chip);color:var(--muted);padding:3px 10px;font-size:11px}
+.history-group{background:var(--chip);border:0;border-radius:999px;padding:3px}
+.history-group button{border-radius:999px;color:var(--muted)}
+.history-group button:hover:not(:disabled){background:var(--chip-hi);color:var(--ink)}
+.actions>button{background:var(--chip);border:1px solid var(--edge);box-shadow:inset 0 1px 0 var(--spec);padding:7px 14px;font-weight:500;color:var(--ink)}
+button.gold{background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 82%,#fff),var(--accent))!important;border:1px solid color-mix(in srgb,var(--accent) 70%,#fff)!important;
+  color:#fff!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 10px 24px -10px var(--accent)!important;font-weight:600}
+
+/* 栏内 */
+.panel-heading{height:46px;font-size:14px;font-weight:600;color:var(--ink)}
+.panel-heading span,.section-title{color:var(--muted);letter-spacing:.08em;font-size:10px}
+.tree-row{border-radius:12px;padding:6px 8px;color:var(--muted)}
+.tree-row:hover{background:var(--chip)}
+.tree-row.selected{background:var(--accent-soft);border-color:transparent;color:var(--ink)}
+.tree-row.selected .badge,.tree-row.selected svg{color:var(--accent)}
+.add-buttons button,.import-box,.scene-notes{background:var(--chip);border:1px solid var(--hair);border-radius:14px}
+.viewport-toolbar,.shot-strip,.timeline-toolbar{background:none;border-color:var(--hair)}
+.viewport-toolbar{height:48px}
+.tools{background:var(--chip);border-radius:999px;padding:3px}
+.tools button.active,.tools button[aria-pressed="true"]{background:var(--lens);color:var(--ink);box-shadow:inset 0 1px 0 var(--spec)}
+.editor{background:#0B0E16}
+.shot-strip{height:56px}
+.shot-strip button{border-radius:12px;background:var(--chip);border:1px solid var(--hair)}
+.shot-strip button.active,.shot-strip .active{background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 50%,transparent);color:var(--ink)}
+.monitor{border-radius:16px;overflow:hidden;margin:0 12px;border:1px solid var(--hair)}
+.monitor-label,.monitor-time{border-radius:999px;background:rgba(0,0,0,.5);backdrop-filter:blur(8px)}
+.tabs{border:0;margin:10px 12px 0;padding:4px;gap:2px;background:var(--chip);border-radius:999px}
+.tabs button{flex:1;padding:7px 0;border-radius:999px;font-size:12.5px;border:0!important}
+.tabs button.active{background:var(--lens);color:var(--ink);box-shadow:inset 0 1px 0 var(--spec),0 6px 16px -8px var(--drop)}
+.field{font-size:12px;color:var(--muted)}
+.preset-grid button{border-radius:12px;background:var(--chip);border-color:var(--hair)}
+.preset-grid button.active{border-color:var(--accent);background:var(--accent-soft);color:var(--ink)}
+.hint,.viewport-help,.axis-note{color:var(--muted)}
+
+/* 时间轴 */
+
+.transport button{border-radius:999px}
+.transport button.play,.transport .active{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+.ruler{color:var(--muted)}
+.track{border-color:var(--hair);background:repeating-linear-gradient(to right,transparent,transparent calc(12.5% - 1px),var(--hair) calc(12.5% - 1px),var(--hair) 12.5%)}
+.track-label{color:var(--muted)}
+.key{color:var(--accent)}.playhead{background:var(--accent);box-shadow:0 0 12px var(--accent)}
+.range{background:var(--accent-soft)}
+.timeline-tip{color:var(--warn)}
+footer{height:auto;border:0;background:none;padding:0 14px;color:var(--muted);font-size:11px}
+.live-dot,.dot{background:var(--ok)}
+
+/* 弹窗 */
+.modal-backdrop{background:rgba(4,6,14,.55);backdrop-filter:blur(10px)}
+.modal{background:var(--glass);border:1px solid var(--edge);border-radius:28px;backdrop-filter:var(--blur);box-shadow:inset 0 1px 0 var(--spec),0 40px 100px -30px var(--drop)}
+.eyebrow{color:var(--accent)}
+
+/* ===== 导演编译器：接到监看中心 ===== */
+.bridge{display:grid;gap:10px}
+.bridge-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.bridge-row small{flex:1;min-width:220px;color:var(--muted);line-height:1.5}
+.bridge-row>button{background:var(--chip);border:1px solid var(--edge);color:var(--ink);padding:7px 14px}
+.bridge-row input{width:180px;padding:6px 10px}
+.bridge textarea{width:100%;min-height:200px;padding:10px 12px;line-height:1.6;resize:vertical}
+
+/* ===== 窄窗口与矮窗口 ===== */
+.responsive-pane-switcher{background:var(--chip)!important;border:0!important;border-radius:999px!important;padding:3px!important}
+.responsive-pane-switcher button{border-radius:999px!important;color:var(--muted)!important}
+.responsive-pane-switcher button.active{background:var(--lens)!important;color:var(--ink)!important;box-shadow:inset 0 1px 0 var(--spec)}
+@media (max-width:1150px){
+  .workspace{grid-template-columns:200px minmax(360px,1fr) 300px}
+  .history-group button span{display:none}
+}
+@media (max-width:1040px){
+  header{height:auto;min-height:56px;border-radius:24px;padding:8px 12px;gap:8px;flex-wrap:wrap}
+  .workspace{display:flex}
+  .actions{flex-wrap:wrap;gap:6px}
+  .actions>button{padding:6px 11px}
+}
+@media (max-height:780px){.shot-strip{height:48px}.tracks{max-height:136px}}
+
+/* ===== 嵌在监看中心里 ===== */
+:root{color-scheme:dark}
+html.embedded .brand,html.embedded .project-title .badge{display:none}
+html.see-through,html.see-through body{background:transparent}
+html.see-through .app{padding:0}
+
+/* v7 Spatial Liquid Glass theme (Studio Pearl light / Obsidian Aurora dark) */
+:root,:root[data-theme="dark"],:root:not([data-theme="light"]){
+ --bg:#07090e;--panel:rgba(18,22,32,.86);--panel-2:rgba(255,255,255,.065);--panel2:rgba(255,255,255,.065);--solid:#121620;
+ --ink:#f4f6fb;--txt:#f4f6fb;--text:#f4f6fb;--muted:#9aa6be;--sub:#9aa6be;
+ --accent:#60a5fa;--acc:#60a5fa;--acc2:#a78bfa;--accent-soft:rgba(96,165,250,.18);--acc-soft:var(--accent-soft);
+ --ok:#34d399;--warn:#fbbf24;--crit:#fb7185;
+ --line:rgba(255,255,255,.12);--hair:rgba(255,255,255,.08);
+ --glass:linear-gradient(152deg,rgba(255,255,255,.105),rgba(255,255,255,.038));
+ --edge:rgba(255,255,255,.18);--spec:rgba(255,255,255,.32);--spec2:rgba(255,255,255,.10);
+ --drop:rgba(0,0,0,.62);--drop2:rgba(0,0,0,.30);
+ --chip:rgba(255,255,255,.075);--chip-hi:rgba(255,255,255,.14);--lens:rgba(255,255,255,.20);--well:rgba(255,255,255,.055);
+ --blur:blur(26px) saturate(165%);
+ --wall:radial-gradient(50% 48% at 18% 8%,rgba(30,96,180,.42) 0%,transparent 62%),radial-gradient(46% 48% at 84% 10%,rgba(102,58,178,.32) 0%,transparent 62%),radial-gradient(52% 48% at 72% 90%,rgba(14,130,150,.28) 0%,transparent 64%),linear-gradient(165deg,#0b0f19 0%,#07090f 55%,#05070c 100%);
+ --font-sys:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB",sans-serif;--font-display:var(--font-sys);--radius:24px;
+ color-scheme:dark;
+}
+:root[data-theme="light"]{
+ --bg:#eef2f7;--panel:rgba(255,255,255,.88);--panel-2:rgba(255,255,255,.68);--panel2:rgba(255,255,255,.68);--solid:#f7f9fc;
+ --ink:#0d1321;--txt:#0d1321;--text:#0d1321;--muted:#4d5a70;--sub:#4d5a70;
+ --accent:#0066e6;--acc:#0066e6;--acc2:#7c3aed;--accent-soft:rgba(0,102,230,.12);
+ --ok:#059669;--warn:#b45309;--crit:#dc2626;
+ --line:rgba(15,23,42,.09);--hair:rgba(15,23,42,.06);
+ --glass:linear-gradient(148deg,rgba(255,255,255,.82),rgba(255,255,255,.52));
+ --edge:rgba(255,255,255,.82);--spec:rgba(255,255,255,.98);--spec2:rgba(255,255,255,.56);
+ --drop:rgba(15,23,42,.14);--drop2:rgba(15,23,42,.06);
+ --chip:rgba(15,23,42,.05);--chip-hi:rgba(15,23,42,.09);--lens:rgba(255,255,255,.88);--well:rgba(15,23,42,.045);
+ --wall:radial-gradient(56% 52% at 14% 6%,rgba(169,214,255,.72) 0%,transparent 62%),radial-gradient(48% 52% at 86% 4%,rgba(214,200,255,.58) 0%,transparent 60%),radial-gradient(54% 48% at 78% 92%,rgba(178,238,228,.56) 0%,transparent 64%),linear-gradient(160deg,#f7f9fc 0%,#eaf0f7 52%,#f1f4f9 100%);
+ color-scheme:light;
+}
+html,body{background:var(--wall);background-attachment:fixed;color:var(--ink);font-family:var(--font-sys);-webkit-font-smoothing:antialiased}
+html.embedded,html.see-through,html.embedded body,html.see-through body{background:transparent}
+.app{padding:10px;gap:10px;min-height:100dvh;width:100%;max-width:none}
+header,.hierarchy,.inspector,.viewport,.timeline{
+ background:var(--glass)!important;border:1px solid var(--edge)!important;
+ backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+ box-shadow:inset 0 1px .5px var(--spec),inset 0 0 0 .5px var(--spec2),0 18px 42px -22px var(--drop)!important;
+}
+#root .hierarchy,#root .inspector,#root .timeline{background:var(--glass)!important;border-color:var(--edge)!important}
+header{border-radius:999px;height:52px}
+.hierarchy,.inspector,.viewport,.timeline{border-radius:22px}
+button.gold,.btn.primary,button.primary{
+ background:linear-gradient(135deg,#1a73e8,#0058cc)!important;color:#fff!important;
+ border:1px solid rgba(255,255,255,.35)!important;
+ box-shadow:inset 0 1px 1px rgba(255,255,255,.5),0 8px 20px -8px rgba(0,102,230,.55)!important;
+}
+:root[data-theme="dark"] button.gold,:root[data-theme="dark"] .btn.primary,:root[data-theme="dark"] button.primary{
+ background:linear-gradient(135deg,#60a5fa,#3b82f6)!important;color:#071324!important;
+}
+#root button.active:not(.gold),#root button[aria-pressed="true"]:not(.gold),#root .props-category-tabs button.active{color:var(--ink);background:var(--accent-soft);border-color:var(--accent)}
+#root .brand-mark,#root .guide-content h4,#root .guide-content a{color:var(--accent)}
+#root .transport b,#root .btn-download-pack{color:var(--ink)}
+#root .model-options label.chosen{border-color:var(--accent);background:var(--accent-soft)}
+#root .field input:focus{box-shadow:inset 0 -1px var(--accent)}
+#root .direction-badge,#root .prop-dim-badge{color:var(--accent);background:var(--accent-soft);border-color:var(--line)}
+#root .preset-btn.active .preset-name,#root .preset-grid button.active .preset-name,#root .preset-grid button.active .preset-code{color:var(--accent)}
+#root .prop-btn-add{background:var(--accent);color:#fff}
+:root[data-theme="dark"] #root .prop-btn-add{color:#071324}
+:root[data-theme="light"] ::-webkit-scrollbar-thumb{background:rgba(15,23,42,.22);border-radius:999px;border:3px solid transparent;background-clip:content-box}
+:root[data-theme="light"] .editor{background:#111827}
+@media(prefers-reduced-transparency:reduce){
+ :root,:root[data-theme="dark"],:root:not([data-theme="light"]){--glass:#121620;--panel-2:#161b28;--blur:none;--wall:#07090e}
+ :root[data-theme="light"]{--glass:#f7f9fc;--panel-2:#fff;--blur:none;--wall:#eef2f7}
+ header,.hierarchy,.inspector,.viewport,.timeline{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+}
+@media(max-width:520px){.wrap>.tabs{width:100%}}

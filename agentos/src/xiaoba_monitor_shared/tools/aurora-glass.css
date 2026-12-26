@@ -1,0 +1,240 @@
+/* 小八监看中心 · 浮光 v3.5。控件保留原有数据、焦点和提交路径。 */
+#liquidGlassCanvas,#skyCard { display:none }
+html[data-ag35] .xbWall {visibility:hidden}
+html[data-ag35] body {
+  --v7-rail-w:78px;
+  --xbBlue:var(--ag-deep); --accent:var(--ag-deep); --ink:#081c38;
+  --accent-soft:rgb(var(--ag-rgb) / .13);
+  --ag-frost: .5;
+  background:radial-gradient(ellipse at 14% 12%,#e2f3ff 1%,transparent 58%),linear-gradient(135deg,#90c7ff,#80abff 58%,#a5e5ff) fixed!important;
+}
+html[data-ag35] #liquidGlassCanvas {
+  display:block; position:fixed; inset:0; width:100vw; height:100vh; pointer-events:none; z-index:0;
+}
+html[data-ag35] body[data-glass-fallback] #liquidGlassCanvas {visibility:hidden}
+html[data-ag35] body .wrap :is(.panel,.kpi,.tabs)[data-ag-panel] {
+  border-radius:var(--ag-radius,28px)!important;
+  border-color:transparent!important; box-shadow:none!important;
+  background:rgb(255 255 255 / var(--ag-wash,0))!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+}
+html[data-ag35] body .wrap [data-ag-panel]::before,
+html[data-ag35] body .wrap [data-ag-panel]::after { display:none!important }
+html[data-ag35] body[data-glass-fallback] .wrap :is(.panel,.kpi,.tabs)[data-ag-panel] {
+  background:linear-gradient(144deg,#ffffffbe,#ffffff63),rgb(var(--ag-rgb) / .22)!important;
+  -webkit-backdrop-filter:blur(16px) saturate(1.2)!important;backdrop-filter:blur(16px) saturate(1.2)!important;
+  box-shadow:inset 0 1px 1px #fff,inset 0 -1px 1px #ffffffcb,0 10px 26px -14px #123c6e55!important;
+}
+html[data-ag35] body .wrap>.top {
+  background:linear-gradient(158deg,#ffffffb8,#ffffff78),rgb(var(--ag-rgb) / .1)!important;
+  border-radius:28px!important; box-shadow:inset 0 1px 1px #fff,inset 0 -1px 1px #ffffffc9,0 7px 20px -12px #173f6a5e!important;
+  -webkit-backdrop-filter:blur(22px) saturate(1.28)!important;backdrop-filter:blur(22px) saturate(1.28)!important;
+}
+html[data-ag35] body .wrap .tabs .tab[aria-selected=true] {color:var(--ag-deep)!important;text-shadow:none!important}
+html[data-ag35] body .wrap .tabs .tab[aria-selected=true] :is(svg,.v7-icon,.xbIcon){color:var(--ag-deep)!important}
+html[data-ag35] body .wrap .tabs .v7-nav-pill {
+  background:linear-gradient(108deg,#ffffffe8, #ffffff91 60%,rgb(var(--ag-rgb) / .19))!important;
+  box-shadow:inset 0 1px .8px #fff,inset 0 -1px .8px #ffffffdc,inset 0 0 0 1px rgb(var(--ag-rgb) / .20),0 6px 15px -9px #1d457868!important;
+}
+html[data-ag35] body .wrap .btn.primary,html[data-ag35] body .wrap .v7-theme-seg button[aria-pressed=true],
+html[data-ag35] body .wrap .choice[aria-pressed=true]{
+  background:linear-gradient(157deg,#ffffffaa,#ffffff5c 70%),rgb(var(--ag-rgb) / .28)!important;
+  color:var(--ag-deep)!important;border-color:rgb(var(--ag-rgb) / .45)!important;
+  box-shadow:inset 0 1px 1px white,inset 0 -1px 1px #ffffffb3,0 4px 10px -6px #153a6857!important;
+}
+html[data-ag35] body .wrap .choice[aria-pressed=true] small {color:var(--xbFg)!important}
+html[data-ag35] .wrap .rc-notice,html[data-ag35] .wrap .node {
+  color:#0b2443!important;background:#f1f7ffd4!important;
+}
+html[data-ag35] body .wrap #topo .node .box{fill:#f5faffdc!important;stroke:#6083a459!important}
+html[data-ag35] body .wrap #topo .node text{fill:#173554!important}
+html[data-ag35] body .wrap .steps li.on,html[data-ag35] body .wrap .steps li.on i{color:white!important;background:var(--ag-deep)!important}
+html[data-ag35] body .wrap .rc-search input {
+  height:46px!important; border-radius:23px!important; color:var(--xbFg)!important;
+  background:linear-gradient(172deg,#ffffff93,#ffffff5a),rgb(var(--ag-rgb) / .10)!important;
+  box-shadow:inset 0 1px 1px #fff,inset 0 -1px 1px #ffffffbf!important;
+}
+html[data-ag35] body .wrap .rc-grid {
+  grid-template-columns:minmax(296px,.75fr) minmax(0,1.57fr);
+  gap:20px;transition:grid-template-columns .54s cubic-bezier(.2,.92,.2,1)
+}
+html[data-ag35][data-prism=revise] body .wrap .rc-grid {
+  grid-template-columns:minmax(296px,.87fr) minmax(0,1.45fr)
+}
+html[data-ag35] body .wrap .rc-detail {min-width:0}
+html[data-ag35] body .wrap .rc-note textarea {transition:min-height .32s ease}
+html[data-ag35][data-prism=revise] body .wrap .rc-note textarea {min-height:120px}
+html[data-ag35] .wrap .rc-search {padding:4px 18px 8px}
+html[data-ag35] body .wrap .rc-list .rc-item[aria-current=true] {
+  color:var(--xbFg)!important;background:linear-gradient(96deg,#ffffffcf,#ffffff99 62%,rgb(var(--ag-rgb) / .16))!important;
+  border-color:transparent!important;box-shadow:inset 0 1px 1px white,inset 0 0 0 1px rgb(var(--ag-rgb)/.24),0 6px 18px -8px rgb(var(--ag-rgb)/.2)!important;
+}
+html[data-ag35] body .wrap #rcList .rc-item .rc-seq {color:white!important;background:var(--ag-deep)!important}
+html[data-ag35] body .wrap .rc-list .rc-item {transition:background .32s,color .28s,padding .28s;transform:none}
+html[data-ag35] body .wrap .rc-list .rc-item[aria-current=true] {padding-bottom:18px}
+html[data-ag35] body .wrap .xbSplit{
+ grid-template-columns:minmax(288px,1.06fr) minmax(324px,1.3fr) minmax(262px,1fr);
+}
+html[data-ag35] body .wrap .xbSplit>.xbPanel{min-width:0}
+html[data-ag35] body .wrap .xbSplit #skyCard{
+ display:flex; position:relative; grid-column:1; grid-row:1/3; flex-direction:column; justify-content:space-between;
+ overflow:hidden;min-width:0;min-height:328px;padding:24px!important;isolation:isolate;
+ color:#0c2646;font-variant-numeric:tabular-nums;cursor:default;
+}
+#skyCard canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:-1}
+body[data-optics=on] #skyCard canvas{visibility:hidden}
+#skyCard .aurora-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px}
+html[data-ag35] body .wrap #skyCard .aurora-tone{cursor:pointer;border:0;min-height:30px;font-size:13px;font-weight:600;letter-spacing:.2px;padding:5px 10px;border-radius:999px;background:#ffffff87;color:var(--ag-deep);white-space:nowrap}
+#skyCard .aurora-time{position:absolute;left:7%;top:19%;display:flex;align-items:baseline;gap:2px;font-size:clamp(38px,3.5vw,58px);font-weight:530;letter-spacing:-.045em}
+#skyCard .aurora-time small{font-size:.43em;font-weight:550;letter-spacing:-.02em}
+#skyCard .aurora-base{color:#fff;font-size:13px;font-weight:560;text-shadow:0 1px 6px #12376388;flex-wrap:wrap}
+#skyCard .aurora-base b{color:inherit;margin-left:6px;font-size:17px}
+@media(max-width:1279px){
+ html[data-ag35] body .wrap .xbSplit{grid-template-columns:minmax(0,1fr) minmax(290px,.9fr)}
+ html[data-ag35] body .wrap .xbSplit #skyCard{grid-row:auto;grid-column:1/-1;min-height:228px}
+}
+@media(max-width:980px){
+ html[data-ag35] body .wrap .rc-grid,html[data-ag35][data-prism] body .wrap .rc-grid{grid-template-columns:minmax(0,1fr)}
+ html[data-ag35] body .wrap .xbSplit{grid-template-columns:minmax(0,1fr)}
+ html[data-ag35] body .wrap .tabs .tab[aria-selected=true]{background:#ffffff9e!important}
+}
+@media(prefers-reduced-motion:reduce){
+ html[data-ag35] body .wrap :is(.rc-grid,.rc-note textarea,.rc-item){transition:none!important}
+}
+/* 滚动区域离折射边至少 4px，给选中项底部及焦点线留出完整圆角。两种主题共用。 */
+html body .wrap .panel.rc-queue{--inset:18px;--edge:6px;--gutter:calc(var(--inset) - var(--edge));padding-bottom:0!important;min-width:0}
+html body .wrap .rc-queue #rcList{
+  --curve:max(0px,calc(var(--ag-radius,25px) - var(--edge)));
+  margin:4px var(--edge) var(--edge)!important;
+  padding:6px var(--gutter) var(--gutter)!important;
+  padding-inline-end:max(0px,calc(var(--gutter) - var(--scroll-width,0px)))!important;
+  border-radius:0 0 var(--curve) var(--curve)!important;
+  gap:6px; overflow-y:auto;overflow-x:hidden;overflow-anchor:none;
+  scroll-padding-block:6px var(--gutter);max-height:clamp(192px,calc(100dvh - 274px),62vh);align-content:start;
+}
+html body .wrap .rc-queue #rcList :is(.rc-item,.rc-returned-group){
+  border-radius:max(6px,calc(var(--ag-radius,25px) - var(--inset)))!important;max-width:100%;min-width:0
+}
+html body .wrap :is(.rc-list,#log,.table-scroll,.rc-items,#xbPool,#xbReview,.rc-body){
+  scrollbar-color:color-mix(in srgb,var(--xbFg) 38%,transparent) transparent!important;
+  scrollbar-width:auto!important
+}
+html body .wrap #log{margin:4px 6px 18px 4px!important;border-radius:0 0 16px 16px!important;max-width:calc(100% - 10px)}
+@supports not (scrollbar-color:auto){
+ .wrap :is(.rc-list,#log,.table-scroll,.rc-items,#xbPool,#xbReview,.rc-body)::-webkit-scrollbar-track{background:transparent}
+ .wrap :is(.rc-list,#log,.table-scroll,.rc-items,#xbPool,#xbReview,.rc-body)::-webkit-scrollbar-thumb{background:var(--muted);border:3px solid transparent;border-radius:999px;background-clip:padding-box}
+}
+
+/* 窄屏常驻滚动条也要保留左右内距。操作条随正文排在底部，避免遮住最后一行。 */
+@media(max-width:980px){
+ html body.v7-shell-ready .wrap,html body .wrap #viewReview{grid-template-columns:minmax(0,1fr)!important}
+ html body .wrap #viewReview>*,html body .wrap .rc-status{min-width:0!important}
+ html body .wrap .rc-bar{position:static!important}
+ html body .wrap .rc-hero{height:auto!important;max-height:none!important;padding-bottom:24px!important}
+ html body .wrap .rc-status .steps{height:auto!important;max-height:none!important;row-gap:8px}
+ html body .wrap .tabs{overflow-y:hidden!important;scrollbar-width:thin!important;scrollbar-color:color-mix(in srgb,var(--xbFg) 38%,transparent) transparent!important}
+ html body .wrap .table-scroll{margin:0 12px 12px;max-width:calc(100% - 24px)}
+}
+
+/* 原地定位仍使用总览。仅在跳转与返回时避免正文重复入场，保留侧栏玻璃的滑动。 */
+html body[data-xb-positioning] .wrap,
+html body[data-xb-positioning] .wrap > .tabs {transition:none!important}
+html body[data-xb-jump] .wrap .view:not([hidden]) > *,
+html body[data-xb-jump] .wrap .view:not([hidden]) .kpi {animation:none!important}
+html body .wrap>.tabs .xbJump[aria-selected=true]{z-index:1;background:transparent!important;color:var(--accent)}
+html[data-ag35] body .wrap>.tabs .xbJump[aria-selected=true],
+html[data-ag35] body .wrap>.tabs .xbJump[aria-selected=true] :is(svg,.xbIcon){color:var(--ag-deep)!important}
+html body .wrap>.tabs :is(.tab,.xbJump):active,
+html[data-ag35] body .wrap .rc-list .rc-item:active {transform:none!important}
+html[data-ag35] body .wrap :is(nav.tabs>.tab,nav.tabs>.xbJump,#skyCard,#kpis>.kpi,#tcKpis>.kpi,.xbSplit>.xbPanel,.rc-list .rc-item,.xbRow,.xbPending,#topo .node){
+  -webkit-user-select:none;user-select:none
+}
+html[data-ag35] body .wrap [data-ag-shift]{
+  translate:var(--ag-offset);scale:var(--ag-scale)
+}
+html[data-ag35] body .wrap [data-ag-shift]:not(.v7-nav-pill){
+  transition:none!important;transform:none!important
+}
+html[data-ag35] body .wrap :is(#kpis,#tcKpis) .kpi[data-ag-shift] .fx-tick{animation:none!important}
+/* 只处理被选节点及其焦点，未选节点沿用发布版。 */
+html body .wrap #topo g.node:focus:not(:focus-visible){outline:none!important}
+html body .wrap #topo g.node:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+html[data-ag35] body .wrap #topo .node.sel .box{
+  fill:url(#agNodeLens)!important;stroke:rgb(var(--ag-rgb) / .45)!important;stroke-width:1px;filter:none!important
+}
+html[data-ag35] body .wrap #topo .node.sel.warn .box{stroke:var(--warn)!important}
+html[data-ag35] body .wrap #topo .node.sel:is(.down,.error) .box{stroke:var(--crit)!important}
+
+html body.v7-rail-collapsed .wrap>.tabs .xbJump .xbIcon {display:inline-flex}
+html[data-ag35] body .wrap #agentNodeTopology .ap-column {--panel:#f5faffdc}
+html[data-ag35] body .wrap>.tabs :is(.tab,.xbJump)[data-ag-held]:not([aria-selected=true]){background:var(--xbWell)!important}
+
+/* All glass surfaces use one radius, including the six KPI tiles.
+   The browser clamps equal radii to half the short side of compact controls. */
+:root {
+  --ag-r:27px;
+  --ag-curve:superellipse(1.3219280949);
+}
+html:root body .wrap>.top,
+html:root body .wrap>.tabs,
+html body .wrap :is(.kpi,.panel,.panel[data-ag-panel],.drawer,.rc-dialog,.rc-body,.ops-cell,
+  .rc-returned-group,.rc-item,.rc-items>li,.xbRow,.xbPending,.choice,.v7-nav-pill,.tab,.xbJump,
+  .xbTag,.chip,.aurora-tone,.btn,.v7-theme-seg,.v7-theme-seg button,.seg,.pill,.badge,
+  .ver,.src-badge,.xbBadge,.steps li,.rc-seq,.tc-search,.v7-rail-btn,.rc-note textarea,
+  .rc-search input,#xbFilter,#xbQuery,#rcRaw,#viewDirector .dir-frame,#viewStage .dir-frame,#viewAtlas .dir-frame),
+html body .wrap .rc-queue #rcList :is(.rc-item,.rc-returned-group) {
+  border-radius:var(--ag-r)!important;
+  corner-shape:var(--ag-curve)!important;
+}
+html body .wrap #agentNodeTopology :is(.ap-card,.ap-add,.ap-manage) {
+  border-radius:var(--ag-svg-r,var(--ag-r))!important;
+  corner-shape:var(--ag-curve)!important;
+}
+/* The scroll regions only have a rounded trailing end. */
+html:root body .wrap .rc-queue #rcList,html:root body .wrap #log {
+  border-bottom-left-radius:var(--ag-r)!important;
+  border-bottom-right-radius:var(--ag-r)!important;
+  corner-shape:var(--ag-curve)!important;
+}
+
+/* 固定玻璃画布与正文共用视口边界。仅取消页面触顶和触底时的系统回弹，内层保留原生滚动。 */
+html[data-ag35],html[data-ag35] body {overscroll-behavior-y:none}
+
+/* 拓扑里的后台智能体列。透明轨道，保留原来的滚动与拖动热区。 */
+@media (forced-colors:none) {
+  #agentNodeTopology .ap-column {
+    --ap-thumb:color-mix(in srgb,var(--xbFg) 28%,transparent);
+    scrollbar-width:thin;
+    scrollbar-color:var(--ap-thumb) transparent
+  }
+  @supports selector(::-webkit-scrollbar) {
+    #agentNodeTopology .ap-column {scrollbar-width:auto;scrollbar-color:auto}
+    #agentNodeTopology .ap-column::-webkit-scrollbar {width:11px;background:transparent}
+    #agentNodeTopology .ap-column::-webkit-scrollbar-track,
+    #agentNodeTopology .ap-column::-webkit-scrollbar-corner {background:transparent}
+    #agentNodeTopology .ap-column::-webkit-scrollbar-thumb {
+      border:4px solid transparent;
+      border-radius:999px;background:var(--ap-thumb) padding-box
+    }
+    #agentNodeTopology .ap-column::-webkit-scrollbar-thumb:hover {
+      border-width:3px;background-color:color-mix(in srgb,var(--xbFg) 46%,transparent)
+    }
+    #agentNodeTopology .ap-column::-webkit-scrollbar-thumb:active {
+      border-width:3px;background-color:color-mix(in srgb,var(--xbFg) 60%,transparent)
+    }
+  }
+}
+
+/* Same structural stroke across the pool and its neighbours, including automatic theme.
+   Leave live traffic, errors, and disabled dash patterns to the original renderer. */
+#topo .edge:not(.hot,.err),
+#topo #agentNodeTopology .ap-structure {
+  stroke:color-mix(in srgb,var(--muted) 38%,var(--line));
+  stroke-width:1.4;
+}
+#topo #agentNodeTopology .ap-structure {
+  stroke-linecap:round;
+  stroke-dasharray:none;
+  opacity:1;
+}
+#topo #agentNodeTopology .ap-structure.ap-off {stroke-dasharray:3 4;opacity:.74}
