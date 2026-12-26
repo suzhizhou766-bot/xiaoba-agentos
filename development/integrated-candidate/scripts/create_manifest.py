@@ -14,6 +14,12 @@ INCLUDED = (".agents", "bin", "config", "docs", "knowledge", "launchd", "macos",
 ROOT_FILES = ("README.md", "pyproject.toml", ".gitignore", "CAPABILITY.json")
 MANIFEST_NAME = "SOURCE_MANIFEST.json"
 
+# Keep the 3D Director's build outputs out of the source manifest, matching
+# monitor/小八3D导演台/.gitignore. The deployed monitor reads this dist from
+# the local monitor copy; it is not part of the AgentOS release source tree.
+_DIRECTOR_BUILD_DIRS = frozenset({"node_modules", "dist", "src-tauri/target"})
+_DIRECTOR_BUILD_ROOT = Path("小八3D导演台")
+
 
 class SymlinkError(RuntimeError):
     """清单只认普通文件：软链会把树外的内容当成源码指纹，也会把重算结果写到树外。"""
@@ -21,6 +27,16 @@ class SymlinkError(RuntimeError):
     def __init__(self, path: Path):
         super().__init__(str(path))
         self.path = path
+
+
+def _director_relative(path: Path, base: Path) -> tuple[str, ...] | None:
+    """Return the path below the 3D Director root, if path is inside it."""
+    parts = path.relative_to(base).parts
+    try:
+        index = parts.index(_DIRECTOR_BUILD_ROOT.name)
+    except ValueError:
+        return None
+    return parts[index + 1:]
 
 
 def _sha256(path: Path) -> str:
@@ -42,14 +58,24 @@ def _walk_regular_files(base: Path) -> list[Path]:
             dpath = current / dname
             if dpath.is_symlink():
                 raise SymlinkError(dpath)
-            if dname != "__pycache__":
+            rel_from_director = _director_relative(dpath, base)
+            rel_dir = "/".join(rel_from_director or ())
+            if dname != "__pycache__" and not (
+                rel_from_director is not None and any(
+                    rel_dir == build_dir or rel_dir.startswith(build_dir + "/")
+                    for build_dir in _DIRECTOR_BUILD_DIRS
+                )
+            ):
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
         for fname in sorted(filenames):
             fpath = current / fname
             if fpath.is_symlink():
                 raise SymlinkError(fpath)
-            if fname == ".DS_Store" or fpath.suffix in {".pyc", ".pyo"}:
+            rel_from_director = _director_relative(fpath, base)
+            if fname == ".DS_Store" or fpath.suffix in {".pyc", ".pyo"} or (
+                rel_from_director is not None and fname.endswith(".tsbuildinfo")
+            ):
                 continue
             if fpath.is_file():
                 found.append(fpath)

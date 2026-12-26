@@ -24,6 +24,8 @@ from typing import Any
 SUITES = ("core", "ingress", "architecture", "monitor")
 DEFAULT_TIMEOUT_SECONDS = 900.0
 _RESULT_PREFIX = "__XIAOBA_SUITE_JSON__="
+_PREDECESSOR_ENV = "XIAOBA_TEST_PREDECESSOR"
+_DEFAULT_RELEASES_ROOT = Path.home() / "Documents/小八AgentOS 2.0/.runtime/releases"
 
 _CHILD_DRIVER = """
 import json, os, sys, unittest
@@ -83,6 +85,59 @@ def _as_text(value: Any) -> str:
     return value or ""
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def resolve_predecessor(
+    source_tree: Path,
+    *,
+    releases_root: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve the predecessor directory from the deployment manifest binding.
+
+    An explicitly supplied environment variable wins unchanged. Auto-discovery
+    compares the deployment binding to release SOURCE_MANIFEST.json bytes and
+    returns a result without mutating the caller's environment.
+    """
+    env = os.environ if environ is None else environ
+    supplied = env.get(_PREDECESSOR_ENV)
+    if supplied:
+        return {"path": supplied, "source": "env", "reason": None}
+    deployment = source_tree / "development/integrated-candidate/docs/DEPLOYMENT.json"
+    try:
+        declared = json.loads(deployment.read_text(encoding="utf-8"))
+        expected = declared["from_source_manifest_sha256"]
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        return {"path": None, "source": "auto", "reason": f"cannot read deployment binding: {exc}"}
+    root = Path(releases_root) if releases_root is not None else _DEFAULT_RELEASES_ROOT
+    candidates = []
+    try:
+        manifests = sorted(root.glob("*/agentos/SOURCE_MANIFEST.json"))
+    except OSError as exc:
+        return {"path": None, "source": "auto", "reason": f"cannot scan releases: {exc}"}
+    for manifest in manifests:
+        if manifest.is_symlink() or not manifest.is_file():
+            continue
+        try:
+            if _sha256_file(manifest) == expected:
+                candidates.append(manifest.parent)
+        except OSError:
+            continue
+    if len(candidates) == 1:
+        return {"path": str(candidates[0]), "source": "auto", "reason": None}
+    if not candidates:
+        reason = f"no release matches source manifest {expected}"
+    else:
+        reason = f"multiple releases match source manifest {expected}: {len(candidates)}"
+    return {"path": None, "source": "auto", "reason": reason}
+
+
 def _suite_metrics(stdout: str, suite: str, timed_out: bool) -> dict[str, Any]:
     metrics = {
         "suite": suite, "tests": 0, "discovered": 0, "executed": 0,
@@ -128,6 +183,7 @@ def run_one_suite(
     log_dir: Path | None = None,
     *,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    predecessor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     timeout = _positive_timeout(timeout_seconds)
     started = time.monotonic()
@@ -140,6 +196,8 @@ def run_one_suite(
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["TMPDIR"] = str(tmp_dir)
+        if predecessor and predecessor.get("source") == "auto" and predecessor.get("path"):
+            env[_PREDECESSOR_ENV] = str(predecessor["path"])
         timed_out = False
         # The child owns this new process group. A timeout stops the suite
         # and in-group helpers, never the caller or the running AgentOS.
@@ -200,6 +258,7 @@ def run_suites_parallel(
     log_dir: Path | None = None,
     max_workers: int = 4,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    releases_root: Path | None = None,
 ) -> dict[str, Any]:
     if not suites or len(set(suites)) != len(suites) or any(suite not in SUITES for suite in suites):
         raise ValueError("suites must be a nonempty sequence of distinct known suites")
@@ -208,11 +267,13 @@ def run_suites_parallel(
     timeout_seconds = _positive_timeout(timeout_seconds)
     exe = python_exe or sys.executable
     source = source_tree.resolve()
+    predecessor = resolve_predecessor(source, releases_root=releases_root)
     wall_start = time.monotonic()
     results_by_name: dict[str, dict[str, Any]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(suites))) as pool:
         futs = {
-            pool.submit(run_one_suite, exe, source, name, log_dir, timeout_seconds=timeout_seconds): name
+            pool.submit(run_one_suite, exe, source, name, log_dir,
+                        timeout_seconds=timeout_seconds, predecessor=predecessor): name
             for name in suites
         }
         for fut in concurrent.futures.as_completed(futs):
@@ -233,6 +294,7 @@ def run_suites_parallel(
         "skipped": sum(int(item["metrics"].get("skipped", 0)) for item in ordered),
         "errors": sum(int(item["metrics"].get("errors", 0)) for item in ordered),
         "failures": sum(int(item["metrics"].get("failures", 0)) for item in ordered),
+        "predecessor": predecessor,
         "suites": ordered,
     }
 
