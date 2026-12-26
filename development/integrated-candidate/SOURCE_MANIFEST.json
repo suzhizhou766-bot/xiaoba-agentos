@@ -712,6 +712,7 @@
     "tests/test_skills.py": "f90e23aacbc1009e2df68c2dcf9d05276c77eeabaede6c678a190e6f52ffa12e",
     "tests/test_staging_acceptance.py": "0c139268b3ba890bb6ba3eabd5c795bda1197238d09ea1725769ed6dba059981",
     "tests/test_standby_integration.py": "6fe61dd081afa9a5a5801f0dae3a008c7cedf7dedc2659fb09e24d0aa918e023",
+    "tests/test_standby_retirement_guardrails.py": "b11f6e3ebf1c659789c71e05b45a66818ca86b185605d00a7edc1f61002ae67f",
     "tests/test_standby_session_and_gate.py": "2ac9387cf53023e7cc1738f4729ced9a72a7b237eb53858ed95bd65d1dfcf3f1",
     "tests/test_standby_substitution.py": "30e437222ea8fa9d879e57eb713fe5aab444be935ad8fe8bbbd1d1b3ae0cb536",
     "tests/test_store.py": "46f5cbf80bb8be4ce2790ece4bc1ba96340a36bf41e31dad40a587ade3504e20",
